@@ -419,66 +419,46 @@ dense_kernel_wider1(const DenseGemm g) {
 #ifndef __HIP_DEVICE_COMPILE__
 namespace {
 
-//: A tile size and the kernel that runs it.  One table keeps the geometry, the launch and
-//: the attribute query in step: adding a variant is one row.
+//: A tile size and the kernel that runs it.  One table keeps the geometry, the launch
+//: and the attribute query in step: adding a variant is one row.  Rows are ordered by
+//: arithmetic intensity -- `wider` (16 MAC/byte) before `wide` (10.7) before `square`
+//: (8) -- and within a tile the two-buffer form precedes the one-buffer one, because one
+//: buffer pays a second barrier and only earns its keep where occupancy is the limit.
 struct Variant {
     const char* name;
     int mt;
     int nt;
+    int stages;
     void (*launch)(dense_gemm::DenseGemm);
 };
 
-const Variant kTwoBuffer[] = {
-    {"square", dense_gemm::TileSquare::mt, dense_gemm::TileSquare::nt,
-     &dense_gemm::dense_kernel_square},
-    {"wide", dense_gemm::TileWide::mt, dense_gemm::TileWide::nt,
-     &dense_gemm::dense_kernel_wide},
+const Variant kVariants[] = {
 #if DPA4_DENSE_INPLACE
-    {"wider", dense_gemm::TileWider::mt, dense_gemm::TileWider::nt,
+    {"wider", dense_gemm::TileWider::mt, dense_gemm::TileWider::nt, 2,
      &dense_gemm::dense_kernel_wider},
 #endif
-};
-
-//: One LDS buffer: half the staging, a second barrier.  `DPA4_DENSE_STAGES=1` picks these.
-const Variant kOneBuffer[] = {
-    {"square1", dense_gemm::TileSquare1::mt, dense_gemm::TileSquare1::nt,
-     &dense_gemm::dense_kernel_square1},
-    {"wide1", dense_gemm::TileWide1::mt, dense_gemm::TileWide1::nt,
+    {"wide", dense_gemm::TileWide::mt, dense_gemm::TileWide::nt, 2,
+     &dense_gemm::dense_kernel_wide},
+    {"square", dense_gemm::TileSquare::mt, dense_gemm::TileSquare::nt, 2,
+     &dense_gemm::dense_kernel_square},
+    {"wide1", dense_gemm::TileWide1::mt, dense_gemm::TileWide1::nt, 1,
      &dense_gemm::dense_kernel_wide1},
+    {"square1", dense_gemm::TileSquare1::mt, dense_gemm::TileSquare1::nt, 1,
+     &dense_gemm::dense_kernel_square1},
 #if DPA4_DENSE_INPLACE
-    {"wider1", dense_gemm::TileWider1::mt, dense_gemm::TileWider1::nt,
+    {"wider1", dense_gemm::TileWider1::mt, dense_gemm::TileWider1::nt, 1,
      &dense_gemm::dense_kernel_wider1},
 #endif
 };
 
-const Variant* find_variant(const char* name, const Variant* table, int count) {
-    for (int index = 0; index < count; ++index) {
-        if (std::string(table[index].name) == name) return &table[index];
+const Variant* find_variant(const char* name) {
+    for (const Variant& variant : kVariants) {
+        if (std::string(variant.name) == name) return &variant;
     }
     return nullptr;
 }
 
-//: `DPA4_DENSE_TILE=<name>` forces a variant; `DPA4_DENSE_STAGES=1` prefers one buffer.
-const Variant* choose_variant(int64_t m, int64_t n) {
-    const Variant* table = kTwoBuffer;
-    int count = static_cast<int>(sizeof(kTwoBuffer) / sizeof(kTwoBuffer[0]));
-    if (const char* stages = std::getenv("DPA4_DENSE_STAGES")) {
-        if (std::string(stages) == "1") {
-            table = kOneBuffer;
-            count = static_cast<int>(sizeof(kOneBuffer) / sizeof(kOneBuffer[0]));
-        }
-    }
-    if (const char* forced = std::getenv("DPA4_DENSE_TILE")) {
-        for (const Variant* candidate : {kTwoBuffer, kOneBuffer}) {
-            const int limit = candidate == kTwoBuffer
-                                  ? static_cast<int>(sizeof(kTwoBuffer) / sizeof(kTwoBuffer[0]))
-                                  : static_cast<int>(sizeof(kOneBuffer) / sizeof(kOneBuffer[0]));
-            if (const Variant* found = find_variant(forced, candidate, limit)) return found;
-        }
-        std::fprintf(stderr, "dense gemm: unknown DPA4_DENSE_TILE=%s\n", forced);
-    }
-    // The wide tile halves the grid; when that would leave the part under-filled (512^3 is
-    // 32 blocks against 120 CUs) the square one wins despite the lower arithmetic intensity.
+int device_cus() {
     int cus = 0;
     int device = 0;
     if (hipGetDevice(&device) == hipSuccess) {
@@ -486,13 +466,35 @@ const Variant* choose_variant(int64_t m, int64_t n) {
         if (hipGetDeviceProperties(&properties, device) == hipSuccess)
             cus = properties.multiProcessorCount;
     }
-    const Variant& wide = table[count == 2 ? 1 : 0];
-    const Variant& square = table[0];
-    const int64_t wide_blocks = ((m + wide.mt - 1) / wide.mt) * ((n + wide.nt - 1) / wide.nt);
-    const int64_t square_blocks =
-        ((m + square.mt - 1) / square.mt) * ((n + square.nt - 1) / square.nt);
-    if (cus > 0 && wide_blocks < cus && square_blocks > wide_blocks) return &square;
-    return &wide;
+    return cus;
+}
+
+//: Pick the tile at launch, from the shape alone.
+//:
+//: `DPA4_DENSE_TILE=<name>` still forces a variant for measurement, but the normal path is
+//: the first two-buffer tile (descending arithmetic intensity) whose grid fills the device;
+//: a shape too small for any tile takes the one with the most blocks.  The one-buffer forms
+//: stay in the table but are only reachable by name -- whether they beat their two-buffer
+//: sibling is a per-machine measurement, not something to hard-code.
+const Variant* choose_variant(int64_t m, int64_t n) {
+    if (const char* forced = std::getenv("DPA4_DENSE_TILE")) {
+        if (const Variant* variant = find_variant(forced)) return variant;
+        std::fprintf(stderr, "dense gemm: unknown DPA4_DENSE_TILE=%s\n", forced);
+    }
+    const auto blocks = [&](const Variant& variant) {
+        return ((m + variant.mt - 1) / variant.mt) * ((n + variant.nt - 1) / variant.nt);
+    };
+    const int cus = device_cus();
+    if (cus > 0) {
+        for (const Variant& variant : kVariants) {
+            if (variant.stages == 2 && blocks(variant) >= cus) return &variant;
+        }
+    }
+    const Variant* best = &kVariants[0];
+    for (const Variant& variant : kVariants) {
+        if (variant.stages == 2 && blocks(variant) > blocks(*best)) best = &variant;
+    }
+    return best;
 }
 
 }  // namespace

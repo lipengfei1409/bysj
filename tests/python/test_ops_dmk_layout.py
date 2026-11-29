@@ -197,9 +197,10 @@ class TileShapeTests(unittest.TestCase):
         dense = (ROOT / "csrc" / "gemm.cpp").read_text()
         self.assertIn("using TileWide = Tile<128, 64>;", dense)
         self.assertIn("using TileSquare = Tile<64, 64>;", dense)
-        self.assertIn("const Variant kTwoBuffer[] = {", dense)
-        # the wide tile is dropped only when it would leave the part under-filled
-        self.assertIn("if (cus > 0 && wide_blocks < cus && square_blocks > wide_blocks)", dense)
+        self.assertIn("const Variant kVariants[] = {", dense)
+        # the shape dispatch: first two-buffer tile (descending arithmetic intensity) whose
+        # grid fills the device wins
+        self.assertIn("if (variant.stages == 2 && blocks(variant) >= cus) return &variant;", dense)
 
     def test_the_tile_geometry_is_derived_from_the_pair(self) -> None:
         dense = (ROOT / "csrc" / "gemm.cpp").read_text()
@@ -374,8 +375,9 @@ class StageBufferTests(unittest.TestCase):
 
     def test_the_one_buffer_variant_is_selectable(self) -> None:
         dense = (ROOT / "csrc" / "gemm.cpp").read_text()
-        self.assertIn('DPA4_DENSE_STAGES', dense)
+        # one-buffer variants stay reachable by name, not by an env stage switch
         self.assertIn('{"wide1", dense_gemm::TileWide1::mt', dense)
+        self.assertNotIn("DPA4_DENSE_STAGES", dense)
 
 
 class PreprocessorBalanceTests(unittest.TestCase):
