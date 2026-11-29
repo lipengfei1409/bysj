@@ -22,6 +22,11 @@ from torch.utils.cpp_extension import BuildExtension, CUDAExtension
 # at nothing and every `#include "ops/..."` from a subdirectory fails with
 # "'ops.h' file not found".
 CSRC = pathlib.Path(__file__).resolve().parent / "csrc"
+#: The standalone dense GEMM (`kernels/gemm`).  Its Makefile builds `gemm_kernel.o`,
+#: which the extension links; `make` there also builds the bench.  The kernel therefore
+#: has one build definition whether it is reached from setup.py or by hand, and the two
+#: never disagree about the knobs: setup.py forwards them to the same `make`.
+KERNELS_GEMM = pathlib.Path(__file__).resolve().parent / "kernels" / "gemm"
 
 # DTK's du_mma.h supports exactly these four architectures and hard-errors on
 # anything else, so a build for another target cannot contain the DUMMA path.
@@ -204,8 +209,12 @@ ext_modules = [CUDAExtension(
     # ops/ and dmk/ are addressed as "ops/..." and "dmk/..." from every
     # translation unit, including the headers they include from each other.
     # The patched DTK header comes first, so `<du_mma.h>` resolves to it.
-    include_dirs=[*([PATCHED_INCLUDE] if PATCHED_INCLUDE else []), str(CSRC)],
+    include_dirs=[*([PATCHED_INCLUDE] if PATCHED_INCLUDE else []), str(CSRC),
+                  str(KERNELS_GEMM)],
     define_macros=[],
+    # The dense GEMM kernel is built once by `kernels/gemm/Makefile` (see the
+    # build_ext hook below) and linked here; `csrc/gemm.cpp` is only the adapter.
+    extra_objects=[str(KERNELS_GEMM / "gemm_kernel.o")],
     # `-Wreturn-type` fires inside torch/pybind headers (830+ lines per build)
     # and drowns the log; the two below are what this tree actually needs to see.
     extra_compile_args={
@@ -261,6 +270,22 @@ class QuietBuildExt(BuildExtension):
     error" and "read it".
     """
 
+    def _build_dense_kernel(self) -> None:
+        """Build `kernels/gemm/gemm_kernel.o` with that directory's Makefile.
+
+        The kernel has one build definition -- the Makefile -- whether it is reached
+        from here or by hand.  Forwarding the arch and the knobs keeps the object and
+        the extension's own translation units on the same constants; a kernel change
+        is then one `make` rather than a full extension rebuild.
+        """
+        subprocess.run(
+            ["make", "-C", str(KERNELS_GEMM), "gemm_kernel.o",
+             f"HIPCC={hip_cxx}",
+             f"ARCH={TARGETS[0] if TARGETS else ARCH}",
+             f"DEFS={' '.join(DENSE_KNOBS)}"],
+            check=True,
+        )
+
     def build_extensions(self) -> None:
         BUILD_LOG.parent.mkdir(parents=True, exist_ok=True)
         # The compiler is a child process and inherits the file descriptors, so a
@@ -272,6 +297,7 @@ class QuietBuildExt(BuildExtension):
                 os.dup2(log.fileno(), 1)
                 os.dup2(log.fileno(), 2)
                 try:
+                    self._build_dense_kernel()
                     super().build_extensions()
                 finally:
                     sys.stdout.flush()

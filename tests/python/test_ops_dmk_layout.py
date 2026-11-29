@@ -279,19 +279,23 @@ class KernelLinkageTests(unittest.TestCase):
         self.assertIn("}  // namespace gemm", kernel)
         self.assertIn("__device__ __forceinline__ void dense_body(const DenseGemm& g)",
                       kernel)
-        self.assertIn("dense_body<Tile<128, 64, 8>>(g)", kernel)
         self.assertNotIn("dense_kernel_64x64", kernel)
+        # the one definition lives in gemm_kernel.cpp, so the header declares it only
+        body = (ROOT / "kernels" / "gemm" / "gemm_kernel.cpp").read_text()
+        self.assertIn("dense_body<Tile<128, 64, 8>>(g)", body)
         # the adapter launches through the geometry table, so the kernel appears there
         adapter = GEMM_ADAPTER.read_text()
         self.assertIn("&gemm::dense_kernel_128x64", adapter)
         self.assertIn("DENSE_GEMM_LAUNCH(variant->launch, grid, g)", adapter)
         # no `__global__` may be templated
-        for line in kernel.splitlines():
-            if line.strip().startswith("template") or line.strip().startswith("__global__"):
-                self.assertFalse(
-                    line.strip().startswith("__global__") and "<" in line.split("(")[0],
-                    line,
-                )
+        for text in (kernel, body):
+            for line in text.splitlines():
+                if (line.strip().startswith("template")
+                        or line.strip().startswith("__global__")):
+                    self.assertFalse(
+                        line.strip().startswith("__global__") and "<" in line.split("(")[0],
+                        line,
+                    )
 
 
 class BlockOrderTests(unittest.TestCase):
@@ -373,8 +377,10 @@ class BuildIncludePathTests(unittest.TestCase):
         # so `-Icsrc` points at nothing there and `csrc/dmk/*.cpp` cannot see
         # `ops.h` (or `ops/...` from any header).  It must be absolute.
         setup_py = (ROOT / "setup.py").read_text()
-        self.assertIn("str(CSRC)]", setup_py)
         self.assertIn("CSRC = pathlib.Path(__file__).resolve().parent", setup_py)
+        self.assertIn("KERNELS_GEMM = pathlib.Path(__file__).resolve().parent", setup_py)
+        self.assertIn("str(CSRC)", setup_py)
+        self.assertIn("str(KERNELS_GEMM)", setup_py)
         self.assertNotIn('include_dirs=["csrc"]', setup_py)
 
     def test_the_launcher_reaches_the_operator_headers(self) -> None:

@@ -376,10 +376,10 @@ __device__ __forceinline__ void dense_body(const DenseGemm& g) {
     }
 }
 
-//: Each geometry gets a plain kernel.
-__global__ void __launch_bounds__(kThreads)
-dense_kernel_128x64(const DenseGemm g) {
-    dense_body<Tile<128, 64, 8>>(g);
-}
+//: The one kernel: declared here, defined in `gemm_kernel.cpp`.  Keeping the definition
+//: out of the header means it is compiled exactly once -- by this directory's Makefile --
+//: and linked by both the standalone bench and the torch extension, instead of being
+//: instantiated again in every translation unit that includes the header.
+__global__ void __launch_bounds__(kThreads) dense_kernel_128x64(const DenseGemm g);
 
 }  // namespace gemm
