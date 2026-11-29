@@ -22,11 +22,12 @@ from torch.utils.cpp_extension import BuildExtension, CUDAExtension
 # at nothing and every `#include "ops/..."` from a subdirectory fails with
 # "'ops.h' file not found".
 CSRC = pathlib.Path(__file__).resolve().parent / "csrc"
-#: The standalone dense GEMM (`kernels/gemm`).  Its Makefile builds `gemm_kernel.o`,
-#: which the extension links; `make` there also builds the bench.  The kernel therefore
-#: has one build definition whether it is reached from setup.py or by hand, and the two
-#: never disagree about the knobs: setup.py forwards them to the same `make`.
-KERNELS_GEMM = pathlib.Path(__file__).resolve().parent / "kernels" / "gemm"
+#: The standalone kernels (`kernels/`).  `kernels/gemm` builds `gemm_kernel.o`, which
+#: the extension links, and `kernels/gemm_adapter.h` is the torch side of the dense
+#: GEMM (included by `csrc/bindings_dmk.cpp`).  The Makefile is the kernel's one build
+#: definition; setup.py calls it, and it also builds the bench by hand.
+KERNELS = pathlib.Path(__file__).resolve().parent / "kernels"
+KERNELS_GEMM = KERNELS / "gemm"
 
 # DTK's du_mma.h supports exactly these four architectures and hard-errors on
 # anything else, so a build for another target cannot contain the DUMMA path.
@@ -121,9 +122,9 @@ CSCALAR_ARGS = ["-DDPA4_GEMM_SCALAR"] if BUILD_SCALAR else []
 # Passing the flag here makes the target explicit instead of advisory.
 ARCH_FLAGS = [f"--offload-arch={arch}" for arch in TARGETS] if TARGETS else []
 
-# `csrc/gemm.cpp` exposes three build-time switches so one machine can isolate what the
-# dense kernel spends its time on without a profiler: padding, k-steps per barrier, and
-# a chunked epilogue.  They ride in as -D flags with the file's own defaults.
+# `kernels/gemm/gemm.cuh` exposes two build-time switches so one machine can isolate
+# what the dense kernel spends its time on without a profiler: row padding and a
+# chunked epilogue.  They ride in as -D flags with the header's own defaults.
 DENSE_KNOBS = [
     f"-DDPA4_DENSE_{name}={value}"
     for name, value in (
@@ -201,7 +202,6 @@ sources = [
     "csrc/bindings_dmk.cpp",
     "csrc/dmk/megakernel.cpp",
     "csrc/dmk/gemm_flat.cpp",
-    "csrc/gemm.cpp",
 ]
 ext_modules = [CUDAExtension(
     "kernels._C",
@@ -210,10 +210,11 @@ ext_modules = [CUDAExtension(
     # translation unit, including the headers they include from each other.
     # The patched DTK header comes first, so `<du_mma.h>` resolves to it.
     include_dirs=[*([PATCHED_INCLUDE] if PATCHED_INCLUDE else []), str(CSRC),
-                  str(KERNELS_GEMM)],
+                  str(KERNELS)],
     define_macros=[],
     # The dense GEMM kernel is built once by `kernels/gemm/Makefile` (see the
-    # build_ext hook below) and linked here; `csrc/gemm.cpp` is only the adapter.
+    # build_ext hook below) and linked here; `kernels/gemm_adapter.h` is the
+    # torch side, included by csrc/bindings_dmk.cpp.
     extra_objects=[str(KERNELS_GEMM / "gemm_kernel.o")],
     # `-Wreturn-type` fires inside torch/pybind headers (830+ lines per build)
     # and drowns the log; the two below are what this tree actually needs to see.

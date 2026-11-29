@@ -1,14 +1,19 @@
 // The torch binding for the dense GEMM `d = a @ b + c`.
 //
-// The kernel itself lives in `kernels/gemm/gemm.cuh`, which needs neither torch nor the
-// ops headers, so that directory also builds standalone with its own Makefile.  This file
-// only validates the tensors, converts them to the kernel's plain-pointer view, and
-// launches it -- there is one kernel body, in one place.
-#include "checks.h"
-#include "ops.h"
-#include "ops/tensor.h"
+// The kernel itself lives in `kernels/gemm/` (`gemm.cuh` types, `gemm_kernel.cpp` the
+// one __global__), which needs neither torch nor the ops headers, so that directory
+// also builds standalone with its own Makefile.  This header is the torch side:
+// validate the tensors, convert them to `gemm::DenseGemm`, launch.
+//
+// `csrc/bindings_dmk.cpp` includes this header, which is what compiles the definition
+// into the extension; there is no `csrc/gemm.cpp` any more.
+#pragma once
 
-#include "../kernels/gemm/gemm.cuh"
+#include "../csrc/checks.h"
+#include "../csrc/ops.h"
+#include "../csrc/ops/tensor.h"
+
+#include "gemm/gemm.cuh"
 
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
@@ -140,4 +145,6 @@ Tensor gemm_dense_hip(Tensor a, Tensor b, Tensor c, Tensor d) {
     launch_check();
     return d;
 }
+
+#undef DENSE_GEMM_LAUNCH
 #endif  // __HIP_DEVICE_COMPILE__

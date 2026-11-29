@@ -1,5 +1,5 @@
-// A standalone dense GEMM `d = a @ b + c` for the DCU (gfx928), taken out of
-// `csrc/gemm.cpp` so it needs neither torch nor the ops headers: DUMMA and HIP only.
+// A standalone dense GEMM `d = a @ b + c` for the DCU (gfx928): it needs neither
+// torch nor the ops headers, only DUMMA and HIP.
 //
 // The arithmetic is the same one the extension builds:
 //

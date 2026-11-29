@@ -6,7 +6,7 @@
 Two engines, the same operands:
 
     rocBLAS   torch.matmul -- the vendor library, the number to beat
-    dense     csrc/gemm.cpp: 64x64 block tile, ping-pong staging, DUMMA m16n16k8
+    dense     kernels/gemm/gemm.cuh: 128x64 block tile, float4 staging, DUMMA m16n16k8
 
 `--with-persistent` adds the two instruction-stream kernels (`scheduled` from
 `csrc/dmk/megakernel.cpp`, `flat` from `csrc/dmk/gemm_flat.cpp`).  They are off by

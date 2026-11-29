@@ -17,9 +17,10 @@ ROOT = Path(__file__).resolve().parents[2]
 OPS = ROOT / "csrc" / "ops"
 DMK = ROOT / "csrc" / "dmk"
 #: The dense GEMM kernel lives in kernels/gemm/gemm.cuh (so it also builds standalone
-#: with that directory's Makefile); csrc/gemm.cpp is only the torch adapter.
+#: with that directory's Makefile); kernels/gemm_adapter.h is the torch adapter, and
+#: csrc/bindings_dmk.cpp includes it.
 GEMM_KERNEL = ROOT / "kernels" / "gemm" / "gemm.cuh"
-GEMM_ADAPTER = ROOT / "csrc" / "gemm.cpp"
+GEMM_ADAPTER = ROOT / "kernels" / "gemm_adapter.h"
 
 
 def _headers(directory: Path) -> list[Path]:
@@ -149,7 +150,7 @@ class StageIndexMathTests(unittest.TestCase):
     visit leaves its row.
     """
 
-    #: Mirrors the defaults in csrc/gemm.cpp (eight waves x 64 lanes).
+    #: Mirrors the defaults in kernels/gemm/gemm.cuh (eight waves x 64 lanes).
     MT, NT, KT, PAD, THREADS, STEPS = 128, 64, 8, 4, 512, 1
 
     def _visit(self, rows: int, columns: int, stride: int) -> set[tuple[int, int]]:
@@ -354,7 +355,7 @@ class PreprocessorBalanceTests(unittest.TestCase):
     """
 
     def test_kernel_sources_have_balanced_conditionals(self) -> None:
-        for name in ("kernels/gemm/gemm.cuh", "csrc/gemm.cpp",
+        for name in ("kernels/gemm/gemm.cuh", "kernels/gemm_adapter.h",
                      "csrc/dmk/gemm_flat.cpp", "csrc/dmk/megakernel.cpp"):
             text = (ROOT / name).read_text()
             opens = len(re.findall(r"^\s*#if", text, re.MULTILINE))
@@ -378,9 +379,9 @@ class BuildIncludePathTests(unittest.TestCase):
         # `ops.h` (or `ops/...` from any header).  It must be absolute.
         setup_py = (ROOT / "setup.py").read_text()
         self.assertIn("CSRC = pathlib.Path(__file__).resolve().parent", setup_py)
-        self.assertIn("KERNELS_GEMM = pathlib.Path(__file__).resolve().parent", setup_py)
+        self.assertIn("KERNELS = pathlib.Path(__file__).resolve().parent", setup_py)
         self.assertIn("str(CSRC)", setup_py)
-        self.assertIn("str(KERNELS_GEMM)", setup_py)
+        self.assertIn("str(KERNELS)", setup_py)
         self.assertNotIn('include_dirs=["csrc"]', setup_py)
 
     def test_the_launcher_reaches_the_operator_headers(self) -> None:
