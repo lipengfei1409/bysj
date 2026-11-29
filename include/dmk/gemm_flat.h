@@ -33,7 +33,6 @@
 // LDS: five of six pages.  A0, A1, B0, B1 are the double buffers, C holds one 16x16
 // tile per wave and is copied out once per instruction.
 
-#include "dmk/launch.h"
 #include "dmk/megakernel.h"  // MkGlobals
 #include "ops/dumma.h"
 

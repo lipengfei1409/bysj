@@ -66,7 +66,7 @@ include/                   全树的头文件，连实现也在里面
 ├── ops.h / checks.h
 ├── ops/**                 共享算子模板
 ├── dmk/**                 常驻框架：dmk.h（入口声明）、megakernel.h（实现）、
-│                          gemm_flat.h（实现）、state.h / controller.h / launch.h
+│                          gemm_flat.h（实现）、state.h / controller.h
 └── bindings.h             唯一的 PYBIND11_MODULE
 
 kernels/<name>/<name>.cpp  11 个算子，各自带 Python binding（<name>_bind）
@@ -83,8 +83,8 @@ build/kernel_registry.inc  setup.py 扫 kernels/ 生成的 kernel 清单（X-mac
 `build/kernel_registry.inc`，`bindings.h` 用 X-macro 把这份清单展开成声明和调用。所以加一个
 算子只需在 `kernels/` 下放一个目录。
 
-**头文件之间不能有循环 include**。`launch.h` 和 `megakernel.h` 现在不是互相包含的
-（`launch.h` 只 include `ops/`）。原因不是洁癖：hipify 会把每个头复制成
+**头文件之间不能有循环 include**。`launch.h` 曾经和 `megakernel.h` 互相包含，现在它整个
+并进了 `megakernel.h`（两个消费者都 include 那个头）。原因不是洁癖：hipify 会把每个头复制成
 `<name>_hip.h` 放在源文件旁边，循环只靠「同一个文件名」的 `#pragma once` 才成立，一旦
 `megakernel.h` 以 `megakernel_hip.h` 的身份被编译，两份副本就不再共享守卫，定义会晚到，
 报 `use of undeclared identifier 'launch_kernel'`。
@@ -141,7 +141,7 @@ full output: /…/build/build.log
 每轮修复都要上卡的时候。
 
 要过的门：
-`ops/gemm.h` 的 fragment 声明、`dmk/launch.h` 的 LDS 预留、`ops/dumma.h` 的名字解析。
+`ops/gemm.h` 的 fragment 声明、`dmk/megakernel.h` 的 LDS 预留、`ops/dumma.h` 的名字解析。
 报 `unsupported DUMMA (dtype, K) pair` 或 `has no DUMMA` 就回第 0 步。
 
 ## 2. 主机侧回归 + 设备套件（一条命令）

@@ -180,10 +180,98 @@ bool launch(const MkGlobals& g, uint32_t blocks, hipStream_t stream = nullptr);
 // bytes and the controller constructs one op per instruction, so the dispatch
 // chain (one compare per opcode) is negligible next to the work it launches.
 //
-// The launch mechanics themselves live in `dmk/launch.h`: reserve the dynamic LDS
+// The launch mechanics are above in this same header: reserve the dynamic LDS
 // pages, one block per instruction row, current stream.
 
-#include "dmk/launch.h"
+// ---------------------------------------------------------------------------
+// Host-side launch.  Every persistent kernel is launched the same way -- the
+// `mk_internal` instantiation is a template, so a launch needs one concrete
+// `__global__` to point at, and everything around that pointer is identical:
+//
+//   * ask the driver how much static LDS the instantiation already uses, and
+//     that it can host the block the design needs,
+//   * reserve the dynamic remainder (the page array) as one request,
+//   * launch with one block per CU row and the current stream.
+//
+// This lived in its own `launch.h` until the include graph made folding it in
+// worthwhile: the only two consumers are the two implementations in this tree,
+// and both already include this header.
+#include "ops/config.h"
+
+#include <hip/hip_runtime.h>
+
+#include <cstdint>
+#include <cstdio>
+
+namespace dmk::mk {
+
+// `config` and `kLaunchBytes` are declared in this namespace above; nothing is
+// borrowed across an include here.
+
+namespace launch_detail {
+
+inline bool fail(const char* what, const char* why = nullptr) {
+    if (why != nullptr)
+        std::fprintf(stderr, "dmk::launch: %s: %s\n", what, why);
+    else
+        std::fprintf(stderr, "dmk::launch: %s\n", what);
+    return false;
+}
+
+}  // namespace launch_detail
+
+//: Reserve the dynamic LDS this kernel needs.  Returns false with a message on
+//: stderr when the instantiation cannot fit, which is a build/hardware mismatch
+//: rather than a caller error.
+inline bool reserve_dynamic_lds(const void* kernel,
+                               uint32_t threads = config::kThreads) {
+    hipFuncAttributes attributes{};
+    if (hipFuncGetAttributes(&attributes, kernel) != hipSuccess)
+        return launch_detail::fail("hipFuncGetAttributes failed");
+    // The block is kThreads wide (consumer waves plus the three service waves).  A
+    // kernel compiled without that launch bound gets the compiler's default of 256,
+    // and the driver then *clamps* the launch: the last waves silently do not exist,
+    // which is invisible on a one-tile shape and wrong on every other.  Fail loudly
+    // instead of launching a kernel that cannot host its own roles.
+    if (static_cast<uint32_t>(attributes.maxThreadsPerBlock) < threads) {
+        std::fprintf(stderr,
+                     "dmk::launch: kernel compiled for at most %d threads per "
+                     "block but the design needs %u -- add "
+                     "__launch_bounds__(<block size>) to the kernel\n",
+                     attributes.maxThreadsPerBlock, threads);
+        return false;
+    }
+    if (static_cast<size_t>(attributes.sharedSizeBytes) >=
+        config::kLdsBytesPerCu)
+        return launch_detail::fail("static LDS already fills the CU's 64 KiB");
+    const auto status =
+        hipFuncSetAttribute(kernel, hipFuncAttributeMaxDynamicSharedMemorySize,
+                            static_cast<int>(kLaunchBytes));
+    if (status != hipSuccess)
+        return launch_detail::fail("cannot reserve the dynamic LDS pages",
+                                   hipGetErrorString(status));
+    return true;
+}
+
+//: Run `kernel` once per instruction row.
+//:
+//: `kernel` is the instantiation's function name (a __global__ function, not a
+//: `const void*`: the launch syntax needs the symbol, and the driver attribute
+//: calls take the address), `blocks` the number of CU rows.
+//: `threads` is the block size the design needs; the persistent runtime uses
+//: `config::kThreads`, a kernel with its own wave layout passes its own number.
+template <typename Kernel, typename Globals>
+inline bool launch_kernel(Kernel kernel, const Globals& globals, uint32_t blocks,
+                          hipStream_t stream,
+                          uint32_t threads = config::kThreads) {
+    if (blocks == 0) return launch_detail::fail("no instruction rows to run");
+    if (!reserve_dynamic_lds(reinterpret_cast<const void*>(kernel), threads))
+        return false;
+    hipLaunchKernelGGL(kernel, blocks, threads, kLaunchBytes, stream, globals);
+    return true;
+}
+
+}  // namespace dmk::mk
 
 #include "ops/elementwise.h"
 #include "ops/embedding.h"

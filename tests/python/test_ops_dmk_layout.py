@@ -46,9 +46,9 @@ class NamespaceTests(unittest.TestCase):
             self.assertNotIn(wrong, launcher, wrong)
         self.assertIn("ops::tensor::from_torch", launcher)
         self.assertIn("ops::config::kInstructionWidth", launcher)
-        # the launch mechanics moved to dmk/launch.h, which is where the LDS
-        # request and the grid size now live
-        shared = (DMK_HDR / "launch.h").read_text()
+        # the launch mechanics live further down in this same header, which is
+        # where the LDS request and the grid size now are
+        shared = (DMK_HDR / "megakernel.h").read_text()
         self.assertIn("config::kThreads", shared)
         self.assertIn("kLaunchBytes", shared)
 
@@ -78,7 +78,7 @@ class TwoPhaseLookupTests(unittest.TestCase):
 
     def test_the_runtime_does_not_use_unqualified_op_names(self) -> None:
         # Everything in ops/ is reached through a `using` or a qualified name.
-        for header in ("state.h", "controller.h", "megakernel.h", "launch.h"):
+        for header in ("state.h", "controller.h", "megakernel.h", "gemm_flat.h"):
             text = (DMK_HDR / header).read_text()
             self.assertNotIn("dmk::tensor::", text)
             self.assertNotIn("dmk::config::", text)
@@ -380,8 +380,8 @@ class PreprocessorBalanceTests(unittest.TestCase):
 
     def test_kernel_sources_have_balanced_conditionals(self) -> None:
         for name in ("kernels/gemm/gemm.cpp", "include/bindings.h",
-                     "include/dmk/dmk.h", "include/dmk/launch.h",
-                     "include/dmk/gemm_flat.h", "include/dmk/megakernel.h"):
+                     "include/dmk/dmk.h", "include/dmk/gemm_flat.h",
+                     "include/dmk/megakernel.h"):
             text = (ROOT / name).read_text()
             opens = len(re.findall(r"^\s*#if", text, re.MULTILINE))
             closes = len(re.findall(r"^\s*#endif", text, re.MULTILINE))
@@ -415,9 +415,11 @@ class BuildIncludePathTests(unittest.TestCase):
         # `#include "ops.h"` resolves only through the include dir, which is the
         # path the build above guarantees.
         self.assertIn('#include "checks.h"', launcher)
-        # the launch itself is shared, not re-implemented here
-        self.assertIn('#include "dmk/launch.h"', launcher)
-        self.assertNotIn('hipFuncSetAttribute', launcher)
+        # the launch itself is shared, not re-implemented here: `launch_kernel`
+        # and the LDS reservation sit in this header, above the entry point.
+        self.assertIn("inline bool launch_kernel(", launcher)
+        self.assertNotIn('hipFuncSetAttribute', launcher.split(
+            "inline bool launch_kernel(")[1])
         self.assertIn("launch_kernel(mk_all, g, blocks", launcher)
         self.assertIn("bool launch(const MkGlobals& g", launcher)
 
@@ -465,7 +467,7 @@ class GemmWaveContractTests(unittest.TestCase):
         self.assertIn("kFlatWaves = 4", flat)
         # ...and a clamped launch is refused instead of run: the driver would
         # otherwise drop the service waves without a word.
-        shared = (DMK_HDR / "launch.h").read_text()
+        shared = (DMK_HDR / "megakernel.h").read_text()
         self.assertIn("maxThreadsPerBlock", shared)
         self.assertIn("__launch_bounds__(<block size>) to the kernel", shared)
         self.assertIn("uint32_t threads = config::kThreads", shared)
@@ -489,7 +491,7 @@ class LayoutTests(unittest.TestCase):
         self.assertEqual({p.name for p in DMK.glob("*.cpp")}, set())
         self.assertEqual({p.name for p in DMK.glob("*.h")},
                          {"dmk.h", "megakernel.h", "gemm_flat.h", "state.h",
-                          "controller.h", "launch.h"})
+                          "controller.h"})
 
     def test_ops_never_include_anything_under_dmk(self) -> None:
         # The rule, no exceptions: an operator header may not depend on the
