@@ -202,7 +202,7 @@ class TileShapeTests(unittest.TestCase):
                      "static constexpr int fragments = row_halves * groups;",
                      "static constexpr int stride_a = kStageK + kPad;",
                      "static constexpr int stride_b = NT + kPad;",
-                     "static constexpr int chunk_rows = DPA4_DENSE_CCHUNK ? rows_per_wave : MT;"):
+                     "static constexpr int chunk_rows = DPA4_DENSE_CCHUNK ? 16 : MT;"):
             self.assertIn(line, dense)
 
     def test_all_fragments_are_loaded_before_any_mma(self) -> None:
@@ -216,11 +216,12 @@ class TileShapeTests(unittest.TestCase):
         self.assertLess(loop.index("b_fragment[group]"), first_mma)
         self.assertNotIn("dumma::ld_matrix", loop[first_mma:])
 
-    def test_the_epilogue_defaults_to_one_wave_of_rows(self) -> None:
-        # A whole-tile C buffer at 128 rows is 32 KiB, which costs a block per CU.
+    def test_the_epilogue_defaults_to_one_strip_of_rows(self) -> None:
+        # A whole-tile C buffer at 128 rows is 32 KiB, which costs a block per CU; one
+        # 16-row strip keeps even the 128x128 tile at two blocks.
         dense = (ROOT / "csrc" / "gemm.cpp").read_text()
         self.assertIn("#define DPA4_DENSE_CCHUNK 1", dense)
-        self.assertIn("chunk_rows = DPA4_DENSE_CCHUNK ? rows_per_wave : MT", dense)
+        self.assertIn("chunk_rows = DPA4_DENSE_CCHUNK ? 16 : MT", dense)
 
 
 class KernelLinkageTests(unittest.TestCase):
@@ -332,6 +333,22 @@ class BlockOrderTests(unittest.TestCase):
         self.assertIn("const int per_group = DPA4_DENSE_SWIZZLE * tiles_n;", dense)
         setup_py = (ROOT / "setup.py").read_text()
         self.assertIn('("SWIZZLE", os.environ.get("DPA4_DENSE_SWIZZLE"))', setup_py)
+
+
+class WiderTileTests(unittest.TestCase):
+    """The 128x128 tile exists only when the in-place accumulator update works."""
+
+    def test_it_is_compiled_only_with_inplace(self) -> None:
+        dense = (ROOT / "csrc" / "gemm.cpp").read_text()
+        guard = dense.index("#if DPA4_DENSE_INPLACE
+using TileWider")
+        self.assertIn("dense_kernel_wider", dense[guard:])
+        self.assertIn("using TileWider = Tile<128, 128>;", dense)
+
+    def test_the_choice_can_be_forced_and_is_guarded(self) -> None:
+        dense = (ROOT / "csrc" / "gemm.cpp").read_text()
+        self.assertIn('DPA4_DENSE_TILE', dense)
+        self.assertIn("if (choice == 3) choice = 2;", dense)
 
 
 class PreprocessorBalanceTests(unittest.TestCase):

@@ -39,6 +39,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <string>
 
 // The kernel lives in a *named* namespace on purpose.  Inside an anonymous one it has
 // internal linkage, and the HIP runtime resolves a launch by symbol name -- it then fails
@@ -137,9 +138,9 @@ struct Tile {
 
     static constexpr int stage_a = MT * stride_a;
     static constexpr int stage_b = kStageK * stride_b;
-    //: The epilogue buffer is the largest single allocation at a tall tile (MT*NT floats),
-    //: so by default it holds one wave's rows and is written `kWaves` times.
-    static constexpr int chunk_rows = DPA4_DENSE_CCHUNK ? rows_per_wave : MT;
+    //: The epilogue buffer is the largest single allocation at a wide tile (MT*NT floats),
+    //: so by default it holds one 16-row strip and every (wave, half) writes it in turn.
+    static constexpr int chunk_rows = DPA4_DENSE_CCHUNK ? 16 : MT;
     static constexpr int stage_c = chunk_rows * NT;
 
     static constexpr int slots_a = MT * kStageK;
@@ -364,24 +365,24 @@ __device__ __forceinline__ void dense_body(const DenseGemm& g) {
     // store.  With the chunked buffer one wave writes its rows at a time, which is what
     // keeps a tall tile at two blocks per CU.
 #if DPA4_DENSE_CCHUNK
-    for (int owner = 0; owner < kWaves; ++owner) {
+    // One 16-row strip at a time: the owner is the (wave, half) pair that computed it, so
+    // the buffer only needs 16*NT floats even when the tile is 128 rows.
+    constexpr int kPieces = kWaves * G::row_halves;
+    for (int piece = 0; piece < kPieces; ++piece) {
+        const int owner = piece / G::row_halves;
+        const int half = piece % G::row_halves;
         if (wave == owner) {
 #pragma unroll
-            for (int half = 0; half < G::row_halves; ++half) {
-#pragma unroll
-                for (int group = 0; group < G::groups; ++group) {
-                    const int index = half * G::groups + group;
-                    dumma::store_matrix(stage_c_buffer + (half * 16) * G::nt +
-                                            group * 16,
-                                        current[index],
-                                        static_cast<unsigned>(G::nt),
-                                        dumma::native::mem_row_major);
-                }
+            for (int group = 0; group < G::groups; ++group) {
+                dumma::store_matrix(stage_c_buffer + group * 16,
+                                    current[half * G::groups + group],
+                                    static_cast<unsigned>(G::nt),
+                                    dumma::native::mem_row_major);
             }
         }
         __syncthreads();
         write_chunk<G>(g, stage_c_buffer,
-                       m0 + static_cast<size_t>(owner) * G::rows_per_wave, n0);
+                       m0 + static_cast<size_t>(piece) * 16, n0);
         __syncthreads();
     }
 #else
@@ -402,9 +403,16 @@ __device__ __forceinline__ void dense_body(const DenseGemm& g) {
 #endif
 }
 
-//: The two tiles this build carries, each behind a plain kernel.
+//: The tiles this build carries, each behind a plain kernel.
 using TileWide = Tile<128, 64>;
 using TileSquare = Tile<64, 64>;
+//: 128x128 doubles the arithmetic intensity again (16 MAC/byte) and the accumulator count
+//: to sixteen fragments per wave.  Sixteen fragments with a spare set is 128 registers
+//: before fragments and addresses, so this tile only exists when the in-place update
+//: works -- which `DPA4_DENSE_INPLACE=1` plus the accuracy tests answer.
+#if DPA4_DENSE_INPLACE
+using TileWider = Tile<128, 128>;
+#endif
 
 __global__ void __launch_bounds__(kThreads)
 dense_kernel_wide(const DenseGemm g) {
@@ -415,6 +423,13 @@ __global__ void __launch_bounds__(kThreads)
 dense_kernel_square(const DenseGemm g) {
     dense_body<TileSquare>(g);
 }
+
+#if DPA4_DENSE_INPLACE
+__global__ void __launch_bounds__(kThreads)
+dense_kernel_wider(const DenseGemm g) {
+    dense_body<TileWider>(g);
+}
+#endif
 
 }  // namespace dense_gemm
 
@@ -427,12 +442,29 @@ const void* const kWideSymbol =
     reinterpret_cast<const void*>(&dense_gemm::dense_kernel_wide);
 const void* const kSquareSymbol =
     reinterpret_cast<const void*>(&dense_gemm::dense_kernel_square);
+#if DPA4_DENSE_INPLACE
+const void* const kWiderSymbol =
+    reinterpret_cast<const void*>(&dense_gemm::dense_kernel_wider);
+#endif
 
 //: Which tile to use for this shape.
 //:
 //: The wide tile has the better arithmetic intensity and the square one has the bigger
 //: grid; at 512^3 the wide tile leaves 32 blocks against 120 CUs, so the square one wins
 //: despite doing more traffic per FLOP.
+//: `DPA4_DENSE_TILE=square|wide|wider` forces one geometry; otherwise the choice below.
+int forced_tile() {
+    const char* value = std::getenv("DPA4_DENSE_TILE");
+    if (value == nullptr) return 0;
+    const std::string name(value);
+    if (name == "square") return 1;
+    if (name == "wide") return 2;
+#if DPA4_DENSE_INPLACE
+    if (name == "wider") return 3;
+#endif
+    return 0;
+}
+
 bool prefer_wide(int64_t m, int64_t n) {
     const int64_t wide = ((m + dense_gemm::TileWide::mt - 1) / dense_gemm::TileWide::mt) *
                          ((n + dense_gemm::TileWide::nt - 1) / dense_gemm::TileWide::nt);
@@ -479,34 +511,54 @@ Tensor gemm_dense_hip(Tensor matrix_a, Tensor matrix_b) {
     ops::tensor::from_torch(c_handle, g.c);
     TORCH_CHECK(g.valid(), "the dense GEMM operands are not consistent");
 
-    const bool wide = prefer_wide(m, n);
-    const int tile_m = wide ? dense_gemm::TileWide::mt : dense_gemm::TileSquare::mt;
-    const int tile_n = wide ? dense_gemm::TileWide::nt : dense_gemm::TileSquare::nt;
+    // 1 = square, 2 = wide, 3 = wider
+    int choice = forced_tile();
+    if (choice == 0) choice = prefer_wide(m, n) ? 2 : 1;
+#if !DPA4_DENSE_INPLACE
+    if (choice == 3) choice = 2;
+#endif
+    const int tile_m = choice == 1   ? dense_gemm::TileSquare::mt
+                       : choice == 3 ? dense_gemm::TileWider::mt
+                                     : dense_gemm::TileWide::mt;
+    const int tile_n = choice == 1   ? dense_gemm::TileSquare::nt
+                       : choice == 3 ? dense_gemm::TileWider::nt
+                                     : dense_gemm::TileWide::nt;
     const dim3 grid(static_cast<unsigned>((n + tile_n - 1) / tile_n),
                     static_cast<unsigned>((m + tile_m - 1) / tile_m));
 
     // `DPA4_DEBUG_GEMM=1` prints what decides occupancy for this kernel -- the facts a
     // profiler would show first, available without one.
     if (std::getenv("DPA4_DEBUG_GEMM") != nullptr) {
-        const void* symbol = wide ? kWideSymbol : kSquareSymbol;
+        const void* symbol = choice == 1 ? kSquareSymbol
+                             : choice == 3 ? kWiderSymbol
+                                           : kWideSymbol;
         hipFuncAttributes attributes{};
         if (hipFuncGetAttributes(&attributes, symbol) == hipSuccess) {
             std::printf(
                 "dense gemm: tile=%dx%d regs=%d static_lds=%zu B threads=%d "
-                "grid=(%u,%u) kKT=%d kStageK=%d\n",
+                "grid=(%u,%u) kKT=%d kStageK=%d inplace=%d swizzle=%d\n",
                 tile_m, tile_n, attributes.numRegs,
-                static_cast<size_t>(attributes.sharedSizeBytes), dense_gemm::kThreads, grid.x,
-                grid.y, dense_gemm::kKT, dense_gemm::kStageK);
+                static_cast<size_t>(attributes.sharedSizeBytes), dense_gemm::kThreads,
+                grid.x, grid.y, dense_gemm::kKT, dense_gemm::kStageK,
+                DPA4_DENSE_INPLACE, DPA4_DENSE_SWIZZLE);
             std::fflush(stdout);
         }
     }
 
     const hipStream_t stream = at::cuda::getCurrentCUDAStream();
     const unsigned threads = dense_gemm::kThreads;
-    if (wide) {
-        dense_gemm::dense_kernel_wide<<<grid, threads, 0, stream>>>(g);
-    } else {
-        dense_gemm::dense_kernel_square<<<grid, threads, 0, stream>>>(g);
+    switch (choice) {
+        case 1:
+            dense_gemm::dense_kernel_square<<<grid, threads, 0, stream>>>(g);
+            break;
+#if DPA4_DENSE_INPLACE
+        case 3:
+            dense_gemm::dense_kernel_wider<<<grid, threads, 0, stream>>>(g);
+            break;
+#endif
+        default:
+            dense_gemm::dense_kernel_wide<<<grid, threads, 0, stream>>>(g);
+            break;
     }
     launch_check();
     return matrix_c;
