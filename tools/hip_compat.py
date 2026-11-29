@@ -34,19 +34,33 @@ SHIMS = {
 
 
 def _include_roots() -> list[pathlib.Path]:
-    """The include directories a DTK/ROCm install could be using, most specific first."""
-    roots = [
-        os.environ.get("HIP_PATH"),
-        os.environ.get("ROCM_PATH"),
-        "/opt/dtk/hip",
-        "/opt/dtk",
-        "/opt/rocm",
-    ]
-    return [pathlib.Path(root) / "include" for root in roots if root]
+    """The include directories a DTK/ROCm install could be using, most specific first.
+
+    The environment is asked first, then `/opt` is globbed, because DTK installs
+    as `/opt/dtk -> /opt/dtk-<version>` and `find(1)` does not follow that
+    symlink -- which is how this header once looked absent on a machine that had
+    it all along.
+    """
+    candidates: list[pathlib.Path] = []
+    for variable in ("HIP_PATH", "ROCM_PATH"):
+        value = os.environ.get(variable)
+        if value:
+            candidates.append(pathlib.Path(value))
+    for pattern in ("dtk*", "rocm*"):
+        candidates.extend(sorted(pathlib.Path("/opt").glob(pattern)))
+    candidates += [pathlib.Path("/opt/dtk/hip"), pathlib.Path("/opt/dtk"),
+                   pathlib.Path("/opt/rocm")]
+
+    roots: list[pathlib.Path] = []
+    for candidate in candidates:
+        include = candidate / "include"
+        if include.is_dir() and include not in roots:
+            roots.append(include)
+    return roots
 
 
 def main() -> int:
-    roots = [path for path in _include_roots() if path.is_dir()]
+    roots = _include_roots()
     if not roots:
         # No ROCm here at all: nothing to forward to, and a shim would only hide
         # the real "there is no toolchain" error.
