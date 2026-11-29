@@ -3,7 +3,7 @@
 // This file is the *problem-specific* half of the tree: `include/ops/` holds the
 // generic operators that run under the persistent megakernel, while a
 // convolution this specialised is written here and launched directly.  Same for
-// `csrc/gie.cpp` (zonal scatter / GIE) and the other model-specific kernels.
+// `kernels/gie/gie.cpp` (zonal scatter / GIE) and the other model-specific kernels.
 //
 //   msg[e, d, c] = alpha[e] * (R^T[e] @ stack(R[e] @ x[src[e]][:, c]))
 //   stack        = layers of  xl += silu(K_l xl) * sigmoid(G_l xl)
@@ -145,7 +145,7 @@ Tensor so2_conv_hip(Tensor x, Tensor src, Tensor rot, Tensor rot_t,
 
 namespace py = pybind11;
 
-// The Python binding for this kernel.  `csrc/bindings.cpp` owns the single
+// The Python binding for this kernel.  `include/bindings.h` owns the single
 // PYBIND11_MODULE of the extension and calls this, so the registration sits
 // next to the code it exposes.
 void so2_conv_bind(pybind11::module& m) {

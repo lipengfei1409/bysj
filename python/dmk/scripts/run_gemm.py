@@ -9,7 +9,7 @@ Three modes, one model (`demos/gemm.py`):
 * ``--emulate`` runs the schedule through `python_vm`, so the split and the
   encoding are checked with no DCU and no build;
 * ``--dry-run`` prints the per-CU rows and exits;
-* default launches `csrc/dmk/gemm_launch.cpp` and reports the error and the
+* default launches `include/dmk/megakernel.h` and reports the error and the
   millisecond per iteration.
 """
 
@@ -58,7 +58,7 @@ def main(argv: list[str] | None = None) -> int:
     if not args.emulate and not dispatch.available():
         print(
             "launch unavailable: the persistent GEMM kernel is not built "
-            "(csrc/dmk/gemm_launch.cpp -> kernels._C.dmk_gemm); use --emulate or "
+            "(include/dmk/megakernel.h -> kernels._C.dmk_gemm); use --emulate or "
             "--dry-run on a host",
             file=sys.stderr,
         )

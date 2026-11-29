@@ -6,6 +6,9 @@
 // re-launching the same kernel over fresh buffers.
 //
 // Build/run through: python tests/csrc/run_dmk_lds_test.py
+//
+// `dmk/megakernel.h` carries the implementation too, so this file is the only
+// source the runner compiles for the device.
 #include "dmk/megakernel.h"
 #include "ops/elementwise.h"
 #include "ops/embedding.h"
@@ -154,7 +157,7 @@ void run_case(const char* name, size_t elements, uint32_t blocks,
     };
 
     if (!launch(globals, blocks, nullptr))
-        fail("launch_mk returned false");
+        fail("launch returned false");
     check_hip(hipDeviceSynchronize(), "hipDeviceSynchronize");
     check_hip(hipMemcpy(actual.data(), device_output, elements * sizeof(float),
                         hipMemcpyDeviceToHost),
@@ -255,7 +258,7 @@ void run_gemm_case() {
     };
 
     if (!launch(globals, 1, nullptr))
-        fail("gemm launch_mk returned false");
+        fail("gemm launch returned false");
     check_hip(hipDeviceSynchronize(), "hipDeviceSynchronize(gemm)");
     std::vector<float> actual(N * N, 0.0f);
     check_hip(hipMemcpy(actual.data(), device_c, actual.size() * sizeof(float),
@@ -346,7 +349,7 @@ void run_embedding_case() {
     };
 
     if (!launch(globals, 1, nullptr))
-        fail("embedding launch_mk returned false");
+        fail("embedding launch returned false");
     check_hip(hipDeviceSynchronize(), "hipDeviceSynchronize(embedding)");
     std::vector<float> actual(Rows * Width, 0.0f);
     check_hip(hipMemcpy(actual.data(), device_out,

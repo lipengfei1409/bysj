@@ -33,7 +33,7 @@ def _inputs(*, requires_grad=False, degree_shape=(2,)):
 class GIEBuildConfigurationTests(unittest.TestCase):
     def test_default_build_finds_the_shared_headers_and_every_kernel(self):
         # One module, one include order: patched DTK header, `include/` for the
-        # shared headers, `csrc/` for the framework, `build/` for the generated
+        # shared headers and the framework, `build/` for the generated unit and
         # kernel registry.
         root = Path(__file__).resolve().parents[2]
         extension_args = {}
@@ -54,13 +54,14 @@ class GIEBuildConfigurationTests(unittest.TestCase):
             runpy.run_path(str(root / "setup.py"), run_name="__main__")
 
         self.assertEqual(extension_args["name"], "kernels._C")
-        self.assertIn("csrc/bindings.cpp", extension_args["sources"])
+        source = extension_args["sources"][0]
+        self.assertTrue(source.endswith("build/extension.cpp"), source)
         self.assertIn("kernels/gie/gie.cpp", extension_args["sources"])
         # `include/` is the only source include dir; `build/` follows it for the
         # generated kernel registry, after any patched DTK header dir.
         include_dirs = extension_args["include_dirs"]
         self.assertIn(str(root / "include"), include_dirs)
-        self.assertNotIn(str(root / "csrc"), include_dirs)
+        self.assertFalse((root / "csrc").exists(), "csrc/ should be gone")
         self.assertGreater(include_dirs.index(str(root / "build")),
                            include_dirs.index(str(root / "include")))
 

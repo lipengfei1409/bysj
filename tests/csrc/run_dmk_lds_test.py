@@ -19,6 +19,7 @@ import re
 import shutil
 import subprocess
 import sys
+import sysconfig
 import tempfile
 from pathlib import Path
 
@@ -82,8 +83,11 @@ def main() -> int:
         hipcc,
         "-O2",
         "-std=c++17",
-        f"-I{root / 'csrc'}",
+        f"-I{root / 'include'}",
         *(f"-I{path}" for path in include_paths()),
+        # `dmk/*.h` are header-only implementations now, and they include
+        # `ops.h` -> `torch/extension.h` -> `<Python.h>`.
+        f"-I{sysconfig.get_paths()['include']}",
     ]
 
     with tempfile.TemporaryDirectory(prefix="dmk-lds-test-") as directory:
@@ -116,7 +120,6 @@ def main() -> int:
                 *common,
                 f"--offload-arch={arch}",
                 str(root / "tests" / "csrc" / "test_dmk_lds_megakernel.cpp"),
-                str(root / "csrc" / "megakernel.cpp"),
                 "-o",
                 str(device_executable),
             ],

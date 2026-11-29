@@ -1,6 +1,11 @@
+#pragma once
+
 // The persistent GEMM without roles: every wave does the whole pipeline.
 //
-// `megakernel.cpp` runs the scheduler -- a controller wave publishes instructions, a
+// Header-only like the rest of the tree: `include/bindings.h` includes it, and
+// the extension is compiled from the one translation unit `setup.py` generates.
+//
+// `megakernel.h` runs the scheduler -- a controller wave publishes instructions, a
 // loader stages, a consumer computes, a storer writes back, and per-instruction
 // semaphores order the four roles.  That is the right shape when fusing
 // *heterogeneous* operators, where one op's store is the next one's load.  For a

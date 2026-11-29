@@ -92,7 +92,7 @@ enum Opcode : int {
 };
 
 //: Slot 4 was reserved for the SO(2) conv when it was a persistent op; that op
-//: now lives in csrc/ as a plain kernel, so 4 is free again.
+//: now lives in kernels/so2_conv/ as a plain kernel, so 4 is free again.
 inline constexpr int kOpcodeUnused = 4;
 
 //: Every opcode the runtime knows. Used by the host to reject a stale table.

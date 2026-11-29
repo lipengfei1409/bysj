@@ -62,19 +62,26 @@ gate，torch 默认还会编 gfx906，那会触发 `#error`，并在错误里漂
 `setup.py` **编全部**，一个模块 `kernels._C`：
 
 ```
-include/                   全树的公共头都在这里：ops.h / checks.h / ops/** / dmk/**
-                           （kernel 私有的头，如 so2_conv/so2_conv_math.h，留在自己目录）
+include/                   全树的头文件，连实现也在里面
+├── ops.h / checks.h
+├── ops/**                 共享算子模板
+├── dmk/**                 常驻框架：dmk.h（入口声明）、megakernel.h（实现）、
+│                          gemm_flat.h（实现）、state.h / controller.h / launch.h
+└── bindings.h             唯一的 PYBIND11_MODULE
+
 kernels/<name>/<name>.cpp  11 个算子，各自带 Python binding（<name>_bind）
-csrc/bindings.cpp          唯一的 PYBIND11_MODULE
-csrc/dmk/*.cpp             常驻 megakernel 的实现（这个目录只有 .cpp，没有头）
+                           （+ 私有头 so2_conv/so2_conv_math.h）
+build/extension.cpp        setup.py 生成的唯一一个翻译单元：#include "bindings.h"
 build/kernel_registry.inc  setup.py 扫 kernels/ 生成的 kernel 清单（X-macro）
 ```
 
-`csrc/` 里一个头文件也没有：它只放实现，所有声明都在 `include/`。
+**树里没有实现目录了**：`csrc/` 已删。常驻 megakernel 和模块都做成 header-only，`setup.py` 生成
+`build/extension.cpp` 把这一个 `.h` 编进去——`PYBIND11_MODULE` 每个二进制只能有一份，所以只能有
+一个翻译单元 include 它。
 
-关键是 `csrc/` 里**不出现任何 kernel 名字**：`setup.py` 扫 `kernels/<name>/<name>.cpp`，生成
-`build/kernel_registry.inc`，`csrc/bindings.cpp` 用 X-macro 把这份清单展开成声明和调用。所以加一个
-算子只需在 `kernels/` 下放一个目录，`csrc/` 一行都不用改。
+关键是 `include/` 里**不出现任何 kernel 名字**：`setup.py` 扫 `kernels/<name>/<name>.cpp`，生成
+`build/kernel_registry.inc`，`bindings.h` 用 X-macro 把这份清单展开成声明和调用。所以加一个
+算子只需在 `kernels/` 下放一个目录。
 
 include 路径顺序是固定的，不能调换：patched DTK 头 → `include/` → `build/`。
 

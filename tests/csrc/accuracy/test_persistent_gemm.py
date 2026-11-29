@@ -2,7 +2,7 @@
 
 Two kernels, one schedule:
 
-* `csrc/dmk/megakernel.cpp` -- the scheduler: controller / loader / consumer / storer
+* `include/dmk/megakernel.h` -- the scheduler: controller / loader / consumer / storer
   waves, semaphores, page permutation.  Entry point `dmk_gemm`.
 * `csrc/dmk/gemm_flat.cpp` -- the same instruction stream executed with one role:
   cooperative staging, `__syncthreads()` instead of handshakes, and a double-buffered

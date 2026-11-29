@@ -2,7 +2,7 @@
 
 `Megakernels/megakernels/dispatch.py` is the boundary between the Python schedule
 and the C++ VM.  Ours is one call: `kernels._C.dmk_gemm`, the GEMM-only megakernel
-in `csrc/dmk/gemm_launch.cpp`.
+in `include/dmk/megakernel.h`.
 
 Keeping it in its own module means the pure-Python side (`instructions`,
 `scheduler`, `python_vm`) never imports an extension, so it works on a host.
@@ -37,7 +37,7 @@ def launch_gemm(instructions: torch.Tensor, a: torch.Tensor, b: torch.Tensor,
     """Run one persistent-GEMM launch; ``c`` is written in place."""
     if not available():
         raise RuntimeError(
-            "the persistent GEMM kernel is not built: csrc/dmk/gemm_launch.cpp is "
+            "the persistent GEMM kernel is not built: include/dmk/megakernel.h is "
             "part of kernels._C, so `python setup.py build_ext --inplace` on a DCU "
             "is what provides dmk_gemm"
         )

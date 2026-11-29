@@ -1,6 +1,6 @@
 // The dense GEMM `d = a @ b + c`: device kernels, torch entry point and Python
 // binding (`gemm_bind`) in one file.  It includes the shared headers from
-// `include/` and nothing from `csrc/`.
+// `include/` and nothing else.
 
 #include <hip/hip_runtime.h>
 #include <du_mma.h>
@@ -468,7 +468,7 @@ Tensor gemm_dense_hip(Tensor a, Tensor b, Tensor c, Tensor d) {
 
 namespace py = pybind11;
 
-// The Python binding for this kernel; see the module in csrc/bindings.cpp.
+// The Python binding for this kernel; see the module in include/bindings.h.
 void gemm_bind(pybind11::module& m) {
   m.def("gemm_dense", &gemm_dense_hip, py::arg("a"), py::arg("b"), py::arg("c"),
         py::arg("d"));

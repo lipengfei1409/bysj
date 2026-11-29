@@ -4,7 +4,7 @@
 Three things outlive `build/`, and each has cost a wasted build here:
 
     build/                     ninja objects; stale after an arch change
-    csrc/**/*_hip.cpp|.h       torch's hipify writes these *next to the sources*,
+    include/**/*_hip.cpp|.h   torch's hipify writes these *next to the sources*,
     kernels/**/*_hip.cpp|.h    and a stale copy is compiled instead of the real
                                headers -- nothing in the tree looks wrong
     python/kernels/_C*.so      `build_ext --inplace` overwrites it, `clean` leaves it
@@ -33,8 +33,8 @@ DIRECTORIES = ("build",)
 
 #: Files removed by glob, relative to the repository root.
 FILES = (
-    "csrc/**/*_hip.cpp",
-    "csrc/**/*_hip.h",
+    "include/**/*_hip.cpp",
+    "include/**/*_hip.h",
     "kernels/**/*_hip.cpp",
     "kernels/**/*_hip.h",
     "python/kernels/_C*.so",

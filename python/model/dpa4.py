@@ -14,7 +14,8 @@ The earlier per-instance GIE/RMSNorm patcher lived here too. It required an
 eager ``pt_expt`` checkpoint exposing ``deep_eval._dpmodel``, so it could not run
 on the legacy ``pt`` checkpoints this project profiles, and it duplicated
 ``model.fused_deepmd``'s registration/fallback design with a second, independent
-patch registry. It was removed; ``csrc/gie.cpp`` and ``csrc/rmsnorm.cpp`` remain
+patch registry. It was removed; ``kernels/gie/gie.cpp`` and
+``kernels/rmsnorm/rmsnorm.cpp`` remain
 as tested primitives under :mod:`kernels`, and the destination reduction of
 attention-free SO(2) convolution is served by the ``envelope`` fused seam.
 TileLang dispatch was removed from the project as well.

@@ -1,6 +1,6 @@
 """Structural tests for the ops/ + dmk/ split.
 
-``include/ops/`` owns the operator templates and the factory; ``csrc/dmk/`` owns
+``include/ops/`` owns the operator templates and the factory; ``include/dmk/`` owns
 what persistent scheduling needs.  The split is only worth anything if it holds:
 an op must not reach into the runtime, the runtime must not own op templates, and
 every pair that shares arithmetic must share it through a header rather than by
@@ -14,13 +14,13 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-#: Every header lives under `include/`; `csrc/dmk/` is implementation only.
+#: Every header, and every implementation, lives under `include/`.
 OPS = ROOT / "include" / "ops"
-DMK_HDR = ROOT / "include" / "dmk"
-DMK = ROOT / "csrc" / "dmk"
+DMK = ROOT / "include" / "dmk"
+DMK_HDR = DMK
 #: The dense GEMM kernel lives in kernels/gemm/gemm.cpp, which also builds standalone
-#: with that directory's Makefile.  It carries its own Python binding; csrc/ names no
-#: kernel -- the build generates `build/kernel_registry.inc` instead.
+#: with that directory's Makefile.  It carries its own Python binding; nothing under
+#: `include/` names a kernel -- the build generates `build/kernel_registry.inc`.
 GEMM_KERNEL = ROOT / "kernels" / "gemm" / "gemm.cpp"
 GEMM_ADAPTER = ROOT / "kernels" / "gemm" / "gemm.cpp"
 
@@ -39,7 +39,7 @@ class NamespaceTests(unittest.TestCase):
     """Which namespace each shared name lives in -- the mistake that cost two builds."""
 
     def test_the_launcher_qualifies_every_shared_name(self) -> None:
-        launcher = (DMK / "megakernel.cpp").read_text()
+        launcher = (DMK / "megakernel.h").read_text()
         # `tensor` and `config` are aliases inside dmk::mk, not members of dmk;
         # kLaunchBytes is in ops, not in ops::config.
         for wrong in ("dmk::tensor::", "dmk::config::", "dmk::mk::config::kLaunchBytes"):
@@ -96,7 +96,7 @@ class StandaloneKernelNamespaceTests(unittest.TestCase):
 
     def test_the_flat_kernel_inherits_the_runtime_aliases(self) -> None:
         # It lives in dmk::mk, where megakernel.h already aliases config/lds/tensor.
-        flat = (DMK / "gemm_flat.cpp").read_text()
+        flat = (DMK / "gemm_flat.h").read_text()
         self.assertIn("namespace dmk::mk {", flat)
         # config comes from megakernel.h; the fragment API does not, because only a
         # kernel uses it -- and using it without the alias was this file's first build
@@ -251,8 +251,8 @@ class KernelLinkageTests(unittest.TestCase):
     #: file -> the named namespace its kernel is declared in
     KERNELS = {
         "kernels/gemm/gemm.cpp": "namespace gemm {",
-        "csrc/dmk/gemm_flat.cpp": "namespace dmk::mk {",
-        "csrc/dmk/megakernel.cpp": "namespace dmk::mk {",
+        "include/dmk/gemm_flat.h": "namespace dmk::mk {",
+        "include/dmk/megakernel.h": "namespace dmk::mk {",
     }
 
     def test_every_device_kernel_has_external_linkage(self) -> None:
@@ -358,9 +358,9 @@ class PreprocessorBalanceTests(unittest.TestCase):
     """
 
     def test_kernel_sources_have_balanced_conditionals(self) -> None:
-        for name in ("kernels/gemm/gemm.cpp", "csrc/bindings.cpp",
+        for name in ("kernels/gemm/gemm.cpp", "include/bindings.h",
                      "include/dmk/dmk.h", "include/dmk/launch.h",
-                     "csrc/dmk/gemm_flat.cpp", "csrc/dmk/megakernel.cpp"):
+                     "include/dmk/gemm_flat.h", "include/dmk/megakernel.h"):
             text = (ROOT / name).read_text()
             opens = len(re.findall(r"^\s*#if", text, re.MULTILINE))
             closes = len(re.findall(r"^\s*#endif", text, re.MULTILINE))
@@ -377,10 +377,10 @@ class PreprocessorBalanceTests(unittest.TestCase):
 class BuildIncludePathTests(unittest.TestCase):
     """A cwd-relative include dir breaks every header include from a subdirectory."""
 
-    def test_the_csrc_include_dir_is_absolute(self) -> None:
+    def test_the_include_dirs_are_absolute(self) -> None:
         # torch's ninja backend runs the compiler from the build temp directory,
-        # so `-Icsrc` points at nothing there and `csrc/dmk/*.cpp` cannot see
-        # `ops.h` (or `ops/...` from any header).  It must be absolute.
+        # so a relative `-Iinclude` points at nothing there and no header can be
+        # found.  Every include dir must be absolute.
         setup_py = (ROOT / "setup.py").read_text()
         self.assertIn("ROOT = pathlib.Path(__file__).resolve().parent", setup_py)
         self.assertIn("INCLUDE = ROOT / \"include\"", setup_py)
@@ -388,7 +388,7 @@ class BuildIncludePathTests(unittest.TestCase):
         self.assertNotIn('include_dirs=["include"]', setup_py)
 
     def test_the_launcher_reaches_the_operator_headers(self) -> None:
-        launcher = (DMK / "megakernel.cpp").read_text()
+        launcher = (DMK / "megakernel.h").read_text()
         for used in ('#include "ops/gemm.h"', '#include "ops/noop.h"'):
             self.assertIn(used, launcher)
         # `#include "ops.h"` resolves only through the include dir, which is the
@@ -435,10 +435,10 @@ class GemmWaveContractTests(unittest.TestCase):
         # A kernel compiled without `__launch_bounds__` gets hipcc's default, and the
         # three service waves beyond it are silently dropped at launch: correct for a
         # single-tile shape, wrong for everything else.
-        kernel = (DMK / "megakernel.cpp").read_text()
+        kernel = (DMK / "megakernel.h").read_text()
         self.assertIn("__launch_bounds__(config::kThreads) mk_all", kernel)
         # the role-free kernel declares its own block: it is not the scheduler's
-        flat = (DMK / "gemm_flat.cpp").read_text()
+        flat = (DMK / "gemm_flat.h").read_text()
         self.assertIn("__launch_bounds__(kFlatThreads)", flat)
         self.assertNotIn("config::kThreads", flat)
         self.assertIn("kFlatWaves = 4", flat)
@@ -462,15 +462,13 @@ class LayoutTests(unittest.TestCase):
                          "lds.h", "state.h"):
             self.assertIn(expected, names)
 
-    def test_dmk_is_implementation_only(self) -> None:
-        # `csrc/dmk/` holds no headers at all: they are in `include/dmk/`, with
-        # every other header in the tree.
-        self.assertEqual({p.name for p in DMK.glob("*.h")}, set())
-        self.assertEqual({p.name for p in DMK.glob("*.cpp")},
-                         {"megakernel.cpp", "gemm_flat.cpp"})
-        self.assertEqual({p.name for p in DMK_HDR.glob("*.h")},
-                         {"dmk.h", "megakernel.h", "state.h", "controller.h",
-                          "launch.h"})
+    def test_dmk_is_headers_only(self) -> None:
+        # Nothing in the tree is compiled on its own any more: `include/dmk/` is
+        # six headers, and the extension is built from one generated unit.
+        self.assertEqual({p.name for p in DMK.glob("*.cpp")}, set())
+        self.assertEqual({p.name for p in DMK.glob("*.h")},
+                         {"dmk.h", "megakernel.h", "gemm_flat.h", "state.h",
+                          "controller.h", "launch.h"})
 
     def test_ops_never_include_anything_under_dmk(self) -> None:
         # The rule, no exceptions: an operator header may not depend on the
@@ -544,7 +542,7 @@ class LayoutTests(unittest.TestCase):
                         )
 
 
-ORDINARY = ROOT / "csrc" / "so2_conv.cpp"
+ORDINARY = ROOT / "kernels" / "so2_conv" / "so2_conv.cpp"
 
 
 class SpecificOptimisationTests(unittest.TestCase):

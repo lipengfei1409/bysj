@@ -46,17 +46,16 @@ class RMSNormBuildConfigurationTests(unittest.TestCase):
         extension, setup_kwargs = self._capture_native_extension()
         self.assertEqual(extension["name"], "kernels._C")
         sources = extension["sources"]
-        self.assertEqual(sources[:3], ["csrc/bindings.cpp",
-                                       "csrc/dmk/megakernel.cpp",
-                                       "csrc/dmk/gemm_flat.cpp"])
+        # One generated unit carries the whole framework and the module; every
+        # other source is a kernel.
+        self.assertTrue(sources[0].endswith("build/extension.cpp"), sources[0])
         self.assertEqual(
-            sorted(sources[3:]),
+            sorted(sources[1:]),
             sorted(f"kernels/{name}/{name}.cpp" for name in (
                 "blockdiag", "edge_combine", "force_assembly", "gemm", "gie",
                 "monomial", "rmsnorm", "segment_softmax", "segment_sum",
                 "slot_ops", "so2_conv")),
         )
-        self.assertNotIn("csrc/bindings_dmk.cpp", sources)
         self.assertEqual(extension["define_macros"], [])
         # Only `build_ext`: the residue cleanup lives in tools/clean_build.py,
         # because subclassing a distutils command inside setup.py broke `setup()`

@@ -169,8 +169,8 @@ class BuildLogTests(unittest.TestCase):
         # vendored distutils at setup.py import time broke `setup()` itself on one
         # install ("MinimalDistribution has no attribute set_defaults").
         tool = (ROOT / "tools" / "clean_build.py").read_text()
-        self.assertIn("csrc/**/*_hip.cpp", tool)
-        self.assertIn("csrc/**/*_hip.h", tool)
+        self.assertIn("include/**/*_hip.cpp", tool)
+        self.assertIn("include/**/*_hip.h", tool)
         self.assertIn("python/kernels/_C*.so", tool)
         self.assertIn("DIRECTORIES = (\"build\",)", tool)
         self.assertNotIn("CleanBuild", (ROOT / "setup.py").read_text())
@@ -257,7 +257,7 @@ class BuildLogTests(unittest.TestCase):
         self.assertIn("constexpr int kPad = DPA4_DENSE_PAD", dense)
 
     def test_the_device_tests_detect_engine_support(self) -> None:
-        # `csrc/` and `tests/` can be at different revisions on a host that pulls
+        # `tests/csrc/` and the package can be at different revisions on a host that pulls
         # nothing but the kernel: a missing `flat` keyword must downgrade the
         # measurement, not raise TypeError once per shape.
         for name in ("tests/csrc/latency/test_persistent_gemm_latency.py",

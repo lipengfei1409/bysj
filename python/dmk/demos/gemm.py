@@ -2,7 +2,7 @@
 
 A demo is what `mk.py` loads: it knows a model's shapes, builds the instruction
 sequence for it, and says how to verify the result.  Ours is a single dense GEMM
-because that is the op pack the runtime builds (`csrc/dmk/gemm_launch.cpp`).
+because that is the op pack the runtime builds (`include/dmk/megakernel.h`).
 
     model = GemmDemo(m=256, n=256, k=256, cus=4)
     globals_ = model.globals(device="cuda")

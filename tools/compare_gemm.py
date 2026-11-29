@@ -9,7 +9,7 @@ Two engines, the same operands:
     dense     kernels/gemm/gemm.cpp: 128x64 block tile, float4 staging, DUMMA m16n16k8
 
 `--with-persistent` adds the two instruction-stream kernels (`scheduled` from
-`csrc/dmk/megakernel.cpp`, `flat` from `csrc/dmk/gemm_flat.cpp`).  They are off by
+`include/dmk/megakernel.h`, `flat` from `include/dmk/gemm_flat.h`).  They are off by
 default because the question this answers is "how far is the ordinary kernel from the
 library", and the persistent engines measure a different design (16x16 tiles, so a
 quarter of the arithmetic intensity).

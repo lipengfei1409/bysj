@@ -1,7 +1,7 @@
 """SO(2) convolution, ordinary kernel entry point (C8).
 
 The same per-edge span also exists as a megakernel operator
-(``include/ops/so2_conv_op.h``, run under the persistent VM in ``csrc/dmk/``), but
+(``include/ops/so2_conv_op.h``, run under the persistent VM in ``include/dmk/``), but
 that one is source-only for now.  This wrapper reaches the launch-a-kernel
 version in ``kernels/so2_conv/so2_conv.cpp`` -- wired like every other operator
 here -- so the shared arithmetic in ``kernels/so2_conv/so2_conv_math.h`` can be
