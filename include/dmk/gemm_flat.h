@@ -259,15 +259,10 @@ gemm_flat(const MkGlobals g) {
 }  // namespace dmk::mk
 
 #ifndef __HIP_DEVICE_COMPILE__
-namespace {
-
-using namespace dmk;
-
-bool tileable(int64_t m, int64_t n, int64_t k) {
-    return m % 16 == 0 && n % 16 == 0 && k % 16 == 0;
-}
-
-}  // namespace
+// `tileable` is not repeated here: `dmk/megakernel.h` defines it, this header
+// includes that one, and both now end up in the same translation unit -- two
+// anonymous namespaces in one TU are one namespace, so a second copy is a
+// redefinition rather than a shadow.
 
 Tensor dmk_gemm_flat_hip(Tensor instructions, Tensor matrix_a, Tensor matrix_b,
                          Tensor matrix_c) {

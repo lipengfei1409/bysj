@@ -6,7 +6,10 @@ Three things outlive `build/`, and each has cost a wasted build here:
     build/                     ninja objects; stale after an arch change
     include/**/*_hip.cpp|.h   torch's hipify writes these *next to the sources*,
     kernels/**/*_hip.cpp|.h    and a stale copy is compiled instead of the real
-                               headers -- nothing in the tree looks wrong
+                               headers -- nothing in the tree looks wrong.  The
+                               build turns hipify off now, so these only appear in
+                               trees built before that switch (or by a torch that
+                               ignores it) -- still worth removing
     python/kernels/_C*.so      `build_ext --inplace` overwrites it, `clean` leaves it
 
 This lives in a script rather than as a `setup.py` command on purpose: subclassing

@@ -341,6 +341,32 @@ def _error_lines(text: str) -> list[str]:
     return seen
 
 
+def _disable_hipify() -> bool:
+    """Make torch's hipify pass a no-op, when it is there at all.
+
+    `CUDAExtension` hipifies every HIP build, and with
+    `is_pytorch_extension=True` it writes `<name>_hip.h` copies *next to the
+    sources* rather than into the build directory.  This tree is HIP-native
+    (`hipLaunchKernelGGL` everywhere, no `<<< >>>`), so the pass rewrites nothing
+    and only leaves files that outlive the build -- and that the compiler then
+    names in its diagnostics (`include/dmk/gemm_flat_hip.h:268`).
+
+    The call site is
+
+        hipify_result[s_abs].hipified_path if s_abs in hipify_result else s_abs
+
+    so it already tolerates a missing key: an empty mapping means "compile
+    exactly what I passed you".  That is the whole patch -- no source mapping,
+    no copies, no rewriting.
+    """
+    try:
+        from torch.utils.cpp_extension import hipify_python
+    except ImportError:  # a torch without the HIP extras
+        return False
+    hipify_python.hipify = lambda *args, **kwargs: {}
+    return True
+
+
 class QuietBuildExt(BuildExtension):
     """Build with the compiler's output in `build/build.log`.
 
@@ -350,6 +376,9 @@ class QuietBuildExt(BuildExtension):
     """
 
     def build_extensions(self) -> None:
+        if _disable_hipify():
+            print("note: torch's hipify pass is off -- these sources are HIP "
+                  "already, so they are compiled as written")
         BUILD_LOG.parent.mkdir(parents=True, exist_ok=True)
         # The compiler is a child process and inherits the file descriptors, so a
         # Python-level redirect captures nothing; dup2 moves the descriptors
