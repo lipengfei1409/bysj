@@ -104,10 +104,10 @@ class LdsStrideTests(unittest.TestCase):
 
     def test_the_stage_strides_are_padded(self) -> None:
         dense = (ROOT / "csrc" / "gemm.cpp").read_text()
-        self.assertIn("static constexpr int stride_a = kStageK + kPad;", dense)
+        self.assertIn("static constexpr int stride_a = kt + kPad;", dense)
         self.assertIn("static constexpr int stride_b = NT + kPad;", dense)
-        # `kStageK` counts k values; there is no second factor of kKT anywhere
-        self.assertNotIn("kStageK * kKT", dense)
+        # `kt` counts k values per stage; it is a whole number of k8 fragments
+        self.assertNotIn("kt * kKT", dense)
         # the fragment loader is told the padded stride, which is the whole point
         self.assertIn("static_cast<unsigned>(G::stride_a)", dense)
         self.assertIn("static_cast<unsigned>(G::stride_b)", dense)
@@ -138,12 +138,12 @@ class LdsStrideTests(unittest.TestCase):
 class StageIndexMathTests(unittest.TestCase):
     """The staging index math, as the kernel computes it.
 
-    Two constants mean "count of k values": `kStageK`, and the padded row strides derived
-    from it.  Treating `kStageK` as a *tile* width instead made each thread address a
-    64-wide row inside an 8-wide stage, which wrote past its row and read the wrong
-    element -- 96% of the output wrong, with no compilation error.  This models the same
-    arithmetic and asserts the two properties that failure broke: every stage element is
-    visited exactly once, and no visit leaves its row.
+    The k stage width `kt` and the padded row strides derived from it.  Treating the k
+    count as a *tile* width instead made each thread address a 64-wide row inside an
+    8-wide stage, which wrote past its row and read the wrong element -- 96% of the output
+    wrong, with no compilation error.  This models the same arithmetic and asserts the two
+    properties that failure broke: every stage element is visited exactly once, and no
+    visit leaves its row.
     """
 
     #: Mirrors the defaults in csrc/gemm.cpp.
@@ -178,13 +178,13 @@ class StageIndexMathTests(unittest.TestCase):
         dense = (ROOT / "csrc" / "gemm.cpp").read_text()
         self.assertIn("const int row = slot / width;", dense)
         self.assertIn("const int col = slot % width;", dense)
-        self.assertNotIn("kStageK * kKT", dense)
+        self.assertNotIn("kt * kKT", dense)
         # A passes its k count as the tile width, B passes n: one walk, two meanings
-        self.assertIn("walk(G::slots_a, kStageK, G::stride_a", dense)
+        self.assertIn("walk(G::slots_a, G::kt, G::stride_a", dense)
         self.assertIn("walk(G::slots_b, G::nt, G::stride_b", dense)
         for bound in ("stride_a * 4 % 16 == 0",
-                      "slots_a == MT * kStageK",
-                      "slots_b == kStageK * NT",
+                      "slots_a == MT * kt",
+                      "slots_b == kt * NT",
                       "regs_a * kThreads >= slots_a"):
             self.assertIn(bound, dense)
 
@@ -196,8 +196,8 @@ class TileShapeTests(unittest.TestCase):
         dense = (ROOT / "csrc" / "gemm.cpp").read_text()
         self.assertIn("const Variant kVariants[] = {", dense)
         # the geometry is named by its shape, not a nickname
-        self.assertIn("{128, 64, &dense_gemm::dense_kernel_128x64}", dense)
-        self.assertIn("{64, 64, &dense_gemm::dense_kernel_64x64}", dense)
+        self.assertIn("{128, 64, 8, &dense_gemm::dense_kernel_128x64}", dense)
+        self.assertIn("{64, 64, 8, &dense_gemm::dense_kernel_64x64}", dense)
         # the shape dispatch: first geometry whose grid fills the device wins
         self.assertIn("if (blocks(variant) >= cus) return variant;", dense)
 
@@ -205,7 +205,8 @@ class TileShapeTests(unittest.TestCase):
         dense = (ROOT / "csrc" / "gemm.cpp").read_text()
         for line in ("static constexpr int rows_per_wave = MT / kWaves;",
                      "static constexpr int fragments = row_halves * groups;",
-                     "static constexpr int stride_a = kStageK + kPad;",
+                     "static constexpr int stride_a = kt + kPad;",
+                     "static constexpr int kt = KK;",
                      "static constexpr int stride_b = NT + kPad;",
                      "static constexpr int chunk_rows = DPA4_DENSE_CCHUNK ? 16 : MT;"):
             self.assertIn(line, dense)
@@ -214,7 +215,7 @@ class TileShapeTests(unittest.TestCase):
         # Eight independent accumulator chains are the point of the wider tile; they only
         # help if the loads are issued together instead of one per mma.
         dense = (ROOT / "csrc" / "gemm.cpp").read_text()
-        loop = dense[dense.index("for (int step = 0; step < kSteps; ++step)"):
+        loop = dense[dense.index("for (int step = 0; step < G::steps; ++step)"):
                      dense.index("// One barrier covers both")]
         first_mma = loop.index("dumma::mma(")
         self.assertLess(loop.index("a_fragment[half]"), first_mma)

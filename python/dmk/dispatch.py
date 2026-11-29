@@ -53,14 +53,23 @@ def dense_available() -> bool:
     return True
 
 
-def launch_dense(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
-    """Run the ordinary (non-persistent) dense GEMM; returns a new tensor."""
+def launch_dense(a: torch.Tensor, b: torch.Tensor,
+                  c: torch.Tensor | None = None) -> torch.Tensor:
+    """Run the ordinary (non-persistent) dense GEMM: `d = a @ b + c`.
+
+    `c` defaults to zeros, so `launch_dense(a, b)` is the plain product; pass it to fuse
+    an accumulate.  Returns the new `d` tensor.
+    """
     if not dense_available():
         raise RuntimeError(
             "the dense GEMM is not built: gemm_dense is part of kernels._C, so "
             "`python setup.py build_ext --inplace` on a DCU provides it"
         )
-    return _extension("gemm_dense").gemm_dense(a, b)
+    m, n = a.shape[0], b.shape[1]
+    if c is None:
+        c = torch.zeros((m, n), device=a.device, dtype=a.dtype)
+    d = torch.empty((m, n), device=a.device, dtype=a.dtype)
+    return _extension("gemm_dense").gemm_dense(a, b, c, d)
 
 
 def flat_available() -> bool:

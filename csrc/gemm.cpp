@@ -1,4 +1,4 @@
-// An ordinary dense GEMM: no instruction stream, no pages, no roles.
+// An ordinary dense GEMM `d = a @ b + c`: no instruction stream, no pages, no roles.
 //
 // The persistent kernels in `csrc/dmk/` exist to fuse many short operators.  For one
 // dense product they carry bookkeeping that buys nothing, and their 16x16 output tile
@@ -7,19 +7,18 @@
 // kernel to measure against:
 //
 //   block tile   128x64 (10.7 MAC/byte) or 64x64 (8 MAC/byte), chosen per shape
+//   k tile       8     (DUMMA m16n16k8; float32 has no k16 fragment)
 //   wave         32 rows of the tile: two 16-row halves by four 16-wide column groups,
 //                i.e. eight accumulators, which is what gives the scheduler something to
 //                hide the fragment loads behind
-//   k step       8     (DUMMA m16n16k8; float32 has no k16 fragment)
 //   staging      two buffers of A and B, filled one k-block ahead through registers, so
 //                the global reads overlap the mma instead of preceding it
-//   epilogue     one wave's rows through a small C stage, so the whole-tile buffer does
+//   epilogue     `d = acc + c`, written one 16-row strip at a time so the C buffer does
 //                not cost the second block per CU
 //
 // Two tiles are instantiated because one does not fit all shapes: a 128x64 tile halves
-// the grid, and a 512^3 product only has 32 such blocks against 120 CUs -- it runs at
-// 27% occupancy of the part while the same kernel at 4096^3 reaches 0.52x rocBLAS.
-// Picking the tile from the shape costs one branch at launch.
+// the grid, and a 512^3 product only has 32 such blocks against 120 CUs.  Picking the
+// tile from the shape costs one branch at launch.
 //
 // Edges are handled by predicate rather than by requiring multiples of the tile: the
 // stage zero-fills what is out of bounds and the epilogue skips it, so M, N and K may be
@@ -56,23 +55,17 @@ namespace dumma = ops::dumma;
 // profiler: each one changes exactly one decision, and the others stay put.
 //
 //   DPA4_DENSE_PAD      row padding in floats (0 disables: the conflict hypothesis)
-//   DPA4_DENSE_KSTAGE   k8 steps staged per buffer (1 = a barrier every 8 of k)
-//   DPA4_DENSE_CCHUNK   0 = whole-tile epilogue buffer instead of one wave's rows
+//   DPA4_DENSE_CCHUNK   0 = whole-tile epilogue buffer instead of one 16-row strip
 #ifndef DPA4_DENSE_PAD
 #define DPA4_DENSE_PAD 4
-#endif
-#ifndef DPA4_DENSE_KSTAGE
-#define DPA4_DENSE_KSTAGE 1
 #endif
 #ifndef DPA4_DENSE_CCHUNK
 #define DPA4_DENSE_CCHUNK 1
 #endif
 constexpr int kPad = DPA4_DENSE_PAD;
-constexpr int kSteps = DPA4_DENSE_KSTAGE;
 constexpr int kKT = 8;   // m16n16k8: the widest float32 fragment
 constexpr int kWaves = 4;
 constexpr int kThreads = kWaves * config::kWaveSize;
-constexpr int kStageK = kKT * kSteps;   // k values per stage buffer
 
 using AFragment = ::du::dumma::DUFragment<::du::dumma::matrix_a, 16, 16, kKT, float,
                                           ::du::dumma::row_major>;
@@ -85,15 +78,19 @@ using Accumulator =
 struct DenseGemm {
     ops::tensor::Tensor<const float, 2, ops::tensor::MemorySpace::HBM> a;  // (M, K)
     ops::tensor::Tensor<const float, 2, ops::tensor::MemorySpace::HBM> b;  // (K, N)
-    ops::tensor::Tensor<float, 2, ops::tensor::MemorySpace::HBM> c;        // (M, N)
+    ops::tensor::Tensor<const float, 2, ops::tensor::MemorySpace::HBM> c;  // (M, N) addend
+    ops::tensor::Tensor<float, 2, ops::tensor::MemorySpace::HBM> d;        // (M, N) result
 
     DMK_HOST_DEVICE bool valid() const {
-        if (a.data == nullptr || b.data == nullptr || c.data == nullptr) return false;
-        const size_t m = c.shape.dims[0];
-        const size_t n = c.shape.dims[1];
+        if (a.data == nullptr || b.data == nullptr || c.data == nullptr ||
+            d.data == nullptr)
+            return false;
+        const size_t m = d.shape.dims[0];
+        const size_t n = d.shape.dims[1];
         const size_t k = a.shape.dims[1];
         return m != 0 && n != 0 && k != 0 && a.shape.dims[0] == m &&
-               b.shape.dims[0] == k && b.shape.dims[1] == n;
+               b.shape.dims[0] == k && b.shape.dims[1] == n &&
+               c.shape.dims[0] == m && c.shape.dims[1] == n;
     }
 };
 
@@ -106,29 +103,32 @@ struct DenseGemm {
 //: in means either a DTK loader that takes a swizzle mode or hand-rolled `ds_read`
 //: fragment packing; padding keeps the layout the loader understands and only changes the
 //: stride, so it cannot be silently wrong.
-template <int MT, int NT>
+template <int MT, int NT, int KK = 8>
 struct Tile {
     static constexpr int mt = MT;
     static constexpr int nt = NT;
+    //: k values staged per buffer (a multiple of kKT, so `steps` k8 fragments).
+    static constexpr int kt = KK;
+    static constexpr int steps = KK / kKT;
     static constexpr int rows_per_wave = MT / kWaves;
     static constexpr int row_halves = rows_per_wave / 16;
     static constexpr int groups = NT / 16;
     static constexpr int fragments = row_halves * groups;
 
-    //: A row is kStageK k values plus padding (48 B / 80 B, both 16 B aligned); a B row is
-    //: NT plus padding, which shifts each row by four banks instead of the whole cycle.
-    static constexpr int stride_a = kStageK + kPad;
+    //: A row is `kt` k values plus padding; a B row is NT plus padding, which shifts each
+    //: row by four banks instead of the whole cycle.
+    static constexpr int stride_a = kt + kPad;
     static constexpr int stride_b = NT + kPad;
 
     static constexpr int stage_a = MT * stride_a;
-    static constexpr int stage_b = kStageK * stride_b;
+    static constexpr int stage_b = kt * stride_b;
     //: The epilogue buffer is the largest single allocation at a wide tile (MT*NT floats),
     //: so by default it holds one 16-row strip and every (wave, half) writes it in turn.
     static constexpr int chunk_rows = DPA4_DENSE_CCHUNK ? 16 : MT;
     static constexpr int stage_c = chunk_rows * NT;
 
-    static constexpr int slots_a = MT * kStageK;
-    static constexpr int slots_b = kStageK * NT;
+    static constexpr int slots_a = MT * kt;
+    static constexpr int slots_b = kt * NT;
     static constexpr int regs_a = (slots_a + kThreads - 1) / kThreads;
     static constexpr int regs_b = (slots_b + kThreads - 1) / kThreads;
 
@@ -139,9 +139,10 @@ struct Tile {
     static_assert(NT % 16 == 0, "the tile width must be whole 16-wide groups");
     static_assert(stride_a * 4 % 16 == 0 && stride_b * 4 % 16 == 0,
                   "a padded row must stay 16 B aligned for the fragment loader");
-    static_assert(stage_b == kStageK * stride_b, "B rows are k values");
-    static_assert(slots_a == MT * kStageK, "A stage is MT rows of kStageK columns");
-    static_assert(slots_b == kStageK * NT, "B stage is kStageK rows of NT columns");
+    static_assert(kt % kKT == 0, "the k stage must be whole k8 fragments");
+    static_assert(stage_b == kt * stride_b, "B rows are k values");
+    static_assert(slots_a == MT * kt, "A stage is MT rows of kt columns");
+    static_assert(slots_b == kt * NT, "B stage is kt rows of NT columns");
     static_assert(regs_a * kThreads >= slots_a, "the register split must cover the stage");
     static_assert(regs_b * kThreads >= slots_b, "the register split must cover the stage");
 };
@@ -178,25 +179,27 @@ __device__ __forceinline__ void stage_block(bool store, const DenseGemm& g, size
             }
         }
     };
-    walk(G::slots_a, kStageK, G::stride_a, a_stage, g.a.data, g.a.layout.strides[0], m0,
+    walk(G::slots_a, G::kt, G::stride_a, a_stage, g.a.data, g.a.layout.strides[0], m0,
          k0, g.a.shape.dims[0], g.a.shape.dims[1], regs_a);
     walk(G::slots_b, G::nt, G::stride_b, b_stage, g.b.data, g.b.layout.strides[0], k0,
          n0, g.b.shape.dims[0], g.b.shape.dims[1], regs_b);
 }
 
-//: Copy the C stage out to HBM, one thread per element.
+//: Store the accumulator strip to HBM as `d = acc + c`, one thread per element.
 template <class G>
 __device__ __forceinline__ void write_chunk(const DenseGemm& g, const float* stage,
                                             size_t m0, size_t n0) {
-    const size_t stride = g.c.layout.strides[0];
+    const size_t d_stride = g.d.layout.strides[0];
+    const size_t c_stride = g.c.layout.strides[0];
     for (int slot = static_cast<int>(threadIdx.x); slot < G::stage_c;
          slot += kThreads) {
         const int row = slot / G::nt;
         const int col = slot % G::nt;
         const size_t absolute_row = m0 + static_cast<size_t>(row);
         const size_t absolute_col = n0 + static_cast<size_t>(col);
-        if (absolute_row < g.c.shape.dims[0] && absolute_col < g.c.shape.dims[1])
-            g.c.data[absolute_row * stride + absolute_col] = stage[slot];
+        if (absolute_row < g.d.shape.dims[0] && absolute_col < g.d.shape.dims[1])
+            g.d.data[absolute_row * d_stride + absolute_col] =
+                stage[slot] + g.c.data[absolute_row * c_stride + absolute_col];
     }
 }
 
@@ -245,8 +248,8 @@ __device__ __forceinline__ void dense_body(const DenseGemm& g) {
                    regs_b);
     __syncthreads();
 
-    for (size_t k0 = 0, buffer = 0; k0 < k_total; k0 += kStageK, buffer ^= 1) {
-        const size_t next = k0 + kStageK;
+    for (size_t k0 = 0, buffer = 0; k0 < k_total; k0 += G::kt, buffer ^= 1) {
+        const size_t next = k0 + G::kt;
         // Issue the next block's global reads now: their latency overlaps the mma below
         // instead of being paid at the top of the next iteration.  With one buffer those
         // reads cannot land until this buffer is free, so they are stored after the
@@ -257,7 +260,7 @@ __device__ __forceinline__ void dense_body(const DenseGemm& g) {
         float* a_stage = stage_a_buffer[buffer];
         float* b_stage = stage_b_buffer[buffer];
 #pragma unroll
-        for (int step = 0; step < kSteps; ++step) {
+        for (int step = 0; step < G::steps; ++step) {
 #pragma unroll
             for (int half = 0; half < G::row_halves; ++half) {
                 dumma::ld_matrix(a_fragment[half],
@@ -339,12 +342,12 @@ __device__ __forceinline__ void dense_body(const DenseGemm& g) {
 //: Each geometry gets a plain kernel.
 __global__ void __launch_bounds__(kThreads)
 dense_kernel_128x64(const DenseGemm g) {
-    dense_body<Tile<128, 64>>(g);
+    dense_body<Tile<128, 64, 8>>(g);
 }
 
 __global__ void __launch_bounds__(kThreads)
 dense_kernel_64x64(const DenseGemm g) {
-    dense_body<Tile<64, 64>>(g);
+    dense_body<Tile<64, 64, 8>>(g);
 }
 
 }  // namespace dense_gemm
@@ -357,12 +360,13 @@ namespace {
 struct Variant {
     int mt;
     int nt;
+    int kt;
     void (*launch)(dense_gemm::DenseGemm);
 };
 
 const Variant kVariants[] = {
-    {128, 64, &dense_gemm::dense_kernel_128x64},
-    {64, 64, &dense_gemm::dense_kernel_64x64},
+    {128, 64, 8, &dense_gemm::dense_kernel_128x64},
+    {64, 64, 8, &dense_gemm::dense_kernel_64x64},
 };
 
 int device_cus() {
@@ -398,27 +402,30 @@ const Variant& choose_variant(int64_t m, int64_t n) {
 
 }  // namespace
 
-Tensor gemm_dense_hip(Tensor matrix_a, Tensor matrix_b) {
-    f32(matrix_a);
-    f32(matrix_b);
-    TORCH_CHECK(matrix_a.dim() == 2 && matrix_b.dim() == 2, "matrices must be 2-D");
-    TORCH_CHECK(matrix_a.size(1) == matrix_b.size(0),
-                "expected A (M,K) and B (K,N); got K = ", matrix_a.size(1), " and ",
-                matrix_b.size(0));
-    same_device(matrix_a, {matrix_b});
+Tensor gemm_dense_hip(Tensor a, Tensor b, Tensor c, Tensor d) {
+    f32(a);
+    f32(b);
+    f32(c);
+    f32(d);
+    TORCH_CHECK(a.dim() == 2 && b.dim() == 2, "matrices must be 2-D");
+    TORCH_CHECK(a.size(1) == b.size(0),
+                "expected A (M,K) and B (K,N); got K = ", a.size(1), " and ",
+                b.size(0));
+    const int64_t m = a.size(0);
+    const int64_t n = b.size(1);
+    TORCH_CHECK(c.size(0) == m && c.size(1) == n,
+                "expected C (M,N) to match A and B");
+    TORCH_CHECK(d.size(0) == m && d.size(1) == n,
+                "expected D (M,N) to match A and B");
+    same_device(a, {b, c, d});
 
-    const int64_t m = matrix_a.size(0);
-    const int64_t n = matrix_b.size(1);
-    const at::cuda::OptionalCUDAGuard guard(matrix_a.device());
-    Tensor matrix_c = torch::empty({m, n}, matrix_a.options());
+    const at::cuda::OptionalCUDAGuard guard(a.device());
 
     dense_gemm::DenseGemm g{};
-    at::Tensor a_handle = matrix_a;
-    at::Tensor b_handle = matrix_b;
-    at::Tensor c_handle = matrix_c;
-    ops::tensor::from_torch(a_handle, g.a);
-    ops::tensor::from_torch(b_handle, g.b);
-    ops::tensor::from_torch(c_handle, g.c);
+    ops::tensor::from_torch(a, g.a);
+    ops::tensor::from_torch(b, g.b);
+    ops::tensor::from_torch(c, g.c);
+    ops::tensor::from_torch(d, g.d);
     TORCH_CHECK(g.valid(), "the dense GEMM operands are not consistent");
 
     const Variant* variant = choose_variant(m, n);
@@ -433,11 +440,11 @@ Tensor gemm_dense_hip(Tensor matrix_a, Tensor matrix_b) {
                                  reinterpret_cast<const void*>(variant->launch)) ==
             hipSuccess) {
             std::printf(
-                "dense gemm: tile=%dx%d regs=%d static_lds=%zu B threads=%d "
-                "grid=(%u,%u) kStageK=%d\n",
-                variant->mt, variant->nt, attributes.numRegs,
+                "dense gemm: tile=%dx%dx%d regs=%d static_lds=%zu B threads=%d "
+                "grid=(%u,%u)\n",
+                variant->mt, variant->nt, variant->kt, attributes.numRegs,
                 static_cast<size_t>(attributes.sharedSizeBytes), dense_gemm::kThreads,
-                grid.x, grid.y, dense_gemm::kStageK);
+                grid.x, grid.y);
             std::fflush(stdout);
         }
     }
@@ -445,6 +452,6 @@ Tensor gemm_dense_hip(Tensor matrix_a, Tensor matrix_b) {
     variant->launch<<<grid, dense_gemm::kThreads, 0,
                       at::cuda::getCurrentCUDAStream()>>>(g);
     launch_check();
-    return matrix_c;
+    return d;
 }
 #endif  // __HIP_DEVICE_COMPILE__
