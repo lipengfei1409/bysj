@@ -75,13 +75,6 @@ namespace dumma = ops::dumma;
 #ifndef DPA4_DENSE_INPLACE
 #define DPA4_DENSE_INPLACE 0
 #endif
-//: Blocks that walk the output in column-major order reuse neither operand well.  With
-//: this many tiles grouped in the row direction first, a run of consecutive blocks covers
-//: a square patch of the output, so the A and B tiles it touches stay in L2 for the whole
-//: patch instead of each block streaming its own.  0 disables the remap.
-#ifndef DPA4_DENSE_SWIZZLE
-#define DPA4_DENSE_SWIZZLE 8
-#endif
 
 constexpr int kPad = DPA4_DENSE_PAD;
 constexpr int kSteps = DPA4_DENSE_KSTAGE;
@@ -169,68 +162,42 @@ struct Tile {
     static_assert(regs_b * kThreads >= slots_b, "the register split must cover the stage");
 };
 
-//: Read the next k-block of A and B into registers.
+//: Read a k-block into registers (`store == false`) or write it into the padded stage
+//: (`store == true`).
 //:
-//: Two stage buffers plus this split are what turn two barriers per k-block into one: the
-//: global reads are issued *before* the mma of the current block, the LDS writes land in
-//: the other buffer, and a single `__syncthreads()` then covers both "the buffer I am
-//: about to read is complete" and "the buffer I just read may be reused".
+//: The two directions are inverses of each other, so they share one slot->(row, col) walk
+//: over the four tiles involved -- A and B, each padded.  Splitting them in *time* is what
+//: buys the overlap: the read is issued before the mma of the current block, the write
+//: lands after it, and with two buffers the write goes to the one nobody reads.
 template <class G>
-__device__ __forceinline__ void load_block(float (&regs_a)[G::regs_a],
-                                           float (&regs_b)[G::regs_b],
-                                           const DenseGemm& g, size_t m0, size_t n0,
-                                           size_t k0) {
-    const size_t stride_a = g.a.layout.strides[0];
-    const size_t stride_b = g.b.layout.strides[0];
+__device__ __forceinline__ void stage_block(bool store, const DenseGemm& g, size_t m0,
+                                            size_t n0, size_t k0, float* a_stage,
+                                            float* b_stage, float (&regs_a)[G::regs_a],
+                                            float (&regs_b)[G::regs_b]) {
+    auto walk = [&](int slots, int width, int stride, float* dst, const float* src,
+                    size_t src_stride, size_t first_row, size_t first_col,
+                    size_t row_limit, size_t col_limit, auto& regs) {
 #pragma unroll
-    for (int chunk = 0; chunk < G::regs_a; ++chunk) {
-        const int slot = static_cast<int>(threadIdx.x) + chunk * kThreads;
-        if (slot >= G::slots_a) break;
-        const int row = slot / kStageK;
-        const int col = slot % kStageK;
-        const size_t absolute_row = m0 + static_cast<size_t>(row);
-        const size_t absolute_col = k0 + static_cast<size_t>(col);
-        regs_a[chunk] =
-            (absolute_row < g.a.shape.dims[0] &&
-             absolute_col < g.a.shape.dims[1])
-                ? g.a.data[absolute_row * stride_a + absolute_col]
-                : 0.0f;
-    }
-#pragma unroll
-    for (int chunk = 0; chunk < G::regs_b; ++chunk) {
-        const int slot = static_cast<int>(threadIdx.x) + chunk * kThreads;
-        if (slot >= G::slots_b) break;
-        const int row = slot / G::nt;
-        const int col = slot % G::nt;
-        const size_t absolute_row = k0 + static_cast<size_t>(row);
-        const size_t absolute_col = n0 + static_cast<size_t>(col);
-        regs_b[chunk] =
-            (absolute_row < g.b.shape.dims[0] &&
-             absolute_col < g.b.shape.dims[1])
-                ? g.b.data[absolute_row * stride_b + absolute_col]
-                : 0.0f;
-    }
-}
-
-//: Write those registers into a stage buffer (padded rows).
-template <class G>
-__device__ __forceinline__ void store_block(float* dst_a, float* dst_b,
-                                            const float (&regs_a)[G::regs_a],
-                                            const float (&regs_b)[G::regs_b]) {
-#pragma unroll
-    for (int chunk = 0; chunk < G::regs_a; ++chunk) {
-        const int slot = static_cast<int>(threadIdx.x) + chunk * kThreads;
-        if (slot >= G::slots_a) break;
-        dst_a[static_cast<size_t>(slot / kStageK) * G::stride_a +
-              slot % kStageK] = regs_a[chunk];
-    }
-#pragma unroll
-    for (int chunk = 0; chunk < G::regs_b; ++chunk) {
-        const int slot = static_cast<int>(threadIdx.x) + chunk * kThreads;
-        if (slot >= G::slots_b) break;
-        dst_b[static_cast<size_t>(slot / G::nt) * G::stride_b + slot % G::nt] =
-            regs_b[chunk];
-    }
+        for (int chunk = 0; chunk < (slots + kThreads - 1) / kThreads; ++chunk) {
+            const int slot = static_cast<int>(threadIdx.x) + chunk * kThreads;
+            if (slot >= slots) break;
+            const int row = slot / width;
+            const int col = slot % width;
+            const size_t absolute_row = first_row + static_cast<size_t>(row);
+            const size_t absolute_col = first_col + static_cast<size_t>(col);
+            if (store) {
+                dst[static_cast<size_t>(row) * stride + col] = regs[chunk];
+            } else {
+                regs[chunk] = (absolute_row < row_limit && absolute_col < col_limit)
+                                  ? src[absolute_row * src_stride + absolute_col]
+                                  : 0.0f;
+            }
+        }
+    };
+    walk(G::slots_a, kStageK, G::stride_a, a_stage, g.a.data, g.a.layout.strides[0], m0,
+         k0, g.a.shape.dims[0], g.a.shape.dims[1], regs_a);
+    walk(G::slots_b, G::nt, G::stride_b, b_stage, g.b.data, g.b.layout.strides[0], k0,
+         n0, g.b.shape.dims[0], g.b.shape.dims[1], regs_b);
 }
 
 //: Copy the C stage out to HBM, one thread per element.
@@ -266,25 +233,8 @@ __device__ __forceinline__ void dense_body(const DenseGemm& g) {
     __shared__ float stage_c_buffer[G::stage_c];
 
     const int wave = static_cast<int>(threadIdx.x / config::kWaveSize);
-    // L2-friendly block order: consecutive blocks fill a GROUP_M-row patch of the output
-    // before moving on, so the same A rows and B columns are reused by neighbours.
-    int tile_m = static_cast<int>(blockIdx.y);
-    int tile_n = static_cast<int>(blockIdx.x);
-    if (DPA4_DENSE_SWIZZLE > 0) {
-        const int tiles_m = static_cast<int>(gridDim.y);
-        const int tiles_n = static_cast<int>(gridDim.x);
-        const int pid = tile_n + tile_m * tiles_n;
-        const int per_group = DPA4_DENSE_SWIZZLE * tiles_n;
-        const int group = pid / per_group;
-        const int first_m = group * DPA4_DENSE_SWIZZLE;
-        const int rows_left = tiles_m - first_m;
-        const int group_rows =
-            rows_left < DPA4_DENSE_SWIZZLE ? rows_left : DPA4_DENSE_SWIZZLE;
-        tile_m = first_m + (pid % per_group) % group_rows;
-        tile_n = (pid % per_group) / group_rows;
-    }
-    const size_t m0 = static_cast<size_t>(tile_m) * G::mt;
-    const size_t n0 = static_cast<size_t>(tile_n) * G::nt;
+    const size_t m0 = static_cast<size_t>(blockIdx.y) * G::mt;
+    const size_t n0 = static_cast<size_t>(blockIdx.x) * G::nt;
     const size_t k_total = g.a.shape.dims[1];
 
     // Two accumulator sets, alternating: `du_mma_sync` writes a destination other than
@@ -310,38 +260,38 @@ __device__ __forceinline__ void dense_body(const DenseGemm& g) {
     // Prologue: fill buffer 0, then the loop's single barrier is all that is needed.
     float regs_a[G::regs_a];
     float regs_b[G::regs_b];
-    load_block<G>(regs_a, regs_b, g, m0, n0, 0);
-    store_block<G>(stage_a_buffer[0], stage_b_buffer[0], regs_a, regs_b);
+    stage_block<G>(false, g, m0, n0, 0, nullptr, nullptr, regs_a, regs_b);
+    stage_block<G>(true, g, m0, n0, 0, stage_a_buffer[0], stage_b_buffer[0], regs_a,
+                   regs_b);
     __syncthreads();
 
-    constexpr bool kSimpleStage = G::stages == 1;
-    for (size_t k0 = 0, buffer = 0; k0 < k_total; k0 += kStageK,
-                buffer = kSimpleStage ? 0 : (buffer ^ 1)) {
+    constexpr bool kOneBuffer = G::stages == 1;
+    for (size_t k0 = 0, buffer = 0; k0 < k_total;
+         k0 += kStageK, buffer = kOneBuffer ? 0 : (buffer ^ 1)) {
         const size_t next = k0 + kStageK;
         // Issue the next block's global reads now: their latency overlaps the mma below
         // instead of being paid at the top of the next iteration.  With one buffer those
         // reads cannot land until this buffer is free, so they are stored after the
         // compute and a second barrier publishes them.
-        if (next < k_total) load_block<G>(regs_a, regs_b, g, m0, n0, next);
+        if (next < k_total)
+            stage_block<G>(false, g, m0, n0, next, nullptr, nullptr, regs_a, regs_b);
 
-        const float* a_stage = stage_a_buffer[buffer];
-        const float* b_stage = stage_b_buffer[buffer];
+        float* a_stage = stage_a_buffer[buffer];
+        float* b_stage = stage_b_buffer[buffer];
 #pragma unroll
         for (int step = 0; step < kSteps; ++step) {
 #pragma unroll
             for (int half = 0; half < G::row_halves; ++half) {
                 dumma::ld_matrix(a_fragment[half],
-                                 const_cast<float*>(a_stage) +
-                                     (wave * G::rows_per_wave + half * 16) *
-                                         G::stride_a +
+                                 a_stage + (wave * G::rows_per_wave + half * 16) *
+                                               G::stride_a +
                                      step * kKT,
                                  static_cast<unsigned>(G::stride_a));
             }
 #pragma unroll
             for (int group = 0; group < G::groups; ++group) {
                 dumma::ld_matrix(b_fragment[group],
-                                 const_cast<float*>(b_stage) +
-                                     step * kKT * G::stride_b + group * 16,
+                                 b_stage + step * kKT * G::stride_b + group * 16,
                                  static_cast<unsigned>(G::stride_b));
             }
 #pragma unroll
@@ -363,23 +313,14 @@ __device__ __forceinline__ void dense_body(const DenseGemm& g) {
             }
         }
 
-        if (kSimpleStage) {
-            // Read-then-overwrite needs the readers finished first, then the writes
-            // published before the next iteration reads them.
-            __syncthreads();
-            if (next < k_total) {
-                store_block<G>(stage_a_buffer[0], stage_b_buffer[0], regs_a, regs_b);
-                __syncthreads();
-            }
-        } else {
-            // One barrier: every thread has finished reading this buffer *and* finished
-            // writing the other one, which is what the next iteration reads.
-            if (next < k_total) {
-                store_block<G>(stage_a_buffer[buffer ^ 1],
-                               stage_b_buffer[buffer ^ 1], regs_a, regs_b);
-            }
-            __syncthreads();
-        }
+        // With two buffers the write target is the one nobody reads, so a single barrier
+        // covers "I finished reading" and "the next block is complete".  With one, the
+        // readers have to finish first and a second barrier publishes the writes.
+        if (kOneBuffer) __syncthreads();
+        if (next < k_total)
+            stage_block<G>(true, g, m0, n0, next, stage_a_buffer[buffer ^ 1],
+                           stage_b_buffer[buffer ^ 1], regs_a, regs_b);
+        __syncthreads();
     }
 
     // Epilogue through LDS: the accumulator lives in registers and the copy out is a plain
@@ -478,56 +419,66 @@ dense_kernel_wider1(const DenseGemm g) {
 #ifndef __HIP_DEVICE_COMPILE__
 namespace {
 
-//: The two launch symbols, kept as `const void*` for the attribute queries and as typed
-//: pointers for the launches.
-const void* const kWideSymbol =
-    reinterpret_cast<const void*>(&dense_gemm::dense_kernel_wide);
-const void* const kSquareSymbol =
-    reinterpret_cast<const void*>(&dense_gemm::dense_kernel_square);
-const void* const kWide1Symbol =
-    reinterpret_cast<const void*>(&dense_gemm::dense_kernel_wide1);
-const void* const kSquare1Symbol =
-    reinterpret_cast<const void*>(&dense_gemm::dense_kernel_square1);
-#if DPA4_DENSE_INPLACE
-const void* const kWiderSymbol =
-    reinterpret_cast<const void*>(&dense_gemm::dense_kernel_wider);
-const void* const kWider1Symbol =
-    reinterpret_cast<const void*>(&dense_gemm::dense_kernel_wider1);
-#endif
+//: A tile size and the kernel that runs it.  One table keeps the geometry, the launch and
+//: the attribute query in step: adding a variant is one row.
+struct Variant {
+    const char* name;
+    int mt;
+    int nt;
+    void (*launch)(dense_gemm::DenseGemm);
+};
 
-//: Which tile to use for this shape.
-//:
-//: The wide tile has the better arithmetic intensity and the square one has the bigger
-//: grid; at 512^3 the wide tile leaves 32 blocks against 120 CUs, so the square one wins
-//: despite doing more traffic per FLOP.
-//: `DPA4_DENSE_TILE=square|wide|wider` forces one geometry; otherwise the choice below.
-//: `1|2|3` are the two-buffer tiles, `4|5|6` the one-buffer ones.
-int forced_tile() {
-    const char* value = std::getenv("DPA4_DENSE_TILE");
-    if (value == nullptr) return 0;
-    const std::string name(value);
-    if (name == "square") return 1;
-    if (name == "wide") return 2;
-    if (name == "square1") return 4;
-    if (name == "wide1") return 5;
+const Variant kTwoBuffer[] = {
+    {"square", dense_gemm::TileSquare::mt, dense_gemm::TileSquare::nt,
+     &dense_gemm::dense_kernel_square},
+    {"wide", dense_gemm::TileWide::mt, dense_gemm::TileWide::nt,
+     &dense_gemm::dense_kernel_wide},
 #if DPA4_DENSE_INPLACE
-    if (name == "wider") return 3;
-    if (name == "wider1") return 6;
+    {"wider", dense_gemm::TileWider::mt, dense_gemm::TileWider::nt,
+     &dense_gemm::dense_kernel_wider},
 #endif
-    return 0;
+};
+
+//: One LDS buffer: half the staging, a second barrier.  `DPA4_DENSE_STAGES=1` picks these.
+const Variant kOneBuffer[] = {
+    {"square1", dense_gemm::TileSquare1::mt, dense_gemm::TileSquare1::nt,
+     &dense_gemm::dense_kernel_square1},
+    {"wide1", dense_gemm::TileWide1::mt, dense_gemm::TileWide1::nt,
+     &dense_gemm::dense_kernel_wide1},
+#if DPA4_DENSE_INPLACE
+    {"wider1", dense_gemm::TileWider1::mt, dense_gemm::TileWider1::nt,
+     &dense_gemm::dense_kernel_wider1},
+#endif
+};
+
+const Variant* find_variant(const char* name, const Variant* table, int count) {
+    for (int index = 0; index < count; ++index) {
+        if (std::string(table[index].name) == name) return &table[index];
+    }
+    return nullptr;
 }
 
-//: `DPA4_DENSE_STAGES=1` prefers the one-buffer variant of whichever tile is chosen.
-int prefer_single_stage() {
-    const char* value = std::getenv("DPA4_DENSE_STAGES");
-    return value != nullptr && std::string(value) == "1" ? 1 : 0;
-}
-
-bool prefer_wide(int64_t m, int64_t n) {
-    const int64_t wide = ((m + dense_gemm::TileWide::mt - 1) / dense_gemm::TileWide::mt) *
-                         ((n + dense_gemm::TileWide::nt - 1) / dense_gemm::TileWide::nt);
-    const int64_t square = ((m + dense_gemm::TileSquare::mt - 1) / dense_gemm::TileSquare::mt) *
-                           ((n + dense_gemm::TileSquare::nt - 1) / dense_gemm::TileSquare::nt);
+//: `DPA4_DENSE_TILE=<name>` forces a variant; `DPA4_DENSE_STAGES=1` prefers one buffer.
+const Variant* choose_variant(int64_t m, int64_t n) {
+    const Variant* table = kTwoBuffer;
+    int count = static_cast<int>(sizeof(kTwoBuffer) / sizeof(kTwoBuffer[0]));
+    if (const char* stages = std::getenv("DPA4_DENSE_STAGES")) {
+        if (std::string(stages) == "1") {
+            table = kOneBuffer;
+            count = static_cast<int>(sizeof(kOneBuffer) / sizeof(kOneBuffer[0]));
+        }
+    }
+    if (const char* forced = std::getenv("DPA4_DENSE_TILE")) {
+        for (const Variant* candidate : {kTwoBuffer, kOneBuffer}) {
+            const int limit = candidate == kTwoBuffer
+                                  ? static_cast<int>(sizeof(kTwoBuffer) / sizeof(kTwoBuffer[0]))
+                                  : static_cast<int>(sizeof(kOneBuffer) / sizeof(kOneBuffer[0]));
+            if (const Variant* found = find_variant(forced, candidate, limit)) return found;
+        }
+        std::fprintf(stderr, "dense gemm: unknown DPA4_DENSE_TILE=%s\n", forced);
+    }
+    // The wide tile halves the grid; when that would leave the part under-filled (512^3 is
+    // 32 blocks against 120 CUs) the square one wins despite the lower arithmetic intensity.
     int cus = 0;
     int device = 0;
     if (hipGetDevice(&device) == hipSuccess) {
@@ -535,13 +486,13 @@ bool prefer_wide(int64_t m, int64_t n) {
         if (hipGetDeviceProperties(&properties, device) == hipSuccess)
             cus = properties.multiProcessorCount;
     }
-    if (cus > 0 && wide < cus && square > wide) return false;
-    return wide >= square;
-}
-
-bool report(const char* message) {
-    std::fprintf(stderr, "dense gemm: %s\n", message);
-    return false;
+    const Variant& wide = table[count == 2 ? 1 : 0];
+    const Variant& square = table[0];
+    const int64_t wide_blocks = ((m + wide.mt - 1) / wide.mt) * ((n + wide.nt - 1) / wide.nt);
+    const int64_t square_blocks =
+        ((m + square.mt - 1) / square.mt) * ((n + square.nt - 1) / square.nt);
+    if (cus > 0 && wide_blocks < cus && square_blocks > wide_blocks) return &square;
+    return &wide;
 }
 
 }  // namespace
@@ -569,76 +520,29 @@ Tensor gemm_dense_hip(Tensor matrix_a, Tensor matrix_b) {
     ops::tensor::from_torch(c_handle, g.c);
     TORCH_CHECK(g.valid(), "the dense GEMM operands are not consistent");
 
-    // 1 = square, 2 = wide, 3 = wider (two buffers); +3 for the one-buffer variants
-    int choice = forced_tile();
-    const int single_stage = prefer_single_stage();
-    if (choice == 0) {
-        choice = prefer_wide(m, n) ? 2 : 1;
-        if (single_stage) choice += 3;
-    }
-#if !DPA4_DENSE_INPLACE
-    if (choice == 3) choice = 2;
-    if (choice == 6) choice = 5;
-#endif
-    const int base = choice > 3 ? choice - 3 : choice;
-    const int tile_m = base == 1   ? dense_gemm::TileSquare::mt
-                       : base == 3 ? dense_gemm::TileWider::mt
-                                   : dense_gemm::TileWide::mt;
-    const int tile_n = base == 1   ? dense_gemm::TileSquare::nt
-                       : base == 3 ? dense_gemm::TileWider::nt
-                                   : dense_gemm::TileWide::nt;
-    const dim3 grid(static_cast<unsigned>((n + tile_n - 1) / tile_n),
-                    static_cast<unsigned>((m + tile_m - 1) / tile_m));
+    const Variant* variant = choose_variant(m, n);
+    const dim3 grid(static_cast<unsigned>((n + variant->nt - 1) / variant->nt),
+                    static_cast<unsigned>((m + variant->mt - 1) / variant->mt));
 
     // `DPA4_DEBUG_GEMM=1` prints what decides occupancy for this kernel -- the facts a
     // profiler would show first, available without one.
     if (std::getenv("DPA4_DEBUG_GEMM") != nullptr) {
-        const void* symbol = choice == 1 ? kSquareSymbol
-                             : choice == 2 ? kWideSymbol
-                             : choice == 3 ? kWiderSymbol
-                             : choice == 4 ? kSquare1Symbol
-                             : choice == 5 ? kWide1Symbol
-                                           : kWider1Symbol;
         hipFuncAttributes attributes{};
-        if (hipFuncGetAttributes(&attributes, symbol) == hipSuccess) {
+        if (hipFuncGetAttributes(&attributes,
+                                 reinterpret_cast<const void*>(variant->launch)) ==
+            hipSuccess) {
             std::printf(
-                "dense gemm: tile=%dx%d regs=%d static_lds=%zu B threads=%d "
-                "grid=(%u,%u) kKT=%d kStageK=%d stages=%d inplace=%d swizzle=%d\n",
-                tile_m, tile_n, attributes.numRegs,
+                "dense gemm: %s %dx%d regs=%d static_lds=%zu B threads=%d "
+                "grid=(%u,%u) kStageK=%d inplace=%d\n",
+                variant->name, variant->mt, variant->nt, attributes.numRegs,
                 static_cast<size_t>(attributes.sharedSizeBytes), dense_gemm::kThreads,
-                grid.x, grid.y, dense_gemm::kKT, dense_gemm::kStageK,
-                (choice > 3 || base == 0) ? 1 : 2, DPA4_DENSE_INPLACE,
-                DPA4_DENSE_SWIZZLE);
+                grid.x, grid.y, dense_gemm::kStageK, DPA4_DENSE_INPLACE);
             std::fflush(stdout);
         }
     }
 
-    const hipStream_t stream = at::cuda::getCurrentCUDAStream();
-    const unsigned threads = dense_gemm::kThreads;
-    switch (choice) {
-        case 1:
-            dense_gemm::dense_kernel_square<<<grid, threads, 0, stream>>>(g);
-            break;
-        case 3:
-#if DPA4_DENSE_INPLACE
-            dense_gemm::dense_kernel_wider<<<grid, threads, 0, stream>>>(g);
-#endif
-            break;
-        case 4:
-            dense_gemm::dense_kernel_square1<<<grid, threads, 0, stream>>>(g);
-            break;
-        case 5:
-            dense_gemm::dense_kernel_wide1<<<grid, threads, 0, stream>>>(g);
-            break;
-        case 6:
-#if DPA4_DENSE_INPLACE
-            dense_gemm::dense_kernel_wider1<<<grid, threads, 0, stream>>>(g);
-#endif
-            break;
-        default:
-            dense_gemm::dense_kernel_wide<<<grid, threads, 0, stream>>>(g);
-            break;
-    }
+    variant->launch<<<grid, dense_gemm::kThreads, 0,
+                      at::cuda::getCurrentCUDAStream()>>>(g);
     launch_check();
     return matrix_c;
 }
