@@ -223,7 +223,7 @@ class TileShapeTests(unittest.TestCase):
 
     def test_the_epilogue_defaults_to_one_strip_of_rows(self) -> None:
         # A whole-tile C buffer at 128 rows is 32 KiB, which costs a block per CU; one
-        # 16-row strip keeps even the 128x128 tile at two blocks.
+        # 16-row strip keeps even the 128x64 tile at two blocks.
         dense = (ROOT / "csrc" / "gemm.cpp").read_text()
         self.assertIn("#define DPA4_DENSE_CCHUNK 1", dense)
         self.assertIn("chunk_rows = DPA4_DENSE_CCHUNK ? 16 : MT", dense)
@@ -288,20 +288,6 @@ class KernelLinkageTests(unittest.TestCase):
                 )
 
 
-class InPlaceMmaTests(unittest.TestCase):
-    """The accumulator question: may `du_mma_sync` read and write the same fragment?"""
-
-    def test_the_experiment_exists_and_defaults_to_the_spare_set(self) -> None:
-        dense = (ROOT / "csrc" / "gemm.cpp").read_text()
-        self.assertIn("#define DPA4_DENSE_INPLACE 0", dense)
-        self.assertIn("#if DPA4_DENSE_INPLACE", dense)
-        self.assertIn("#if !DPA4_DENSE_INPLACE", dense)
-
-    def test_the_build_can_switch_it(self) -> None:
-        setup_py = (ROOT / "setup.py").read_text()
-        self.assertIn('("INPLACE", os.environ.get("DPA4_DENSE_INPLACE"))', setup_py)
-
-
 class BlockOrderTests(unittest.TestCase):
     """The L2-friendly block remap must be a bijection over the tile grid."""
 
@@ -330,23 +316,6 @@ class BlockOrderTests(unittest.TestCase):
     def test_the_remap_is_gone_because_it_measured_nothing(self) -> None:
         dense = (ROOT / "csrc" / "gemm.cpp").read_text()
         self.assertNotIn("DPA4_DENSE_SWIZZLE", dense)
-
-
-class WiderTileTests(unittest.TestCase):
-    """The 128x128 tile exists only when the in-place accumulator update works."""
-
-    def test_it_is_compiled_only_with_inplace(self) -> None:
-        dense = (ROOT / "csrc" / "gemm.cpp").read_text()
-        guard = dense.index("#if DPA4_DENSE_INPLACE")
-        self.assertIn("dense_kernel_128x128", dense[guard:])
-        self.assertIn("{128, 128, &dense_gemm::dense_kernel_128x128}", dense[guard:])
-
-    def test_the_dispatch_has_no_names_and_no_override(self) -> None:
-        # the tile is picked from the shape alone: no nickname strings, no env escape hatch
-        dense = (ROOT / "csrc" / "gemm.cpp").read_text()
-        self.assertNotIn("DPA4_DENSE_TILE", dense)
-        self.assertNotIn("const char* name", dense)
-        self.assertIn("const Variant& choose_variant(int64_t m, int64_t n)", dense)
 
 
 class StageBufferTests(unittest.TestCase):

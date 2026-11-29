@@ -67,15 +67,6 @@ namespace dumma = ops::dumma;
 #ifndef DPA4_DENSE_CCHUNK
 #define DPA4_DENSE_CCHUNK 1
 #endif
-//: `du_mma_sync` may or may not accept the accumulator it reads as its destination.
-//: If it does, the spare accumulator set -- one whole register set per fragment -- becomes
-//: unnecessary, which is what would make a 128x128 tile fit in registers.  Build with
-//: DPA4_DENSE_INPLACE=1 to try it: the accuracy tests answer the question, since a
-//: rejected in-place update produces wrong numbers rather than an error.
-#ifndef DPA4_DENSE_INPLACE
-#define DPA4_DENSE_INPLACE 0
-#endif
-
 constexpr int kPad = DPA4_DENSE_PAD;
 constexpr int kSteps = DPA4_DENSE_KSTAGE;
 constexpr int kKT = 8;   // m16n16k8: the widest float32 fragment
@@ -233,9 +224,7 @@ __device__ __forceinline__ void dense_body(const DenseGemm& g) {
     // Two accumulator sets, alternating: `du_mma_sync` writes a destination other than
     // the one it reads, and a pair per fragment is what that costs.
     Accumulator current[G::fragments];
-#if !DPA4_DENSE_INPLACE
     Accumulator spare[G::fragments];
-#endif
     // Every fragment a k-step needs, materialised up front: the B loads and the A loads
     // are independent, so the scheduler issues them together and the first mma starts
     // while the rest are still in flight.  Loading one group at a time inside the mma
@@ -245,9 +234,7 @@ __device__ __forceinline__ void dense_body(const DenseGemm& g) {
 #pragma unroll
     for (int index = 0; index < G::fragments; ++index) {
         dumma::fill_fragment(current[index], 0.0f);
-#if !DPA4_DENSE_INPLACE
         dumma::fill_fragment(spare[index], 0.0f);
-#endif
     }
 
     // Prologue: fill buffer 0, then the loop's single barrier is all that is needed.
@@ -290,16 +277,11 @@ __device__ __forceinline__ void dense_body(const DenseGemm& g) {
 #pragma unroll
                 for (int group = 0; group < G::groups; ++group) {
                     const int index = half * G::groups + group;
-#if DPA4_DENSE_INPLACE
-                    dumma::mma(current[index], a_fragment[half], b_fragment[group],
-                               current[index]);
-#else
                     dumma::mma(spare[index], a_fragment[half], b_fragment[group],
                                current[index]);
                     Accumulator previous = current[index];
                     current[index] = spare[index];
                     spare[index] = previous;
-#endif
                 }
             }
         }
@@ -354,9 +336,7 @@ __device__ __forceinline__ void dense_body(const DenseGemm& g) {
 #endif
 }
 
-//: Each geometry gets a plain kernel; 128x128 doubles arithmetic intensity (16 MAC/byte)
-//: and the accumulator count to sixteen fragments per wave, which only fits the register
-//: file with the in-place update, so that kernel exists only in the in-place build.
+//: Each geometry gets a plain kernel.
 __global__ void __launch_bounds__(kThreads)
 dense_kernel_128x64(const DenseGemm g) {
     dense_body<Tile<128, 64>>(g);
@@ -367,20 +347,13 @@ dense_kernel_64x64(const DenseGemm g) {
     dense_body<Tile<64, 64>>(g);
 }
 
-#if DPA4_DENSE_INPLACE
-__global__ void __launch_bounds__(kThreads)
-dense_kernel_128x128(const DenseGemm g) {
-    dense_body<Tile<128, 128>>(g);
-}
-#endif
-
 }  // namespace dense_gemm
 
 #ifndef __HIP_DEVICE_COMPILE__
 namespace {
 
-//: A tile geometry and the kernel that runs it.  Rows are ordered by arithmetic intensity:
-//: 128x128 (16 MAC/byte), then 128x64 (10.7), then 64x64 (8).
+//: A tile geometry and the kernel that runs it.  Rows are ordered by arithmetic
+//: intensity: 128x64 (10.7 MAC/byte), then 64x64 (8).
 struct Variant {
     int mt;
     int nt;
@@ -388,9 +361,6 @@ struct Variant {
 };
 
 const Variant kVariants[] = {
-#if DPA4_DENSE_INPLACE
-    {128, 128, &dense_gemm::dense_kernel_128x128},
-#endif
     {128, 64, &dense_gemm::dense_kernel_128x64},
     {64, 64, &dense_gemm::dense_kernel_64x64},
 };
@@ -464,10 +434,10 @@ Tensor gemm_dense_hip(Tensor matrix_a, Tensor matrix_b) {
             hipSuccess) {
             std::printf(
                 "dense gemm: tile=%dx%d regs=%d static_lds=%zu B threads=%d "
-                "grid=(%u,%u) kStageK=%d inplace=%d\n",
+                "grid=(%u,%u) kStageK=%d\n",
                 variant->mt, variant->nt, attributes.numRegs,
                 static_cast<size_t>(attributes.sharedSizeBytes), dense_gemm::kThreads,
-                grid.x, grid.y, dense_gemm::kStageK, DPA4_DENSE_INPLACE);
+                grid.x, grid.y, dense_gemm::kStageK);
             std::fflush(stdout);
         }
     }
