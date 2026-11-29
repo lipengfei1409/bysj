@@ -24,7 +24,7 @@ TARGET   = gemm_bench
 all: $(TARGET)
 
 $(TARGET): main.cpp gemm.cuh
-	$(HIPCC) $(HIPFLAGS) $(CXXFLAGS) -o $@ main.cpp
+	$(HIPCC) $(HIPFLAGS) $(CXXFLAGS) -o $@ main.cpp -lrocblas
 
 run: $(TARGET)
 	./$(TARGET)
