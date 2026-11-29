@@ -140,3 +140,17 @@ Tensor so2_conv_hip(Tensor x, Tensor src, Tensor rot, Tensor rot_t,
   launch_check();
   return msg;
 }
+
+#ifndef __HIP_DEVICE_COMPILE__
+
+namespace py = pybind11;
+
+// The Python binding for this kernel.  `csrc/bindings.cpp` owns the single
+// PYBIND11_MODULE of the extension and calls this, so the registration sits
+// next to the code it exposes.
+void so2_conv_bind(pybind11::module& m) {
+  m.def("so2_conv", &so2_conv_hip, py::arg("x"), py::arg("src"),
+        py::arg("rot"), py::arg("rot_t"), py::arg("kc"), py::arg("alpha"));
+}
+
+#endif  // __HIP_DEVICE_COMPILE__

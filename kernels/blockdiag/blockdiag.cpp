@@ -213,3 +213,19 @@ Tensor blockdiag_gemm_backward_hip(Tensor grad_out, Tensor weights, Tensor offse
   }
   return grad_x;
 }
+
+#ifndef __HIP_DEVICE_COMPILE__
+
+namespace py = pybind11;
+
+// The Python binding for this kernel.  `csrc/bindings.cpp` owns the single
+// PYBIND11_MODULE of the extension and calls this, so the registration sits
+// next to the code it exposes.
+void blockdiag_bind(pybind11::module& m) {
+  m.def("blockdiag_gemm", &blockdiag_gemm_hip, py::arg("x"),
+        py::arg("weights"), py::arg("offsets"));
+  m.def("blockdiag_gemm_backward", &blockdiag_gemm_backward_hip,
+        py::arg("grad_out"), py::arg("weights"), py::arg("offsets"));
+}
+
+#endif  // __HIP_DEVICE_COMPILE__

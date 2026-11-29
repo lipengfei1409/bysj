@@ -226,3 +226,17 @@ std::tuple<Tensor, Tensor, Tensor> gie_zonal_scatter_backward_hip(
   launch_check();
   return std::make_tuple(grad_zonal, grad_radial, grad_inv_sqrt_deg);
 }
+
+#ifndef __HIP_DEVICE_COMPILE__
+
+namespace py = pybind11;
+
+// The Python binding for this kernel.  `csrc/bindings.cpp` owns the single
+// PYBIND11_MODULE of the extension and calls this, so the registration sits
+// next to the code it exposes.
+void gie_bind(pybind11::module& m) {
+  m.def("gie_zonal_scatter_forward", &gie_zonal_scatter_forward_hip);
+  m.def("gie_zonal_scatter_backward", &gie_zonal_scatter_backward_hip);
+}
+
+#endif  // __HIP_DEVICE_COMPILE__

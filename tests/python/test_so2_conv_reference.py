@@ -22,12 +22,10 @@ from reference.so2_conv import (
 )
 
 ROOT = Path(__file__).resolve().parents[2]
-# The op lives with the rest of the op templates; its math is in
-# ops/so2_conv_math.h and the ordinary entry point in csrc/so2_conv.cpp.
-MATH_HEADER = ROOT / "csrc" / "so2_conv_math.h"
-ORDINARY_KERNEL = ROOT / "csrc" / "so2_conv.cpp"
-MATH_HEADER = ROOT / "csrc" / "so2_conv_math.h"
-ORDINARY_KERNEL = ROOT / "csrc" / "so2_conv.cpp"
+# The op lives with the rest of the kernels now: math and entry point together
+# in kernels/so2_conv/.
+MATH_HEADER = ROOT / "kernels" / "so2_conv" / "so2_conv_math.h"
+ORDINARY_KERNEL = ROOT / "kernels" / "so2_conv" / "so2_conv.cpp"
 
 
 def _orthonormal(edges: int, dim: int, red: int) -> tuple[torch.Tensor, torch.Tensor]:

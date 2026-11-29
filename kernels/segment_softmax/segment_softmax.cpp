@@ -341,3 +341,22 @@ std::tuple<Tensor, Tensor, Tensor> segment_softmax_backward_hip(
   launch_check();
   return std::make_tuple(grad_logit, grad_null_logit, grad_env);
 }
+
+#ifndef __HIP_DEVICE_COMPILE__
+
+namespace py = pybind11;
+
+// The Python binding for this kernel.  `csrc/bindings.cpp` owns the single
+// PYBIND11_MODULE of the extension and calls this, so the registration sits
+// next to the code it exposes.
+void segment_softmax_bind(pybind11::module& m) {
+  m.def("segment_softmax_forward", &segment_softmax_forward_hip,
+        py::arg("logit"), py::arg("env"), py::arg("offsets"),
+        py::arg("null_logit") = py::none(), py::arg("order") = py::none());
+  m.def("segment_softmax_backward", &segment_softmax_backward_hip,
+        py::arg("alpha"), py::arg("grad_alpha"), py::arg("env"),
+        py::arg("offsets"), py::arg("null_alpha") = py::none(),
+        py::arg("grad_null_alpha") = py::none(), py::arg("order") = py::none());
+}
+
+#endif  // __HIP_DEVICE_COMPILE__

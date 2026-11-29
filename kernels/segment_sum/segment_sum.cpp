@@ -315,3 +315,23 @@ std::tuple<Tensor, Tensor> segment_sum_backward_hip(
   launch_check();
   return std::make_tuple(grad_src, grad_node_scale);
 }
+
+#ifndef __HIP_DEVICE_COMPILE__
+
+namespace py = pybind11;
+
+// The Python binding for this kernel.  `csrc/bindings.cpp` owns the single
+// PYBIND11_MODULE of the extension and calls this, so the registration sits
+// next to the code it exposes.
+void segment_sum_bind(pybind11::module& m) {
+  m.def("segment_sum_forward", &segment_sum_forward_hip,
+        py::arg("src"), py::arg("offsets"), py::arg("edge_scale") = py::none(),
+        py::arg("node_scale") = py::none(), py::arg("order") = py::none());
+  m.def("segment_sum_backward", &segment_sum_backward_hip,
+        py::arg("grad_out"), py::arg("src"), py::arg("dst"),
+        py::arg("offsets"), py::arg("edge_scale") = py::none(),
+        py::arg("node_scale") = py::none(),
+        py::arg("want_node_scale_grad") = false, py::arg("order") = py::none());
+}
+
+#endif  // __HIP_DEVICE_COMPILE__

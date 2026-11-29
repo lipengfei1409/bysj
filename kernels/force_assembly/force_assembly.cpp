@@ -156,3 +156,18 @@ std::tuple<Tensor, Tensor> force_assembly_hip(Tensor grad_edge, Tensor edge_vec,
   launch_check();
   return std::make_tuple(force, virial);
 }
+
+#ifndef __HIP_DEVICE_COMPILE__
+
+namespace py = pybind11;
+
+// The Python binding for this kernel.  `csrc/bindings.cpp` owns the single
+// PYBIND11_MODULE of the extension and calls this, so the registration sits
+// next to the code it exposes.
+void force_assembly_bind(pybind11::module& m) {
+  m.def("force_assembly", &force_assembly_hip, py::arg("grad_edge"),
+        py::arg("edge_vec"), py::arg("dst_offsets"), py::arg("src_offsets"),
+        py::arg("src_order"), py::arg("dst_order") = py::none());
+}
+
+#endif  // __HIP_DEVICE_COMPILE__

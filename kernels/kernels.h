@@ -1,9 +1,10 @@
 // The torch entry points for the kernels under `kernels/`.
 //
-// Each kernel's definition lives in `kernels/<name>/<name>.cpp` -- the device kernels
-// and the torch binding together -- and this header only declares the entry points, so
-// `csrc/bindings.cpp` can reference the symbols without including the kernels.  A new
-// kernel adds its declaration here and its `.cpp` under `kernels/<name>/`.
+// Each kernel's definition lives in `kernels/<name>/<name>.cpp` -- the device kernels,
+// the torch entry point and the Python binding together -- and this header only
+// declares them, so `csrc/bindings.cpp` can reference the symbols without including the
+// kernels.  A new kernel adds its declarations here and its `.cpp` under
+// `kernels/<name>/`.
 #pragma once
 
 #include <torch/extension.h>
@@ -70,3 +71,18 @@ Tensor so2_conv_hip(Tensor x, Tensor src, Tensor rot, Tensor rot_t, Tensor kc,
 
 //: The ordinary dense GEMM; defined in `kernels/gemm/gemm.cpp`.
 Tensor gemm_dense_hip(Tensor a, Tensor b, Tensor c, Tensor d);
+
+// The Python bindings: every kernel registers its own entry points in its own `.cpp`,
+// and this header aggregates them so the extension's single PYBIND11_MODULE
+// (`csrc/bindings.cpp`) can call each one.
+void rmsnorm_bind(pybind11::module& m);
+void gie_bind(pybind11::module& m);
+void segment_sum_bind(pybind11::module& m);
+void segment_softmax_bind(pybind11::module& m);
+void force_assembly_bind(pybind11::module& m);
+void slot_ops_bind(pybind11::module& m);
+void monomial_bind(pybind11::module& m);
+void blockdiag_bind(pybind11::module& m);
+void so2_conv_bind(pybind11::module& m);
+void edge_combine_bind(pybind11::module& m);
+void gemm_bind(pybind11::module& m);

@@ -157,3 +157,19 @@ Tensor monomial_runs_backward_hip(Tensor grad_runs, Tensor q, Tensor dexp,
   }
   return g_quat;
 }
+
+#ifndef __HIP_DEVICE_COMPILE__
+
+namespace py = pybind11;
+
+// The Python binding for this kernel.  `csrc/bindings.cpp` owns the single
+// PYBIND11_MODULE of the extension and calls this, so the registration sits
+// next to the code it exposes.
+void monomial_bind(pybind11::module& m) {
+  m.def("monomial_runs", &monomial_runs_hip, py::arg("q"), py::arg("exps"),
+        py::arg("coeff"));
+  m.def("monomial_runs_backward", &monomial_runs_backward_hip,
+        py::arg("grad_runs"), py::arg("q"), py::arg("dexp"), py::arg("dcoeff"));
+}
+
+#endif  // __HIP_DEVICE_COMPILE__

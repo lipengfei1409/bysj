@@ -228,3 +228,19 @@ Tensor slot_reduce_hip(Tensor src, c10::optional<Tensor> weight) {
   launch_check();
   return out;
 }
+
+#ifndef __HIP_DEVICE_COMPILE__
+
+namespace py = pybind11;
+
+// The Python binding for this kernel.  `csrc/bindings.cpp` owns the single
+// PYBIND11_MODULE of the extension and calls this, so the registration sits
+// next to the code it exposes.
+void slot_ops_bind(pybind11::module& m) {
+  m.def("slot_pack_scale", &slot_pack_scale_hip, py::arg("src"),
+        py::arg("slot"), py::arg("scale") = py::none());
+  m.def("slot_reduce", &slot_reduce_hip, py::arg("src"),
+        py::arg("weight") = py::none());
+}
+
+#endif  // __HIP_DEVICE_COMPILE__

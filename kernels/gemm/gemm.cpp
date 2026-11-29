@@ -466,4 +466,12 @@ Tensor gemm_dense_hip(Tensor a, Tensor b, Tensor c, Tensor d) {
   launch_check();
   return d;
 }
+
+namespace py = pybind11;
+
+// The Python binding for this kernel; see the module in csrc/bindings.cpp.
+void gemm_bind(pybind11::module& m) {
+  m.def("gemm_dense", &gemm_dense_hip, py::arg("a"), py::arg("b"), py::arg("c"),
+        py::arg("d"));
+}
 #endif  // __HIP_DEVICE_COMPILE__

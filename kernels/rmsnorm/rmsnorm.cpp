@@ -155,3 +155,17 @@ std::tuple<Tensor, Tensor> rmsnorm_backward_hip(
   launch_check();
   return std::make_tuple(grad_x, grad_scale);
 }
+
+#ifndef __HIP_DEVICE_COMPILE__
+
+namespace py = pybind11;
+
+// The Python binding for this kernel.  `csrc/bindings.cpp` owns the single
+// PYBIND11_MODULE of the extension and calls this, so the registration sits
+// next to the code it exposes.
+void rmsnorm_bind(pybind11::module& m) {
+  m.def("rmsnorm_forward", &rmsnorm_forward_hip);
+  m.def("rmsnorm_backward", &rmsnorm_backward_hip);
+}
+
+#endif  // __HIP_DEVICE_COMPILE__

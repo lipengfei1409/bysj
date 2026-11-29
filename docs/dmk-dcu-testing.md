@@ -67,9 +67,9 @@ csrc/dmk/megakernel.cpp    唯一的 kernel（mk_all + launch）
 ```
 
 `csrc/ops/` 是 header-only，所以这两个 TU 就是全部。其余手写 kernel（rmsnorm / gie / segment_* /
-force_assembly / slot_ops / edge_combine / monomial / blockdiag / so2_conv）**暂时不编**——它们各自的
-binding 在 `csrc/bindings.cpp` 里，等它们回来时把 `sources` 与 `bindings_dmk.cpp` 一起换回
-`bindings.cpp` 即可。
+force_assembly / slot_ops / edge_combine / monomial / blockdiag / so2_conv）**暂时不编**——每个 kernel
+的 Python binding 已经跟着代码放在 `kernels/<name>/<name>.cpp` 里，`csrc/bindings.cpp` 只是把它们
+逐个调起来，所以换回全量时把 `sources` 换成 `csrc/bindings.cpp` 加那 11 个 `.cpp` 即可。
 
 ```bash
 MAX_JOBS=8 python3 setup.py build_ext --inplace

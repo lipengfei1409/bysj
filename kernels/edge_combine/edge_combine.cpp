@@ -23,6 +23,8 @@
 #include <hip/hip_runtime.h>
 #include <cstdint>
 #include <vector>
+// The Python binding takes std::vector<Tensor>/<int64_t>/<double> arguments.
+#include <pybind11/stl.h>
 
 namespace {
 
@@ -224,3 +226,19 @@ Tensor edge_combine_hip(std::vector<Tensor> factors,
   launch_check();
   return out;
 }
+
+#ifndef __HIP_DEVICE_COMPILE__
+
+namespace py = pybind11;
+
+// The Python binding for this kernel.  `csrc/bindings.cpp` owns the single
+// PYBIND11_MODULE of the extension and calls this, so the registration sits
+// next to the code it exposes.
+void edge_combine_bind(pybind11::module& m) {
+  m.def("edge_combine", &edge_combine_hip, py::arg("factors"),
+        py::arg("modes"), py::arg("coefficients"), py::arg("term_starts"),
+        py::arg("term_counts"), py::arg("edges"), py::arg("rows"),
+        py::arg("channels"));
+}
+
+#endif  // __HIP_DEVICE_COMPILE__
