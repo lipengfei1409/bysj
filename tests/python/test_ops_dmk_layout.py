@@ -118,11 +118,10 @@ class LdsStrideTests(unittest.TestCase):
         dense = (ROOT / "csrc" / "gemm.cpp").read_text()
         loop = dense[dense.index("for (size_t k0 = 0, buffer = 0;"):
                      dense.index("    // Epilogue")]
-        # one unconditional barrier; the one-buffer variant adds a second before the write
-        self.assertEqual(loop.count("__syncthreads()"), 2)
-        self.assertIn("if (kOneBuffer) __syncthreads();", loop)
-        self.assertIn("stage_a_buffer[G::stages]", dense)
-        self.assertIn("stage_b_buffer[G::stages]", dense)
+        # one barrier per k-block: the write went to the buffer nobody reads
+        self.assertEqual(loop.count("__syncthreads()"), 1)
+        self.assertIn("stage_a_buffer[2]", dense)
+        self.assertIn("stage_b_buffer[2]", dense)
         # the next block's global reads are issued before the mma of the current one
         self.assertLess(loop.index("stage_block<G>(false"), loop.index("ld_matrix"))
         self.assertLess(loop.index("ld_matrix"), loop.index("stage_block<G>(true"))
@@ -195,12 +194,12 @@ class TileShapeTests(unittest.TestCase):
 
     def test_the_tiles_are_instantiated_and_chosen_from_one_table(self) -> None:
         dense = (ROOT / "csrc" / "gemm.cpp").read_text()
-        self.assertIn("using TileWide = Tile<128, 64>;", dense)
-        self.assertIn("using TileSquare = Tile<64, 64>;", dense)
         self.assertIn("const Variant kVariants[] = {", dense)
-        # the shape dispatch: first two-buffer tile (descending arithmetic intensity) whose
-        # grid fills the device wins
-        self.assertIn("if (variant.stages == 2 && blocks(variant) >= cus) return &variant;", dense)
+        # the geometry is named by its shape, not a nickname
+        self.assertIn("{128, 64, &dense_gemm::dense_kernel_128x64}", dense)
+        self.assertIn("{64, 64, &dense_gemm::dense_kernel_64x64}", dense)
+        # the shape dispatch: first geometry whose grid fills the device wins
+        self.assertIn("if (blocks(variant) >= cus) return variant;", dense)
 
     def test_the_tile_geometry_is_derived_from_the_pair(self) -> None:
         dense = (ROOT / "csrc" / "gemm.cpp").read_text()
@@ -216,7 +215,7 @@ class TileShapeTests(unittest.TestCase):
         # help if the loads are issued together instead of one per mma.
         dense = (ROOT / "csrc" / "gemm.cpp").read_text()
         loop = dense[dense.index("for (int step = 0; step < kSteps; ++step)"):
-                     dense.index("// With two buffers the write target")]
+                     dense.index("// One barrier covers both")]
         first_mma = loop.index("dumma::mma(")
         self.assertLess(loop.index("a_fragment[half]"), first_mma)
         self.assertLess(loop.index("b_fragment[group]"), first_mma)
@@ -275,10 +274,10 @@ class KernelLinkageTests(unittest.TestCase):
         self.assertIn("}  // namespace dense_gemm", text)
         self.assertIn("__device__ __forceinline__ void dense_body(const DenseGemm& g)",
                       text)
-        for kernel in ("dense_kernel_wide", "dense_kernel_square"):
-            self.assertIn(f"dense_body<", text, kernel)
-        # the launch goes through the variant table, so the kernel name appears as an entry
-        self.assertIn('{"wide", dense_gemm::TileWide::mt', text)
+        for kernel in ("dense_kernel_128x64", "dense_kernel_64x64"):
+            self.assertIn(f"dense_body<Tile<", text)
+        # the launch goes through the geometry table, so the kernel appears as an entry
+        self.assertIn("&dense_gemm::dense_kernel_128x64", text)
         self.assertIn("variant->launch<<<grid, dense_gemm::kThreads", text)
         # no `__global__` may be templated
         for line in text.splitlines():
@@ -339,45 +338,32 @@ class WiderTileTests(unittest.TestCase):
     def test_it_is_compiled_only_with_inplace(self) -> None:
         dense = (ROOT / "csrc" / "gemm.cpp").read_text()
         guard = dense.index("#if DPA4_DENSE_INPLACE")
-        self.assertIn("using TileWider", dense[guard:])
-        self.assertIn("dense_kernel_wider", dense[guard:])
-        self.assertIn("using TileWider = Tile<128, 128>;", dense)
+        self.assertIn("dense_kernel_128x128", dense[guard:])
+        self.assertIn("{128, 128, &dense_gemm::dense_kernel_128x128}", dense[guard:])
 
-    def test_the_choice_is_a_name_and_the_table_guards_it(self) -> None:
+    def test_the_dispatch_has_no_names_and_no_override(self) -> None:
+        # the tile is picked from the shape alone: no nickname strings, no env escape hatch
         dense = (ROOT / "csrc" / "gemm.cpp").read_text()
-        self.assertIn('DPA4_DENSE_TILE', dense)
-        # `wider` only exists in the in-place build, so it is absent from the table then
-        self.assertIn("const Variant* find_variant(const char* name", dense)
+        self.assertNotIn("DPA4_DENSE_TILE", dense)
+        self.assertNotIn("const char* name", dense)
+        self.assertIn("const Variant& choose_variant(int64_t m, int64_t n)", dense)
 
 
 class StageBufferTests(unittest.TestCase):
-    """One LDS buffer is what a fourth block per CU needs."""
+    """The stage is two buffers, always: one barrier per k-block, one write target."""
 
-    def test_the_geometry_takes_the_stage_count(self) -> None:
+    def test_two_buffers_and_one_barrier(self) -> None:
         dense = (ROOT / "csrc" / "gemm.cpp").read_text()
-        self.assertIn("template <int MT, int NT, int STAGES = 2>", dense)
-        self.assertIn("static constexpr int stages = STAGES;", dense)
-        self.assertIn("(stages * stage_a + stages * stage_b + stage_c) * 4", dense)
+        self.assertIn("stage_a_buffer[2]", dense)
+        self.assertIn("stage_b_buffer[2]", dense)
+        loop = dense[dense.index("for (size_t k0 = 0, buffer = 0;"):
+                     dense.index("    // Epilogue")]
+        self.assertEqual(loop.count("__syncthreads()"), 1)
 
-    def test_one_buffer_branch_pays_the_extra_barrier(self) -> None:
+    def test_the_one_buffer_forms_are_gone(self) -> None:
         dense = (ROOT / "csrc" / "gemm.cpp").read_text()
-        loop = dense[dense.index("constexpr bool kOneBuffer"):
-                     dense.index("// Epilogue through LDS")]
-        self.assertEqual(loop.count("__syncthreads()"), 2)
-        self.assertIn("if (kOneBuffer) __syncthreads();", loop)
-
-    def test_both_stage_counts_are_instantiated_per_tile(self) -> None:
-        dense = (ROOT / "csrc" / "gemm.cpp").read_text()
-        for kernel in ("dense_kernel_square1", "dense_kernel_wide1",
-                       "dense_kernel_wider1", "dense_kernel_wide"):
-            self.assertIn(kernel, dense)
-        self.assertIn("using TileWide1 = Tile<128, 64, 1>;", dense)
-
-    def test_the_one_buffer_variant_is_selectable(self) -> None:
-        dense = (ROOT / "csrc" / "gemm.cpp").read_text()
-        # one-buffer variants stay reachable by name, not by an env stage switch
-        self.assertIn('{"wide1", dense_gemm::TileWide1::mt', dense)
-        self.assertNotIn("DPA4_DENSE_STAGES", dense)
+        for gone in ("STAGES", "kOneBuffer", "dense_kernel_128x64_1", "wide1", "square1"):
+            self.assertNotIn(gone, dense)
 
 
 class PreprocessorBalanceTests(unittest.TestCase):
