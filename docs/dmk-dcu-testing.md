@@ -83,6 +83,12 @@ build/kernel_registry.inc  setup.py 扫 kernels/ 生成的 kernel 清单（X-mac
 `build/kernel_registry.inc`，`bindings.h` 用 X-macro 把这份清单展开成声明和调用。所以加一个
 算子只需在 `kernels/` 下放一个目录。
 
+**头文件之间不能有循环 include**。`launch.h` 和 `megakernel.h` 现在不是互相包含的
+（`launch.h` 只 include `ops/`）。原因不是洁癖：hipify 会把每个头复制成
+`<name>_hip.h` 放在源文件旁边，循环只靠「同一个文件名」的 `#pragma once` 才成立，一旦
+`megakernel.h` 以 `megakernel_hip.h` 的身份被编译，两份副本就不再共享守卫，定义会晚到，
+报 `use of undeclared identifier 'launch_kernel'`。
+
 include 路径顺序是固定的，不能调换：patched DTK 头 → CUDA 拼写转发头 → `include/` → `build/`。
 
 DTK 里没有 `cuda_runtime_api.h`（它叫 `hip/hip_runtime_api.h`），而 torch 装好的 ATen 头

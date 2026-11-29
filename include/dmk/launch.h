@@ -15,7 +15,12 @@
 // The per-kernel source file is then just the instantiation and the entry point;
 // a second op pack (a model, a test harness) does not copy any of this.
 
-#include "dmk/megakernel.h"
+// No `#include "dmk/megakernel.h"` here on purpose.  It would be a cycle --
+// megakernel.h includes this file -- and a cycle only survives because both ends
+// are the *same* filename: hipify writes `<name>_hip.h` copies next to the
+// sources, so the moment `megakernel.h` is compiled as `megakernel_hip.h` the
+// two copies no longer share a `#pragma once` and the definitions in this file
+// arrive too late.  Everything this header needs comes from `ops/`.
 #include "ops/config.h"
 
 #include <hip/hip_runtime.h>
@@ -24,6 +29,10 @@
 #include <cstdio>
 
 namespace dmk::mk {
+
+//: The dynamic-LDS request a launch must make; `ops` owns it because it is a
+//: total, not a knob.
+using ops::kLaunchBytes;
 
 namespace launch_detail {
 
