@@ -535,10 +535,10 @@ ORDINARY = ROOT / "csrc" / "so2_conv.cpp"
 class SpecificOptimisationTests(unittest.TestCase):
     """`csrc/ops/` is for generic persistent ops; specific work is in `csrc/`."""
 
-    def test_the_specific_optimisations_live_in_csrc(self) -> None:
-        self.assertTrue((ROOT / "csrc" / "so2_conv.cpp").is_file())
-        self.assertTrue((ROOT / "csrc" / "so2_conv_math.h").is_file())
-        self.assertTrue((ROOT / "csrc" / "gie.cpp").is_file())  # GIE / zonal scatter
+    def test_the_specific_optimisations_live_in_kernels(self) -> None:
+        self.assertTrue((ROOT / "kernels" / "so2_conv" / "so2_conv.cuh").is_file())
+        self.assertTrue((ROOT / "kernels" / "so2_conv" / "so2_conv_math.h").is_file())
+        self.assertTrue((ROOT / "kernels" / "gie" / "gie.cuh").is_file())  # GIE / zonal scatter
         for gone in ("so2_conv_op.h", "so2_conv_math.h", "mode.h"):
             self.assertFalse((OPS / gone).exists(), gone)
 
@@ -607,7 +607,7 @@ class SpecificOptimisationTests(unittest.TestCase):
             self.assertNotIn("OPS_MODE", text, header.name)
 
     def test_the_conv_kernel_is_a_plain_launch(self) -> None:
-        kernel = (ROOT / "csrc" / "so2_conv.cpp").read_text()
+        kernel = (ROOT / "kernels" / "so2_conv" / "so2_conv.cuh").read_text()
         self.assertIn("__global__ void so2_conv_kernel", kernel)
         self.assertIn("<<<blocks_for(edges), kBlockThreads", kernel)
         self.assertIn('#include "so2_conv_math.h"', kernel)
@@ -616,8 +616,8 @@ class SpecificOptimisationTests(unittest.TestCase):
             self.assertNotIn(forbidden, kernel)
 
     def test_the_conv_arithmetic_exists_once(self) -> None:
-        kernel = (ROOT / "csrc" / "so2_conv.cpp").read_text()
-        math = (ROOT / "csrc" / "so2_conv_math.h").read_text()
+        kernel = (ROOT / "kernels" / "so2_conv" / "so2_conv.cuh").read_text()
+        math = (ROOT / "kernels" / "so2_conv" / "so2_conv_math.h").read_text()
         self.assertIn("sigmoid_content", math)
         self.assertNotIn("__expf", kernel)  # the gate expression lives in the math
 

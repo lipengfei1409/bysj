@@ -1,26 +1,19 @@
-# Entry point for the kernels/ tree.  Each kernel directory owns its Makefile -- that is
-# the kernel's one build definition -- and this forwards to it, so the common commands
-# sit one level up:
+# Entry point for the kernels/ tree: build and run every kernel's own harness.
 #
-#   make            -> build the dense GEMM bench
-#   make run        -> build and run it
-#   make check      -> tile shape + a non-tile shape (edge predicate)
-#   make clean
+#   make            -> build every kernel bench
+#   make run        -> build, then run each bench once
+#   make clean      -> clean every kernel directory
 #
-# The torch adapter (`kernels.h`) is not built here: it only exists inside the
-# extension, because it needs torch.  `csrc/bindings_dmk.cpp` includes it.
-HARNESS ?= gemm
+KERNELS := gemm rmsnorm gie segment_sum segment_softmax force_assembly \
+           edge_combine slot_ops monomial blockdiag so2_conv
 
 all:
-	$(MAKE) -C $(HARNESS)
+	@for d in $(KERNELS); do $(MAKE) -C $$d; done
 
-run:
-	$(MAKE) -C $(HARNESS) run
-
-check:
-	$(MAKE) -C $(HARNESS) check
+run: all
+	@for d in $(KERNELS); do echo "=== $$d ==="; $(MAKE) -C $$d run; done
 
 clean:
-	$(MAKE) -C $(HARNESS) clean
+	@for d in $(KERNELS); do $(MAKE) -C $$d clean; done
 
-.PHONY: all run check clean
+.PHONY: all run clean

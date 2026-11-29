@@ -189,10 +189,11 @@ if not torch.version.hip:
 sources = [
     # Only the framework for now: `csrc/ops/` is header-only, so the two units
     # below are the persistent megakernel and its Python entry points.  The
-    # standalone kernels (rmsnorm, gie, segment_*, force_assembly, slot_ops,
-    # edge_combine, monomial, blockdiag, so2_conv) are deliberately out of the
-    # build; `csrc/bindings.cpp` is the full registration set for when they
-    # return -- swap it in below together with their sources.
+    # standalone kernels now live in `kernels/` (each a `.cuh` bound through
+    # `kernels/kernels.h`), and are deliberately out of the build;
+    # `csrc/bindings.cpp` is the full registration set for when they return --
+    # swap it in below (no separate kernel sources to list: the header carries
+    # them).
     "csrc/bindings_dmk.cpp",
     "csrc/dmk/megakernel.cpp",
     "csrc/dmk/gemm_flat.cpp",

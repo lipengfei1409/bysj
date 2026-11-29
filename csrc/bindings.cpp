@@ -1,4 +1,7 @@
 #include "ops.h"
+//: The torch bindings for every standalone kernel now live in `kernels/kernels.h`;
+//: this module registers them (and the persistent GEMM from ops.h).
+#include "../kernels/kernels.h"
 #include <pybind11/stl.h>
 
 namespace py = pybind11;
