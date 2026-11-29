@@ -22,9 +22,8 @@ from torch.utils.cpp_extension import BuildExtension, CUDAExtension
 # at nothing and every `#include "ops/..."` from a subdirectory fails with
 # "'ops.h' file not found".
 ROOT = pathlib.Path(__file__).resolve().parent
-CSRC = ROOT / "csrc"
-#: The shared headers.  Both `kernels/` and `csrc/` include `"ops.h"`,
-#: `"checks.h"` and `"ops/..."` from here, and neither includes from the other.
+#: Every header in the tree: `ops.h`, `checks.h`, `ops/**` and `dmk/**`.  `csrc/`
+#: holds only .cpp files, so it contributes no include directory of its own.
 INCLUDE = ROOT / "include"
 KERNELS = ROOT / "kernels"
 BUILD = ROOT / "build"
@@ -241,13 +240,12 @@ ext_modules = [CUDAExtension(
     # Order matters, and this is it:
     #   1. the patched DTK header, so `<du_mma.h>` resolves to the inline copy
     #      before the installed one;
-    #   2. `include/` for the shared headers ("ops.h", "checks.h", "ops/...");
-    #   3. `csrc/` for the framework's own headers ("dmk/...");
-    #   4. `build/` for the generated "kernel_registry.inc".
+    #   2. `include/`, which holds every header in the tree -- "ops.h",
+    #      "checks.h", "ops/...", "dmk/...";
+    #   3. `build/` for the generated "kernel_registry.inc".
     include_dirs=[
         *([PATCHED_INCLUDE] if PATCHED_INCLUDE else []),
         str(INCLUDE),
-        str(CSRC),
         REGISTRY_DIR,
     ],
     define_macros=[],

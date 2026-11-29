@@ -56,12 +56,13 @@ class GIEBuildConfigurationTests(unittest.TestCase):
         self.assertEqual(extension_args["name"], "kernels._C")
         self.assertIn("csrc/bindings.cpp", extension_args["sources"])
         self.assertIn("kernels/gie/gie.cpp", extension_args["sources"])
-        # `include` before `csrc`, and both after any patched DTK header dir.
+        # `include/` is the only source include dir; `build/` follows it for the
+        # generated kernel registry, after any patched DTK header dir.
         include_dirs = extension_args["include_dirs"]
         self.assertIn(str(root / "include"), include_dirs)
-        self.assertIn(str(root / "csrc"), include_dirs)
-        self.assertLess(include_dirs.index(str(root / "include")),
-                        include_dirs.index(str(root / "csrc")))
+        self.assertNotIn(str(root / "csrc"), include_dirs)
+        self.assertGreater(include_dirs.index(str(root / "build")),
+                           include_dirs.index(str(root / "include")))
 
 class GIEReferenceTests(unittest.TestCase):
     def test_reference_matches_segment_sum_and_has_gradients(self):

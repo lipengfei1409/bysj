@@ -14,8 +14,9 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-#: The shared headers the kernels and the framework both include.
+#: Every header lives under `include/`; `csrc/dmk/` is implementation only.
 OPS = ROOT / "include" / "ops"
+DMK_HDR = ROOT / "include" / "dmk"
 DMK = ROOT / "csrc" / "dmk"
 #: The dense GEMM kernel lives in kernels/gemm/gemm.cpp, which also builds standalone
 #: with that directory's Makefile.  It carries its own Python binding; csrc/ names no
@@ -47,7 +48,7 @@ class NamespaceTests(unittest.TestCase):
         self.assertIn("ops::config::kInstructionWidth", launcher)
         # the launch mechanics moved to dmk/launch.h, which is where the LDS
         # request and the grid size now live
-        shared = (DMK / "launch.h").read_text()
+        shared = (DMK_HDR / "launch.h").read_text()
         self.assertIn("config::kThreads", shared)
         self.assertIn("kLaunchBytes", shared)
 
@@ -59,7 +60,7 @@ class NamespaceTests(unittest.TestCase):
         self.assertGreater(before.rindex("}  // namespace ops::config"),
                            before.rfind("namespace ops::config {"),
                            "kLaunchBytes unexpectedly moved inside ops::config")
-        self.assertIn("using ops::kLaunchBytes;", (DMK / "megakernel.h").read_text())
+        self.assertIn("using ops::kLaunchBytes;", (DMK_HDR / "megakernel.h").read_text())
 
 
 class TwoPhaseLookupTests(unittest.TestCase):
@@ -70,7 +71,7 @@ class TwoPhaseLookupTests(unittest.TestCase):
         # resolves at the definition site and never through ADL, so a missing
         # `using` is a hard error rather than a fallback.
         for header in ("state.h", "controller.h"):
-            text = (DMK / header).read_text()
+            text = (DMK_HDR / header).read_text()
             for name in ("make_op", "BaseOp", "InstructionState"):
                 if f"{name}<" in text:
                     self.assertIn(f"using ops::{name};", text, f"{header}: {name}")
@@ -78,7 +79,7 @@ class TwoPhaseLookupTests(unittest.TestCase):
     def test_the_runtime_does_not_use_unqualified_op_names(self) -> None:
         # Everything in ops/ is reached through a `using` or a qualified name.
         for header in ("state.h", "controller.h", "megakernel.h", "launch.h"):
-            text = (DMK / header).read_text()
+            text = (DMK_HDR / header).read_text()
             self.assertNotIn("dmk::tensor::", text)
             self.assertNotIn("dmk::config::", text)
 
@@ -358,8 +359,8 @@ class PreprocessorBalanceTests(unittest.TestCase):
 
     def test_kernel_sources_have_balanced_conditionals(self) -> None:
         for name in ("kernels/gemm/gemm.cpp", "csrc/bindings.cpp",
-                     "csrc/dmk/dmk.h", "csrc/dmk/gemm_flat.cpp",
-                     "csrc/dmk/megakernel.cpp"):
+                     "include/dmk/dmk.h", "include/dmk/launch.h",
+                     "csrc/dmk/gemm_flat.cpp", "csrc/dmk/megakernel.cpp"):
             text = (ROOT / name).read_text()
             opens = len(re.findall(r"^\s*#if", text, re.MULTILINE))
             closes = len(re.findall(r"^\s*#endif", text, re.MULTILINE))
@@ -382,10 +383,9 @@ class BuildIncludePathTests(unittest.TestCase):
         # `ops.h` (or `ops/...` from any header).  It must be absolute.
         setup_py = (ROOT / "setup.py").read_text()
         self.assertIn("ROOT = pathlib.Path(__file__).resolve().parent", setup_py)
-        self.assertIn("CSRC = ROOT / \"csrc\"", setup_py)
+        self.assertIn("INCLUDE = ROOT / \"include\"", setup_py)
         self.assertIn("str(INCLUDE)", setup_py)
-        self.assertIn("str(CSRC)", setup_py)
-        self.assertNotIn('include_dirs=["csrc"]', setup_py)
+        self.assertNotIn('include_dirs=["include"]', setup_py)
 
     def test_the_launcher_reaches_the_operator_headers(self) -> None:
         launcher = (DMK / "megakernel.cpp").read_text()
@@ -444,7 +444,7 @@ class GemmWaveContractTests(unittest.TestCase):
         self.assertIn("kFlatWaves = 4", flat)
         # ...and a clamped launch is refused instead of run: the driver would
         # otherwise drop the service waves without a word.
-        shared = (DMK / "launch.h").read_text()
+        shared = (DMK_HDR / "launch.h").read_text()
         self.assertIn("maxThreadsPerBlock", shared)
         self.assertIn("__launch_bounds__(<block size>) to the kernel", shared)
         self.assertIn("uint32_t threads = config::kThreads", shared)
@@ -462,12 +462,15 @@ class LayoutTests(unittest.TestCase):
                          "lds.h", "state.h"):
             self.assertIn(expected, names)
 
-    def test_dmk_holds_only_the_persistent_runtime(self) -> None:
-        names = {p.name for p in _headers(DMK)}
-        self.assertEqual(names,
+    def test_dmk_is_implementation_only(self) -> None:
+        # `csrc/dmk/` holds no headers at all: they are in `include/dmk/`, with
+        # every other header in the tree.
+        self.assertEqual({p.name for p in DMK.glob("*.h")}, set())
+        self.assertEqual({p.name for p in DMK.glob("*.cpp")},
+                         {"megakernel.cpp", "gemm_flat.cpp"})
+        self.assertEqual({p.name for p in DMK_HDR.glob("*.h")},
                          {"dmk.h", "megakernel.h", "state.h", "controller.h",
                           "launch.h"})
-        self.assertTrue((DMK / "megakernel.cpp").is_file())
 
     def test_ops_never_include_anything_under_dmk(self) -> None:
         # The rule, no exceptions: an operator header may not depend on the
@@ -479,7 +482,7 @@ class LayoutTests(unittest.TestCase):
 
     def test_the_runtime_may_include_ops(self) -> None:
         # The VM drives ops, so the dependency points this way only.
-        text = (DMK / "megakernel.h").read_text()
+        text = (DMK_HDR / "megakernel.h").read_text()
         self.assertIn('#include "ops/', text)
 
     def test_ops_live_in_the_ops_namespace(self) -> None:
@@ -508,24 +511,25 @@ class LayoutTests(unittest.TestCase):
             self.assertNotIn("dmk::", header.read_text(), header.name)
 
     def test_the_runtime_aliases_the_ops_namespace(self) -> None:
-        for path in (DMK / "state.h", DMK / "megakernel.h", DMK / "controller.h"):
+        for path in (DMK_HDR / "state.h", DMK_HDR / "megakernel.h",
+                     DMK_HDR / "controller.h"):
             text = path.read_text()
             self.assertIn("namespace config = ops::config;", text, path.name)
             self.assertIn('namespace dmk::mk {', text, path.name)
 
     def test_the_runtime_builds_on_the_ops_contract(self) -> None:
-        text = (DMK / "state.h").read_text()
+        text = (DMK_HDR / "state.h").read_text()
         self.assertIn('#include "ops/state.h"', text)
         self.assertIn("using ops::State;", text)
 
     def test_includes_name_their_folder(self) -> None:
         # A bare `#include "op.h"` would resolve only by luck once the files are
         # in two directories; every cross-folder include is spelled out.
-        known = {p.name for p in _headers(OPS)} | {p.name for p in _headers(DMK)}
-        # `"ops/..."` and `"dmk/..."` resolve against these two roots, in this
-        # order -- the same order setup.py puts them on the include path.
-        roots = (ROOT / "include", ROOT / "csrc")
-        for directory in (OPS, DMK):
+        known = {p.name for p in _headers(OPS)} | {p.name for p in _headers(DMK_HDR)}
+        # `"ops/..."` and `"dmk/..."` both resolve against `include/`, which is
+        # the only include directory this tree has.
+        roots = (ROOT / "include",)
+        for directory in (OPS, DMK_HDR, DMK):
             for path in [*_headers(directory),
                          *(p for p in sorted(directory.glob("*.cpp"))
                            if not p.name.endswith("_hip.cpp"))]:

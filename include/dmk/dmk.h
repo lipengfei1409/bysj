@@ -1,7 +1,6 @@
-// The persistent GEMM's torch entry points, declared next to the code that
-// defines them (`csrc/dmk/megakernel.cpp`, `csrc/dmk/gemm_flat.cpp`) rather than
-// in `include/`: `include/` is what the standalone kernels share, and they have
-// no business seeing the megakernel.
+// The persistent GEMM's torch entry points, defined by `csrc/dmk/megakernel.cpp`
+// and `csrc/dmk/gemm_flat.cpp`.  Every header lives under `include/`, so this one
+// does too; the standalone kernels simply never include it.
 #pragma once
 
 #include "ops.h"

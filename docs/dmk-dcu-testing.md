@@ -62,18 +62,21 @@ gate，torch 默认还会编 gfx906，那会触发 `#error`，并在错误里漂
 `setup.py` **编全部**，一个模块 `kernels._C`：
 
 ```
-include/                   共享头：ops.h / checks.h / ops/**（kernels 和 csrc 都只 include 这里）
+include/                   全树的公共头都在这里：ops.h / checks.h / ops/** / dmk/**
+                           （kernel 私有的头，如 so2_conv/so2_conv_math.h，留在自己目录）
 kernels/<name>/<name>.cpp  11 个算子，各自带 Python binding（<name>_bind）
 csrc/bindings.cpp          唯一的 PYBIND11_MODULE
-csrc/dmk/*.cpp             常驻 megakernel
+csrc/dmk/*.cpp             常驻 megakernel 的实现（这个目录只有 .cpp，没有头）
 build/kernel_registry.inc  setup.py 扫 kernels/ 生成的 kernel 清单（X-macro）
 ```
+
+`csrc/` 里一个头文件也没有：它只放实现，所有声明都在 `include/`。
 
 关键是 `csrc/` 里**不出现任何 kernel 名字**：`setup.py` 扫 `kernels/<name>/<name>.cpp`，生成
 `build/kernel_registry.inc`，`csrc/bindings.cpp` 用 X-macro 把这份清单展开成声明和调用。所以加一个
 算子只需在 `kernels/` 下放一个目录，`csrc/` 一行都不用改。
 
-include 路径顺序是固定的，不能调换：patched DTK 头 → `include/` → `csrc/` → `build/`。
+include 路径顺序是固定的，不能调换：patched DTK 头 → `include/` → `build/`。
 
 ```bash
 MAX_JOBS=8 python3 setup.py build_ext --inplace
