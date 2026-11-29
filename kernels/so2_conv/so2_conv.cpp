@@ -134,9 +134,9 @@ Tensor so2_conv_hip(Tensor x, Tensor src, Tensor rot, Tensor rot_t,
                          rot.data_ptr<float>(), rot_t.data_ptr<float>(),
                          kc.data_ptr<float>(), alpha.data_ptr<float>(),
                          msg.data_ptr<float>()};
-  so2_conv_kernel<<<blocks_for(edges), kBlockThreads, 0,
-                    at::cuda::getCurrentCUDAStream()>>>(
-      pack, edges, dim, red, layers, channels);
+  hipLaunchKernelGGL(so2_conv_kernel, blocks_for(edges), kBlockThreads, 0,
+                     at::cuda::getCurrentCUDAStream(), pack, edges, dim, red,
+                     layers, channels);
   launch_check();
   return msg;
 }

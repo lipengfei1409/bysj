@@ -118,9 +118,10 @@ Tensor monomial_runs_hip(Tensor q, Tensor exps, Tensor coeff) {
   const long total = edges * n_runs;
   if (total > 0) {
     const unsigned blocks = static_cast<unsigned>((total + kThreads - 1) / kThreads);
-    runs_kernel<<<blocks, kThreads, 0, at::cuda::getCurrentCUDAStream()>>>(
-        q.data_ptr<float>(), exps.data_ptr<signed char>(), coeff.data_ptr<float>(),
-        runs.data_ptr<float>(), edges, n_mono, n_runs);
+    hipLaunchKernelGGL(runs_kernel, blocks, kThreads, 0,
+                       at::cuda::getCurrentCUDAStream(), q.data_ptr<float>(),
+                       exps.data_ptr<signed char>(), coeff.data_ptr<float>(),
+                       runs.data_ptr<float>(), edges, n_mono, n_runs);
     launch_check();
   }
   return runs;
@@ -149,10 +150,11 @@ Tensor monomial_runs_backward_hip(Tensor grad_runs, Tensor q, Tensor dexp,
   const long total = edges * 4;
   if (total > 0) {
     const unsigned blocks = static_cast<unsigned>((total + kThreads - 1) / kThreads);
-    quat_grad_kernel<<<blocks, kThreads, 0, at::cuda::getCurrentCUDAStream()>>>(
-        grad_runs.data_ptr<float>(), q.data_ptr<float>(),
-        dexp.data_ptr<signed char>(), dcoeff.data_ptr<float>(),
-        g_quat.data_ptr<float>(), edges, n_mono_d, n_runs);
+    hipLaunchKernelGGL(quat_grad_kernel, blocks, kThreads, 0,
+                       at::cuda::getCurrentCUDAStream(),
+                       grad_runs.data_ptr<float>(), q.data_ptr<float>(),
+                       dexp.data_ptr<signed char>(), dcoeff.data_ptr<float>(),
+                       g_quat.data_ptr<float>(), edges, n_mono_d, n_runs);
     launch_check();
   }
   return g_quat;

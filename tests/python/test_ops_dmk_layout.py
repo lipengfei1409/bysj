@@ -205,7 +205,9 @@ class TileShapeTests(unittest.TestCase):
         kernel = GEMM_KERNEL.read_text()
         self.assertIn("inline void launch(const DenseGemm& g, hipStream_t stream = 0)",
                       kernel)
-        self.assertIn("dense_kernel_128x64<<<grid, kThreads, 0, stream>>>(g)", kernel)
+        self.assertIn(
+            "hipLaunchKernelGGL(dense_kernel_128x64, grid, kThreads, 0, stream, g)",
+            kernel)
         self.assertNotIn("dense_kernel_64x64", kernel)
         adapter = GEMM_ADAPTER.read_text()
         self.assertIn("gemm::launch(g, at::cuda::getCurrentCUDAStream())", adapter)
@@ -347,6 +349,25 @@ class StageBufferTests(unittest.TestCase):
         kernel = GEMM_KERNEL.read_text()
         for gone in ("STAGES", "kOneBuffer", "dense_kernel_128x64_1", "wide1", "square1"):
             self.assertNotIn(gone, kernel)
+
+
+class NoCudaSyntaxTests(unittest.TestCase):
+    """The tree is HIP-native, so torch's hipify step has nothing to rewrite.
+
+    `<<< >>>` is the one CUDA-only construct hipify still changes here.  Writing
+    `hipLaunchKernelGGL` instead keeps every source identical to its hipified
+    copy, which is what keeps the `_hip.h` twins harmless.
+    """
+
+    def test_no_chevron_launches(self) -> None:
+        sources = [
+            *sorted((ROOT / "include").rglob("*.h")),
+            *sorted((ROOT / "kernels").rglob("*.cpp")),
+        ]
+        for path in sources:
+            if path.name.endswith("_hip.h") or path.name.endswith("_hip.cpp"):
+                continue  # hipify's own copies, which may legitimately contain it
+            self.assertNotIn("<<<", path.read_text(), str(path.relative_to(ROOT)))
 
 
 class PreprocessorBalanceTests(unittest.TestCase):
@@ -622,7 +643,8 @@ class SpecificOptimisationTests(unittest.TestCase):
     def test_the_conv_kernel_is_a_plain_launch(self) -> None:
         kernel = (ROOT / "kernels" / "so2_conv" / "so2_conv.cpp").read_text()
         self.assertIn("__global__ void so2_conv_kernel", kernel)
-        self.assertIn("<<<blocks_for(edges), kBlockThreads", kernel)
+        self.assertIn("hipLaunchKernelGGL(so2_conv_kernel, blocks_for(edges), "
+                      "kBlockThreads", kernel)
         self.assertIn('#include "so2_conv_math.h"', kernel)
         # No pages, no semaphores, no BaseOp: it is not a persistent op.
         for forbidden in ("State&", "semaphores()", "BaseOp"):

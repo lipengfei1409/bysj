@@ -93,7 +93,7 @@ inline bool launch_kernel(Kernel kernel, const Globals& globals, uint32_t blocks
     if (blocks == 0) return launch_detail::fail("no instruction rows to run");
     if (!reserve_dynamic_lds(reinterpret_cast<const void*>(kernel), threads))
         return false;
-    kernel<<<blocks, threads, kLaunchBytes, stream>>>(globals);
+    hipLaunchKernelGGL(kernel, blocks, threads, kLaunchBytes, stream, globals);
     return true;
 }
 

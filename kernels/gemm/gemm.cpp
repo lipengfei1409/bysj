@@ -419,7 +419,7 @@ inline void launch(const DenseGemm& g, hipStream_t stream = 0) {
             std::fflush(stdout);
         }
     }
-    dense_kernel_128x64<<<grid, kThreads, 0, stream>>>(g);
+    hipLaunchKernelGGL(dense_kernel_128x64, grid, kThreads, 0, stream, g);
 }
 
 }  // namespace gemm

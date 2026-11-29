@@ -183,12 +183,14 @@ Tensor blockdiag_gemm_hip(Tensor x, Tensor weights, Tensor offsets) {
   const long total = x.size(0) * p.total_rows;
   if (total > 0) {
     const unsigned blocks = static_cast<unsigned>((total + kThreads - 1) / kThreads);
-    forward_kernel<<<blocks, kThreads, 0, at::cuda::getCurrentCUDAStream()>>>(
-        x.data_ptr<float>(),
-        reinterpret_cast<const float* const*>(p.pointers_t.data_ptr<long>()),
-        p.offsets_t.data_ptr<long>(), p.sizes_t.data_ptr<int>(),
-        out.data_ptr<float>(), x.size(0), static_cast<int>(p.sizes.size()),
-        p.total_rows);
+    hipLaunchKernelGGL(forward_kernel, blocks, kThreads, 0,
+                       at::cuda::getCurrentCUDAStream(), x.data_ptr<float>(),
+                       reinterpret_cast<const float* const*>(
+                           p.pointers_t.data_ptr<long>()),
+                       p.offsets_t.data_ptr<long>(),
+                       p.sizes_t.data_ptr<int>(), out.data_ptr<float>(),
+                       x.size(0), static_cast<int>(p.sizes.size()),
+                       p.total_rows);
     launch_check();
   }
   return out;
@@ -203,11 +205,14 @@ Tensor blockdiag_gemm_backward_hip(Tensor grad_out, Tensor weights, Tensor offse
   const long total = grad_out.size(0) * p.total_rows;
   if (total > 0) {
     const unsigned blocks = static_cast<unsigned>((total + kThreads - 1) / kThreads);
-    backward_kernel<<<blocks, kThreads, 0, at::cuda::getCurrentCUDAStream()>>>(
-        grad_out.data_ptr<float>(),
-        reinterpret_cast<const float* const*>(p.pointers_t.data_ptr<long>()),
-        p.offsets_t.data_ptr<long>(), p.sizes_t.data_ptr<int>(),
-        grad_x.data_ptr<float>(), grad_out.size(0),
+    hipLaunchKernelGGL(backward_kernel, blocks, kThreads, 0,
+                       at::cuda::getCurrentCUDAStream(),
+                       grad_out.data_ptr<float>(),
+                       reinterpret_cast<const float* const*>(
+                           p.pointers_t.data_ptr<long>()),
+                       p.offsets_t.data_ptr<long>(),
+                       p.sizes_t.data_ptr<int>(), grad_x.data_ptr<float>(),
+                       grad_out.size(0),
         static_cast<int>(p.sizes.size()), p.total_rows);
     launch_check();
   }
