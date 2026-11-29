@@ -126,6 +126,7 @@ DENSE_KNOBS = [
         ("KSTAGE", os.environ.get("DPA4_DENSE_KSTAGE")),
         ("CCHUNK", os.environ.get("DPA4_DENSE_CCHUNK")),
         ("INPLACE", os.environ.get("DPA4_DENSE_INPLACE")),
+        ("SWIZZLE", os.environ.get("DPA4_DENSE_SWIZZLE")),
     )
     if value
 ]

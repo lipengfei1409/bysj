@@ -74,6 +74,13 @@ namespace dumma = ops::dumma;
 #ifndef DPA4_DENSE_INPLACE
 #define DPA4_DENSE_INPLACE 0
 #endif
+//: Blocks that walk the output in column-major order reuse neither operand well.  With
+//: this many tiles grouped in the row direction first, a run of consecutive blocks covers
+//: a square patch of the output, so the A and B tiles it touches stay in L2 for the whole
+//: patch instead of each block streaming its own.  0 disables the remap.
+#ifndef DPA4_DENSE_SWIZZLE
+#define DPA4_DENSE_SWIZZLE 8
+#endif
 
 constexpr int kPad = DPA4_DENSE_PAD;
 constexpr int kSteps = DPA4_DENSE_KSTAGE;
@@ -251,8 +258,25 @@ __device__ __forceinline__ void dense_body(const DenseGemm& g) {
     __shared__ float stage_c_buffer[G::stage_c];
 
     const int wave = static_cast<int>(threadIdx.x / config::kWaveSize);
-    const size_t m0 = static_cast<size_t>(blockIdx.y) * G::mt;
-    const size_t n0 = static_cast<size_t>(blockIdx.x) * G::nt;
+    // L2-friendly block order: consecutive blocks fill a GROUP_M-row patch of the output
+    // before moving on, so the same A rows and B columns are reused by neighbours.
+    int tile_m = static_cast<int>(blockIdx.y);
+    int tile_n = static_cast<int>(blockIdx.x);
+    if (DPA4_DENSE_SWIZZLE > 0) {
+        const int tiles_m = static_cast<int>(gridDim.y);
+        const int tiles_n = static_cast<int>(gridDim.x);
+        const int pid = tile_n + tile_m * tiles_n;
+        const int per_group = DPA4_DENSE_SWIZZLE * tiles_n;
+        const int group = pid / per_group;
+        const int first_m = group * DPA4_DENSE_SWIZZLE;
+        const int rows_left = tiles_m - first_m;
+        const int group_rows =
+            rows_left < DPA4_DENSE_SWIZZLE ? rows_left : DPA4_DENSE_SWIZZLE;
+        tile_m = first_m + (pid % per_group) % group_rows;
+        tile_n = (pid % per_group) / group_rows;
+    }
+    const size_t m0 = static_cast<size_t>(tile_m) * G::mt;
+    const size_t n0 = static_cast<size_t>(tile_n) * G::nt;
     const size_t k_total = g.a.shape.dims[1];
 
     // Two accumulator sets, alternating: `du_mma_sync` writes a destination other than

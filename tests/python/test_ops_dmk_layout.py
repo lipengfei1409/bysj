@@ -294,6 +294,46 @@ class InPlaceMmaTests(unittest.TestCase):
         self.assertIn('("INPLACE", os.environ.get("DPA4_DENSE_INPLACE"))', setup_py)
 
 
+class BlockOrderTests(unittest.TestCase):
+    """The L2-friendly block remap must be a bijection over the tile grid."""
+
+    GROUP = 8
+
+    def _map(self, tiles_m: int, tiles_n: int, group: int) -> list[tuple[int, int]]:
+        order = []
+        for by in range(tiles_m):
+            for bx in range(tiles_n):
+                pid = bx + by * tiles_n
+                per_group = group * tiles_n
+                first_m = (pid // per_group) * group
+                rows = min(group, tiles_m - first_m)
+                order.append((first_m + (pid % per_group) % rows,
+                              (pid % per_group) // rows))
+        return order
+
+    def test_every_tile_is_visited_exactly_once(self) -> None:
+        for tiles_m, tiles_n in ((16, 32), (4, 8), (1, 32), (33, 7), (5, 5)):
+            for group in (1, 2, 4, 8):
+                order = self._map(tiles_m, tiles_n, group)
+                self.assertEqual(len(set(order)), tiles_m * tiles_n)
+                for m, n in order:
+                    self.assertTrue(0 <= m < tiles_m and 0 <= n < tiles_n)
+
+    def test_consecutive_blocks_stay_inside_one_patch(self) -> None:
+        # The point of the remap: a group of GROUP tiles in the row direction is filled
+        # before moving on, so the A rows of a patch are reused by its neighbours.
+        order = self._map(16, 32, self.GROUP)
+        first_group = {m for m, _ in order[:self.GROUP * 32]}
+        self.assertLessEqual(len(first_group), self.GROUP)
+
+    def test_the_kernel_and_the_build_expose_the_switch(self) -> None:
+        dense = (ROOT / "csrc" / "gemm.cpp").read_text()
+        self.assertIn("#define DPA4_DENSE_SWIZZLE 8", dense)
+        self.assertIn("const int per_group = DPA4_DENSE_SWIZZLE * tiles_n;", dense)
+        setup_py = (ROOT / "setup.py").read_text()
+        self.assertIn('("SWIZZLE", os.environ.get("DPA4_DENSE_SWIZZLE"))', setup_py)
+
+
 class PreprocessorBalanceTests(unittest.TestCase):
     """Every `#if` in a kernel source needs its `#endif`.
 
