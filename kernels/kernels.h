@@ -6,7 +6,8 @@
 // kernel adds its declaration here and its `.cpp` under `kernels/<name>/`.
 #pragma once
 
-#include "../csrc/ops.h"  //: Tensor, c10::optional, and the standard headers
+#include <torch/extension.h>
+using Tensor = torch::Tensor;
 
 std::tuple<Tensor, Tensor> rmsnorm_forward_hip(Tensor x, Tensor scale, double eps);
 
