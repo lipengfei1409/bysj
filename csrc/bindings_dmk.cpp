@@ -12,10 +12,6 @@
 
 #include "ops.h"
 
-// The dense GEMM adapter is a header under `kernels/` now (the kernel there also builds
-// standalone), so including it here is what compiles `gemm_dense_hip` into the extension.
-#include "../kernels/kernels.h"
-
 #include <torch/extension.h>
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
@@ -24,6 +20,4 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("b"), py::arg("c"));
   m.def("dmk_gemm_flat", &dmk_gemm_flat_hip, py::arg("instructions"),
         py::arg("a"), py::arg("b"), py::arg("c"));
-  m.def("gemm_dense", &gemm_dense_hip, py::arg("a"), py::arg("b"), py::arg("c"),
-        py::arg("d"));
 }

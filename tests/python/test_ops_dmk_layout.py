@@ -283,15 +283,14 @@ class KernelLinkageTests(unittest.TestCase):
         self.assertIn("__device__ __forceinline__ void dense_body(const DenseGemm& g)",
                       kernel)
         self.assertNotIn("dense_kernel_64x64", kernel)
-        # the one definition lives in gemm_kernel.cpp, so the header declares it only
-        body = (ROOT / "kernels" / "gemm" / "gemm_kernel.cpp").read_text()
-        self.assertIn("dense_body<Tile<128, 64, 8>>(g)", body)
+        # the one definition lives in the header (self-contained), over the templated body
+        self.assertIn("dense_body<Tile<128, 64, 8>>(g)", kernel)
         # the adapter calls the shared launch, so the kernel is launched in one place
         adapter = GEMM_ADAPTER.read_text()
         self.assertIn("gemm::launch(g, at::cuda::getCurrentCUDAStream())", adapter)
         self.assertNotIn("DENSE_GEMM_LAUNCH", adapter)
         # no `__global__` may be templated
-        for text in (kernel, body):
+        for text in (kernel,):
             for line in text.splitlines():
                 if (line.strip().startswith("template")
                         or line.strip().startswith("__global__")):
@@ -381,9 +380,7 @@ class BuildIncludePathTests(unittest.TestCase):
         # `ops.h` (or `ops/...` from any header).  It must be absolute.
         setup_py = (ROOT / "setup.py").read_text()
         self.assertIn("CSRC = pathlib.Path(__file__).resolve().parent", setup_py)
-        self.assertIn("KERNELS = pathlib.Path(__file__).resolve().parent", setup_py)
         self.assertIn("str(CSRC)", setup_py)
-        self.assertIn("str(KERNELS)", setup_py)
         self.assertNotIn('include_dirs=["csrc"]', setup_py)
 
     def test_the_launcher_reaches_the_operator_headers(self) -> None:

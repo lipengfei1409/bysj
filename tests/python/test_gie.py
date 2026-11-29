@@ -60,12 +60,10 @@ class GIEBuildConfigurationTests(unittest.TestCase):
             ["csrc/bindings_dmk.cpp", "csrc/dmk/megakernel.cpp",
              "csrc/dmk/gemm_flat.cpp"],
         )
-        # `csrc` is always present; a patched DTK header directory may precede it, and
-        # `kernels/gemm` follows it (the dense kernel's own directory).
+        # `csrc` is always present; a patched DTK header directory may precede it.
         include_dirs = extension_args["include_dirs"]
         self.assertIn(str(root / "csrc"), include_dirs)
-        self.assertIn(str(root / "kernels"), include_dirs)
-        self.assertLessEqual(len(include_dirs), 3)
+        self.assertLessEqual(len(include_dirs), 2)
 
 class GIEReferenceTests(unittest.TestCase):
     def test_reference_matches_segment_sum_and_has_gradients(self):

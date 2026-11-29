@@ -378,11 +378,14 @@ __device__ __forceinline__ void dense_body(const DenseGemm& g) {
     }
 }
 
-//: The one kernel: declared here, defined in `gemm_kernel.cpp`.  Keeping the definition
-//: out of the header means it is compiled exactly once -- by this directory's Makefile --
-//: and linked by both the standalone bench and the torch extension, instead of being
-//: instantiated again in every translation unit that includes the header.
-__global__ void __launch_bounds__(kThreads) dense_kernel_128x64(const DenseGemm g);
+//: The one kernel, defined here so the header is self-contained.  It is included by
+//: exactly one translation unit per binary -- the standalone bench's `main.cpp`, and the
+//: extension's `csrc/bindings_dmk.cpp` through `kernels/kernels.h` -- and the dmk kernels
+//: do not include this header, so the symbol is defined exactly once.
+__global__ void __launch_bounds__(kThreads)
+dense_kernel_128x64(const DenseGemm g) {
+    dense_body<Tile<128, 64, 8>>(g);
+}
 
 //: The launch function shared by the standalone bench (`main.cpp`) and the torch adapter
 //: (`kernels.h`): the tile is fixed at 128x64, so the grid follows from the shape and the
