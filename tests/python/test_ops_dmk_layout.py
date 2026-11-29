@@ -197,14 +197,16 @@ class StageIndexMathTests(unittest.TestCase):
 class TileShapeTests(unittest.TestCase):
     """One tile (eight waves need a 128-row minimum), and the epilogue strip that keeps it small."""
 
-    def test_the_tile_is_instantiated_from_one_table(self) -> None:
+    def test_the_single_tile_launch_lives_in_the_kernel_header(self) -> None:
+        # The launch function is in gemm.cuh (shared by the bench and the adapter);
+        # the adapter only converts tensors and calls it.
+        kernel = GEMM_KERNEL.read_text()
+        self.assertIn("inline void launch(const DenseGemm& g, hipStream_t stream = 0)",
+                      kernel)
+        self.assertIn("dense_kernel_128x64<<<grid, kThreads, 0, stream>>>(g)", kernel)
+        self.assertNotIn("dense_kernel_64x64", kernel)
         adapter = GEMM_ADAPTER.read_text()
-        self.assertIn("const Variant kVariants[] = {", adapter)
-        # the geometry is named by its shape, not a nickname
-        self.assertIn("{128, 64, 8, &gemm::dense_kernel_128x64}", adapter)
-        self.assertNotIn("dense_kernel_64x64", adapter)
-        # the shape dispatch: first geometry whose grid fills the device wins
-        self.assertIn("if (blocks(variant) >= cus) return variant;", adapter)
+        self.assertIn("gemm::launch(g, at::cuda::getCurrentCUDAStream())", adapter)
 
     def test_the_tile_geometry_is_derived_from_the_pair(self) -> None:
         kernel = GEMM_KERNEL.read_text()
@@ -284,10 +286,10 @@ class KernelLinkageTests(unittest.TestCase):
         # the one definition lives in gemm_kernel.cpp, so the header declares it only
         body = (ROOT / "kernels" / "gemm" / "gemm_kernel.cpp").read_text()
         self.assertIn("dense_body<Tile<128, 64, 8>>(g)", body)
-        # the adapter launches through the geometry table, so the kernel appears there
+        # the adapter calls the shared launch, so the kernel is launched in one place
         adapter = GEMM_ADAPTER.read_text()
-        self.assertIn("&gemm::dense_kernel_128x64", adapter)
-        self.assertIn("DENSE_GEMM_LAUNCH(variant->launch, grid, g)", adapter)
+        self.assertIn("gemm::launch(g, at::cuda::getCurrentCUDAStream())", adapter)
+        self.assertNotIn("DENSE_GEMM_LAUNCH", adapter)
         # no `__global__` may be templated
         for text in (kernel, body):
             for line in text.splitlines():

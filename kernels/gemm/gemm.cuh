@@ -23,6 +23,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 
 namespace gemm {
 
@@ -381,5 +383,31 @@ __device__ __forceinline__ void dense_body(const DenseGemm& g) {
 //: and linked by both the standalone bench and the torch extension, instead of being
 //: instantiated again in every translation unit that includes the header.
 __global__ void __launch_bounds__(kThreads) dense_kernel_128x64(const DenseGemm g);
+
+//: The launch function shared by the standalone bench (`main.cpp`) and the torch adapter
+//: (`kernels.h`): the tile is fixed at 128x64, so the grid follows from the shape and the
+//: block size is `kThreads`.  `stream` defaults to the null stream, which is what the
+//: bench uses; the adapter passes the ambient torch stream.
+inline void launch(const DenseGemm& g, hipStream_t stream = 0) {
+    constexpr int MT = 128;
+    constexpr int NT = 64;
+    constexpr int KT = 8;
+    const dim3 grid(static_cast<unsigned>((g.n + NT - 1) / NT),
+                    static_cast<unsigned>((g.m + MT - 1) / MT));
+    if (std::getenv("DPA4_DEBUG_GEMM") != nullptr) {
+        hipFuncAttributes attributes{};
+        if (hipFuncGetAttributes(&attributes,
+                                 reinterpret_cast<const void*>(&dense_kernel_128x64)) ==
+            hipSuccess) {
+            std::printf(
+                "dense gemm: tile=%dx%dx%d regs=%d static_lds=%zu B threads=%d "
+                "grid=(%u,%u)\n",
+                MT, NT, KT, attributes.numRegs,
+                static_cast<size_t>(attributes.sharedSizeBytes), kThreads, grid.x, grid.y);
+            std::fflush(stdout);
+        }
+    }
+    dense_kernel_128x64<<<grid, kThreads, 0, stream>>>(g);
+}
 
 }  // namespace gemm

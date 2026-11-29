@@ -59,8 +59,6 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "m, n and k must be non-zero\n");
         return 2;
     }
-    constexpr int MT = 128;
-    constexpr int NT = 64;
     std::printf("dense GEMM: d(%zux%zu) = a(%zux%zu) @ b(%zux%zu) + c, %d iters\n",
                 m, n, m, k, k, n, iterations);
 
@@ -85,11 +83,9 @@ int main(int argc, char** argv) {
                         hipMemcpyHostToDevice));
 
     gemm::DenseGemm g{d_a, k, d_b, n, d_c, n, d_d, n, m, n, k};
-    const dim3 grid(static_cast<unsigned>((n + NT - 1) / NT),
-                    static_cast<unsigned>((m + MT - 1) / MT));
 
     // Warm up (also catches a launch that cannot resolve the kernel symbol).
-    gemm::dense_kernel_128x64<<<grid, gemm::kThreads>>>(g);
+    gemm::launch(g);
     CHECK_HIP(hipDeviceSynchronize());
 
     hipEvent_t start = nullptr;
@@ -98,7 +94,7 @@ int main(int argc, char** argv) {
     CHECK_HIP(hipEventCreate(&stop));
     CHECK_HIP(hipEventRecord(start));
     for (int i = 0; i < iterations; ++i)
-        gemm::dense_kernel_128x64<<<grid, gemm::kThreads>>>(g);
+        gemm::launch(g);
     CHECK_HIP(hipEventRecord(stop));
     CHECK_HIP(hipEventSynchronize(stop));
     float ms = 0.0f;
