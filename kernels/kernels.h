@@ -1,12 +1,14 @@
-// The torch binding for the dense GEMM `d = a @ b + c`.
+// The torch bindings for the kernels under `kernels/`.
 //
-// The kernel itself lives in `kernels/gemm/` (`gemm.cuh` types, `gemm_kernel.cpp` the
-// one __global__), which needs neither torch nor the ops headers, so that directory
-// also builds standalone with its own Makefile.  This header is the torch side:
-// validate the tensors, convert them to `gemm::DenseGemm`, launch.
+// `csrc/bindings_dmk.cpp` includes this header, which is what compiles the definitions
+// into the extension; there is no kernel source under `csrc/` any more.  A second
+// kernel adds its adapter here (or its own header, included from here).
 //
-// `csrc/bindings_dmk.cpp` includes this header, which is what compiles the definition
-// into the extension; there is no `csrc/gemm.cpp` any more.
+// The dense GEMM `d = a @ b + c` is the only one today: `kernels/gemm/` holds its body
+// (`gemm.cuh` types, `gemm_kernel.cpp` the one __global__), which needs neither torch
+// nor the ops headers, so that directory also builds standalone with its own Makefile.
+// The adapter below is the torch side -- validate the tensors, convert them to
+// `gemm::DenseGemm`, launch.
 #pragma once
 
 #include "../csrc/checks.h"

@@ -17,10 +17,10 @@ ROOT = Path(__file__).resolve().parents[2]
 OPS = ROOT / "csrc" / "ops"
 DMK = ROOT / "csrc" / "dmk"
 #: The dense GEMM kernel lives in kernels/gemm/gemm.cuh (so it also builds standalone
-#: with that directory's Makefile); kernels/gemm_adapter.h is the torch adapter, and
+#: with that directory's Makefile); kernels/kernels.h is the torch adapter, and
 #: csrc/bindings_dmk.cpp includes it.
 GEMM_KERNEL = ROOT / "kernels" / "gemm" / "gemm.cuh"
-GEMM_ADAPTER = ROOT / "kernels" / "gemm_adapter.h"
+GEMM_ADAPTER = ROOT / "kernels" / "kernels.h"
 
 
 def _headers(directory: Path) -> list[Path]:
@@ -355,7 +355,7 @@ class PreprocessorBalanceTests(unittest.TestCase):
     """
 
     def test_kernel_sources_have_balanced_conditionals(self) -> None:
-        for name in ("kernels/gemm/gemm.cuh", "kernels/gemm_adapter.h",
+        for name in ("kernels/gemm/gemm.cuh", "kernels/kernels.h",
                      "csrc/dmk/gemm_flat.cpp", "csrc/dmk/megakernel.cpp"):
             text = (ROOT / name).read_text()
             opens = len(re.findall(r"^\s*#if", text, re.MULTILINE))

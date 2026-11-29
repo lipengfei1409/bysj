@@ -23,7 +23,7 @@ from torch.utils.cpp_extension import BuildExtension, CUDAExtension
 # "'ops.h' file not found".
 CSRC = pathlib.Path(__file__).resolve().parent / "csrc"
 #: The standalone kernels (`kernels/`).  `kernels/gemm` builds `gemm_kernel.o`, which
-#: the extension links, and `kernels/gemm_adapter.h` is the torch side of the dense
+#: the extension links, and `kernels/kernels.h` is the torch side of the dense
 #: GEMM (included by `csrc/bindings_dmk.cpp`).  The Makefile is the kernel's one build
 #: definition; setup.py calls it, and it also builds the bench by hand.
 KERNELS = pathlib.Path(__file__).resolve().parent / "kernels"
@@ -213,7 +213,7 @@ ext_modules = [CUDAExtension(
                   str(KERNELS)],
     define_macros=[],
     # The dense GEMM kernel is built once by `kernels/gemm/Makefile` (see the
-    # build_ext hook below) and linked here; `kernels/gemm_adapter.h` is the
+    # build_ext hook below) and linked here; `kernels/kernels.h` is the
     # torch side, included by csrc/bindings_dmk.cpp.
     extra_objects=[str(KERNELS_GEMM / "gemm_kernel.o")],
     # `-Wreturn-type` fires inside torch/pybind headers (830+ lines per build)

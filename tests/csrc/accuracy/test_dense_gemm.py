@@ -1,6 +1,6 @@
 """DCU accuracy tests for the ordinary dense GEMM (`kernels/gemm/gemm.cuh`).
 
-The kernel is built into the extension by the torch adapter `kernels/gemm_adapter.h`
+The kernel is built into the extension by the torch adapter `kernels/kernels.h`
 (included by `csrc/bindings_dmk.cpp`); `kernels/gemm/gemm.cuh` also builds standalone with
 `kernels/gemm/Makefile`.  This kernel is the yardstick the persistent ones are measured
 against, so it has to be right on the same shapes and against the same reference --
@@ -19,7 +19,7 @@ except Exception:  # noqa: BLE001 - a host build has no extension
     _AVAILABLE = False
 
 _SKIP = ("requires the built dense GEMM (kernels._C.gemm_dense from "
-         "kernels/gemm_adapter.h) and a supported DCU")
+         "kernels/kernels.h) and a supported DCU")
 
 #: Tile-filling shapes, then shapes that deliberately leave a partial block.
 SHAPES = (

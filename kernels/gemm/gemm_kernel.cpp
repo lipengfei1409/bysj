@@ -2,7 +2,7 @@
 //
 // It is compiled exactly once, by the Makefile in this directory (`gemm_kernel.o`), and
 // linked by both the standalone bench (`main.cpp`) and the torch extension
-// (`csrc/bindings_dmk.cpp` includes `kernels/gemm_adapter.h`).  Building the kernel
+// (`csrc/bindings_dmk.cpp` includes `kernels/kernels.h`).  Building the kernel
 // here rather than in a header keeps the
 // standalone and the extension on the same object, and lets a kernel change be one
 // `make` instead of a full extension rebuild.

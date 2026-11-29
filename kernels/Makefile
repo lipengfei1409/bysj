@@ -7,7 +7,7 @@
 #   make check      -> tile shape + a non-tile shape (edge predicate)
 #   make clean
 #
-# The torch adapter (`gemm_adapter.h`) is not built here: it only exists inside the
+# The torch adapter (`kernels.h`) is not built here: it only exists inside the
 # extension, because it needs torch.  `csrc/bindings_dmk.cpp` includes it.
 HARNESS ?= gemm
 
