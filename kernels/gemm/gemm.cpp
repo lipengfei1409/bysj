@@ -8,9 +8,9 @@
 #include <cstdio>
 #include <cstdlib>
 
-#include "../csrc/checks.h"
-#include "../csrc/ops.h"
-#include "../csrc/ops/tensor.h"
+#include "ops.h"
+#include "checks.h"
+#include "ops/tensor.h"
 
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
