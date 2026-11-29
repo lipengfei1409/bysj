@@ -4,7 +4,7 @@
 //
 //   * the persistent operator (`ops/so2_conv_op.h`, running under the
 //     megakernel VM), and
-//   * the ordinary kernel (`kernels/so2_conv/so2_conv.cuh`, launched like every
+//   * the ordinary kernel (`kernels/so2_conv/so2_conv.cpp`, launched like every
 //     other kernel in this tree).
 //
 // One copy of the arithmetic means the two paths cannot drift: a change in the

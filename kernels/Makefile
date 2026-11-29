@@ -1,19 +1,18 @@
-# Entry point for the kernels/ tree: build and run every kernel's own harness.
+# Entry point for the kernels/ tree.  The dense GEMM is the only kernel with a
+# standalone harness (it also races rocBLAS); the rest are `.cpp` files compiled
+# into the extension and have no harness here.
 #
-#   make            -> build every kernel bench
-#   make run        -> build, then run each bench once
-#   make clean      -> clean every kernel directory
+#   make        -> build the dense GEMM bench (kernels/gemm)
+#   make run    -> build and run it
+#   make clean  -> clean kernels/gemm
 #
-KERNELS := gemm rmsnorm gie segment_sum segment_softmax force_assembly \
-           edge_combine slot_ops monomial blockdiag so2_conv
-
 all:
-	@for d in $(KERNELS); do $(MAKE) -C $$d; done
+	$(MAKE) -C gemm
 
-run: all
-	@for d in $(KERNELS); do echo "=== $$d ==="; $(MAKE) -C $$d run; done
+run:
+	$(MAKE) -C gemm run
 
 clean:
-	@for d in $(KERNELS); do $(MAKE) -C $$d clean; done
+	$(MAKE) -C gemm clean
 
 .PHONY: all run clean
