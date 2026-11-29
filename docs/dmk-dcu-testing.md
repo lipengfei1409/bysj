@@ -89,6 +89,20 @@ build/kernel_registry.inc  setup.py 扫 kernels/ 生成的 kernel 清单（X-mac
 报错指向副本。`setup.py` 的 `_disable_hipify()` 把它换成一个返回空映射的 passthrough——调用点本身
 是 `if s_abs in hipify_result else s_abs`，空映射就是「照原样编」。
 
+它只对**内容真的变了**的文件写副本。对当前这棵树实测（把 `include/` 拷到临时目录、按扩展的方式
+跑一遍 `hipify_python.hipify`）：
+
+| 文件 | 结果 |
+|---|---|
+| `ops.h`、`checks.h`、`ops/**`、`dmk/state.h`、`dmk/controller.h` | `[skipped, no changes]`，不生成副本 |
+| `dmk/dmk.h`、`dmk/megakernel.h`、`dmk/gemm_flat.h`、`bindings.h` | 生成 `_hip.h` |
+
+被改的三类内容：torch 的 CUDA 拼写换成 HIP 拼写（`<ATen/cuda/CUDAContext.h>` →
+`<ATen/hip/HIPContext.h>`、`at::cuda::OptionalCUDAGuard` →
+`at::hip::OptionalHIPGuardMasqueradingAsCUDA`）、`#include "x.h"` 改指 `x_hip.h`、以及给含 device
+代码的文件补 `#include "hip/hip_runtime.h"` 和一行生成标记。副本必须与原文同目录（相对 include 才能
+解析）且加 `_hip` 后缀（不覆盖原文），所以「内容变了」就等于「多一个文件」。
+
 **头文件之间不能有循环 include**。`launch.h` 曾经和 `megakernel.h` 互相包含，现在它整个
 并进了 `megakernel.h`（两个消费者都 include 那个头）。原因不是洁癖：hipify 会把每个头复制成
 `<name>_hip.h` 放在源文件旁边，循环只靠「同一个文件名」的 `#pragma once` 才成立，一旦
