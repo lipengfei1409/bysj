@@ -1,7 +1,7 @@
-"""DCU accuracy tests for the ordinary dense GEMM (`kernels/gemm/gemm.cuh`).
+"""DCU accuracy tests for the ordinary dense GEMM (`kernels/gemm/gemm.cpp`).
 
 The kernel is built into the extension by the torch adapter `kernels/kernels.h`
-(included by `csrc/bindings_dmk.cpp`); `kernels/gemm/gemm.cuh` also builds standalone with
+(included by `csrc/bindings_dmk.cpp`); `kernels/gemm/gemm.cpp` also builds standalone with
 `kernels/gemm/Makefile`.  This kernel is the yardstick the persistent ones are measured
 against, so it has to be right on the same shapes and against the same reference --
 `torch.matmul`, which is rocBLAS on the device.  Unlike the persistent kernels it handles

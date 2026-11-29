@@ -116,7 +116,7 @@ CSCALAR_ARGS = ["-DDPA4_GEMM_SCALAR"] if BUILD_SCALAR else []
 # Passing the flag here makes the target explicit instead of advisory.
 ARCH_FLAGS = [f"--offload-arch={arch}" for arch in TARGETS] if TARGETS else []
 
-# `kernels/gemm/gemm.cuh` exposes two build-time switches so one machine can isolate
+# `kernels/gemm/gemm.cpp` exposes two build-time switches so one machine can isolate
 # what the dense kernel spends its time on without a profiler: row padding and a
 # chunked epilogue.  They ride in as -D flags with the header's own defaults.
 DENSE_KNOBS = [

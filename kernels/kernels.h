@@ -67,5 +67,5 @@ Tensor blockdiag_gemm_backward_hip(Tensor grad_out, Tensor weights, Tensor offse
 Tensor so2_conv_hip(Tensor x, Tensor src, Tensor rot, Tensor rot_t, Tensor kc,
                     Tensor alpha);
 
-//: The ordinary dense GEMM; defined in `kernels/gemm/gemm_binding.cpp`.
+//: The ordinary dense GEMM; defined in `kernels/gemm/gemm.cpp`.
 Tensor gemm_dense_hip(Tensor a, Tensor b, Tensor c, Tensor d);

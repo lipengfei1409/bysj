@@ -16,11 +16,11 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 OPS = ROOT / "csrc" / "ops"
 DMK = ROOT / "csrc" / "dmk"
-#: The dense GEMM kernel lives in kernels/gemm/gemm.cuh (so it also builds standalone
+#: The dense GEMM kernel lives in kernels/gemm/gemm.cpp (so it also builds standalone
 #: with that directory's Makefile); kernels/kernels.h is the torch adapter, and
 #: csrc/bindings_dmk.cpp includes it.
-GEMM_KERNEL = ROOT / "kernels" / "gemm" / "gemm.cuh"
-GEMM_ADAPTER = ROOT / "kernels" / "gemm" / "gemm_binding.cpp"
+GEMM_KERNEL = ROOT / "kernels" / "gemm" / "gemm.cpp"
+GEMM_ADAPTER = ROOT / "kernels" / "gemm" / "gemm.cpp"
 
 
 def _headers(directory: Path) -> list[Path]:
@@ -150,7 +150,7 @@ class StageIndexMathTests(unittest.TestCase):
     visit leaves its row.
     """
 
-    #: Mirrors the defaults in kernels/gemm/gemm.cuh (eight waves x 64 lanes).
+    #: Mirrors the defaults in kernels/gemm/gemm.cpp (eight waves x 64 lanes).
     MT, NT, KT, PAD, THREADS, STEPS = 128, 64, 8, 4, 512, 1
 
     def _visit(self, rows: int, columns: int, stride: int) -> set[tuple[int, int]]:
@@ -198,7 +198,7 @@ class TileShapeTests(unittest.TestCase):
     """One tile (eight waves need a 128-row minimum), and the epilogue strip that keeps it small."""
 
     def test_the_single_tile_launch_lives_in_the_kernel_header(self) -> None:
-        # The launch function is in gemm.cuh (shared by the bench and the adapter);
+        # The launch function is in gemm.cpp (shared by the bench and the adapter);
         # the adapter only converts tensors and calls it.
         kernel = GEMM_KERNEL.read_text()
         self.assertIn("inline void launch(const DenseGemm& g, hipStream_t stream = 0)",
@@ -248,7 +248,7 @@ class KernelLinkageTests(unittest.TestCase):
 
     #: file -> the named namespace its kernel is declared in
     KERNELS = {
-        "kernels/gemm/gemm.cuh": "namespace gemm {",
+        "kernels/gemm/gemm.cpp": "namespace gemm {",
         "csrc/dmk/gemm_flat.cpp": "namespace dmk::mk {",
         "csrc/dmk/megakernel.cpp": "namespace dmk::mk {",
     }
@@ -356,7 +356,7 @@ class PreprocessorBalanceTests(unittest.TestCase):
     """
 
     def test_kernel_sources_have_balanced_conditionals(self) -> None:
-        for name in ("kernels/gemm/gemm.cuh", "kernels/kernels.h",
+        for name in ("kernels/gemm/gemm.cpp", "kernels/kernels.h",
                      "csrc/dmk/gemm_flat.cpp", "csrc/dmk/megakernel.cpp"):
             text = (ROOT / name).read_text()
             opens = len(re.findall(r"^\s*#if", text, re.MULTILINE))

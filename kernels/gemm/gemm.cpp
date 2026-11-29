@@ -1,3 +1,20 @@
+// The dense GEMM `d = a @ b + c`, device kernels and torch binding in one file.
+// Declared by `kernels/kernels.h` as `gemm_dense_hip`.
+
+#include <hip/hip_runtime.h>
+#include <du_mma.h>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+
+#include "../csrc/checks.h"
+#include "../csrc/ops.h"
+#include "../csrc/ops/tensor.h"
+
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAGuard.h>
+
 // A standalone dense GEMM `d = a @ b + c` for the DCU (gfx928): it needs neither
 // torch nor the ops headers, only DUMMA and HIP.
 //
@@ -16,15 +33,8 @@
 //
 // Edges are handled by predicate: the stage zero-fills what is out of bounds and the
 // epilogue skips it, so M, N and K may be anything.
-#pragma once
 
-#include <hip/hip_runtime.h>
-#include <du_mma.h>
 
-#include <cstddef>
-#include <cstdint>
-#include <cstdio>
-#include <cstdlib>
 
 namespace gemm {
 
@@ -414,3 +424,46 @@ inline void launch(const DenseGemm& g, hipStream_t stream = 0) {
 }
 
 }  // namespace gemm
+
+#ifndef __HIP_DEVICE_COMPILE__
+namespace {
+gemm::DenseGemm kernel_view(Tensor a, Tensor b, Tensor c, Tensor d) {
+  ops::tensor::Tensor<const float, 2, ops::tensor::MemorySpace::HBM> ta;
+  ops::tensor::Tensor<const float, 2, ops::tensor::MemorySpace::HBM> tb;
+  ops::tensor::Tensor<const float, 2, ops::tensor::MemorySpace::HBM> tc;
+  ops::tensor::Tensor<float, 2, ops::tensor::MemorySpace::HBM> td;
+  ops::tensor::from_torch(a, ta);
+  ops::tensor::from_torch(b, tb);
+  ops::tensor::from_torch(c, tc);
+  ops::tensor::from_torch(d, td);
+  return gemm::DenseGemm{ta.data,           ta.layout.strides[0],
+                         tb.data,           tb.layout.strides[0],
+                         tc.data,           tc.layout.strides[0],
+                         td.data,           td.layout.strides[0],
+                         ta.shape.dims[0],  tb.shape.dims[1], ta.shape.dims[1]};
+}
+}  // namespace
+
+Tensor gemm_dense_hip(Tensor a, Tensor b, Tensor c, Tensor d) {
+  f32(a);
+  f32(b);
+  f32(c);
+  f32(d);
+  TORCH_CHECK(a.dim() == 2 && b.dim() == 2, "matrices must be 2-D");
+  TORCH_CHECK(a.size(1) == b.size(0), "expected A (M,K) and B (K,N); got K = ",
+              a.size(1), " and ", b.size(0));
+  const int64_t m = a.size(0);
+  const int64_t n = b.size(1);
+  TORCH_CHECK(m > 0 && n > 0 && a.size(1) > 0,
+              "the dense GEMM operands are not consistent");
+  TORCH_CHECK(c.size(0) == m && c.size(1) == n, "expected C (M,N) to match A and B");
+  TORCH_CHECK(d.size(0) == m && d.size(1) == n, "expected D (M,N) to match A and B");
+  same_device(a, {b, c, d});
+
+  const at::cuda::OptionalCUDAGuard guard(a.device());
+  const gemm::DenseGemm g = kernel_view(a, b, c, d);
+  gemm::launch(g, at::cuda::getCurrentCUDAStream());
+  launch_check();
+  return d;
+}
+#endif  // __HIP_DEVICE_COMPILE__

@@ -45,7 +45,7 @@ def launch_gemm(instructions: torch.Tensor, a: torch.Tensor, b: torch.Tensor,
 
 
 def dense_available() -> bool:
-    """Whether the ordinary dense GEMM (`kernels/gemm/gemm.cuh`) is in this build."""
+    """Whether the ordinary dense GEMM (`kernels/gemm/gemm.cpp`) is in this build."""
     try:
         _extension("gemm_dense")
     except (ImportError, OSError, RuntimeError):
