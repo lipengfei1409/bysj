@@ -83,7 +83,18 @@ build/kernel_registry.inc  setup.py 扫 kernels/ 生成的 kernel 清单（X-mac
 `build/kernel_registry.inc`，`bindings.h` 用 X-macro 把这份清单展开成声明和调用。所以加一个
 算子只需在 `kernels/` 下放一个目录。
 
-include 路径顺序是固定的，不能调换：patched DTK 头 → `include/` → `build/`。
+include 路径顺序是固定的，不能调换：patched DTK 头 → CUDA 拼写转发头 → `include/` → `build/`。
+
+DTK 里没有 `cuda_runtime_api.h`（它叫 `hip/hip_runtime_api.h`），而 torch 装好的 ATen 头
+（`ATen/cuda/CUDAContextLight.h`）里还是 CUDA 拼写，于是报
+`fatal error: 'cuda_runtime_api.h' file not found`——错误落在 torch 的目录里，改不了。
+`tools/hip_compat.py` 检查这几个头在 DTK/ROCm 的 include 下是否存在，缺了就在
+`build/hip-compat/` 生成一行转发头，`setup.py` 和每个 kernel 的 Makefile 都会把它加进
+include 路径；装了真头就不生成。单独看它的判断：
+
+```bash
+python3 tools/hip_compat.py     # 打印需要的目录，或空行表示不需要
+```
 
 ```bash
 MAX_JOBS=8 python3 setup.py build_ext --inplace

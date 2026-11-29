@@ -22,8 +22,14 @@ PY_INC := $(shell $(PYTHON) -c "import sysconfig; v=sysconfig.get_paths(); print
 # Fallback for the ROCm include dir: take it from the environment torch detected
 # it from in the first place, so a DTK install outside /opt/rocm still works.
 HIP_INC := $(patsubst %,-I%,$(firstword $(wildcard $(HIP_PATH)/include) $(wildcard $(ROCM_PATH)/include) $(wildcard /opt/dtk/include) $(wildcard /opt/rocm/include)))
+# DTK names its runtime headers `hip/...`, while torch's installed ATen tree may
+# still ask for `<cuda_runtime_api.h>` -- which fails inside torch, where nothing
+# here can be edited.  The tool prints a directory of forwarders when the CUDA
+# spelling is missing, and an empty line when the install has it.
+HIP_COMPAT := $(shell $(PYTHON) ../../tools/hip_compat.py 2>/dev/null)
 
-CXXFLAGS = $(OPT) -std=c++17 -fPIC -Wno-return-type -I../../include $(TORCH_INC) $(HIP_INC) $(PY_INC)
+CXXFLAGS = $(OPT) -std=c++17 -fPIC -Wno-return-type -I../../include \
+           $(TORCH_INC) $(HIP_INC) $(PY_INC) $(if $(HIP_COMPAT),-I$(HIP_COMPAT))
 HIPFLAGS = -x hip --offload-arch=$(ARCH)
 
 SRC = $(wildcard *.cpp)

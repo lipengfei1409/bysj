@@ -98,6 +98,28 @@ def _patched_include_dir() -> str:
 
 PATCHED_INCLUDE = _patched_include_dir()
 
+
+def _hip_compat_dir() -> str:
+    """The CUDA-spelling forwarder directory, or "" when the install has the names.
+
+    DTK names its runtime headers `hip/hip_runtime_api.h`; torch's installed ATen
+    tree may still ask for `<cuda_runtime_api.h>`, and that failure points into
+    torch rather than at anything editable here.  `tools/hip_compat.py` decides:
+    it writes the forwarder only when the CUDA spelling is genuinely absent.
+    """
+    tool = ROOT / "tools" / "hip_compat.py"
+    if not tool.is_file():
+        return ""
+    try:
+        done = subprocess.run([sys.executable, str(tool)], capture_output=True,
+                              text=True, timeout=60, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return done.stdout.strip()
+
+
+HIP_COMPAT = _hip_compat_dir()
+
 # `DPA4_GEMM_SCALAR=1` builds the persistent GEMM on the FP32 scalar loop instead
 # of DUMMA: the same pages, waves and split, a different inner loop.  It is the way
 # to run this on a card with no matrix unit, and the way to separate "is the
@@ -261,11 +283,13 @@ ext_modules = [CUDAExtension(
     # Order matters, and this is it:
     #   1. the patched DTK header, so `<du_mma.h>` resolves to the inline copy
     #      before the installed one;
-    #   2. `include/`, which holds every header in the tree -- "ops.h",
+    #   2. the CUDA-spelling forwarders, when DTK does not have those names;
+    #   3. `include/`, which holds every header in the tree -- "ops.h",
     #      "checks.h", "ops/...", "dmk/...";
-    #   3. `build/` for the generated "kernel_registry.inc".
+    #   4. `build/` for the generated "kernel_registry.inc".
     include_dirs=[
         *([PATCHED_INCLUDE] if PATCHED_INCLUDE else []),
+        *([HIP_COMPAT] if HIP_COMPAT else []),
         str(INCLUDE),
         REGISTRY_DIR,
     ],
