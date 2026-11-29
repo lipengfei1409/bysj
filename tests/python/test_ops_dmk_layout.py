@@ -138,30 +138,32 @@ class LdsStrideTests(unittest.TestCase):
 class StageIndexMathTests(unittest.TestCase):
     """The staging index math, as the kernel computes it.
 
-    The k stage width `kt` and the padded row strides derived from it.  Treating the k
-    count as a *tile* width instead made each thread address a 64-wide row inside an
+    Staging walks the stage in float4: a stage is `rows` x `columns` floats, so `columns /
+    4` vectors per row, and each thread's slot covers four consecutive floats.  Treating
+    the k count as a *tile* width instead made each thread address a 64-wide row inside an
     8-wide stage, which wrote past its row and read the wrong element -- 96% of the output
     wrong, with no compilation error.  This models the same arithmetic and asserts the two
     properties that failure broke: every stage element is visited exactly once, and no
     visit leaves its row.
     """
 
-    #: Mirrors the defaults in csrc/gemm.cpp.
-    MT, NT, KT, PAD, THREADS, STEPS = 128, 64, 8, 4, 256, 1
+    #: Mirrors the defaults in csrc/gemm.cpp (eight waves x 64 lanes).
+    MT, NT, KT, PAD, THREADS, STEPS = 128, 64, 8, 4, 512, 1
 
     def _visit(self, rows: int, columns: int, stride: int) -> set[tuple[int, int]]:
-        slots = rows * columns
-        regs = -(-slots // self.THREADS)
+        cols4 = columns // 4                  # float4 per row
+        slots4 = rows * cols4                 # total float4
+        regs = -(-slots4 // self.THREADS)
         visited: set[tuple[int, int]] = set()
         for tid in range(self.THREADS):
             for chunk in range(regs):
                 slot = tid + chunk * self.THREADS
-                if slot >= slots:
+                if slot >= slots4:
                     break
-                row, col = slot // columns, slot % columns
-                self.assertLess(col, columns, "a visit left its row")
+                row, col4 = slot // cols4, slot % cols4
                 self.assertLess(row, rows)
-                visited.add((row, col))
+                for i in range(4):
+                    visited.add((row, col4 * 4 + i))
         return visited
 
     def test_the_a_stage_is_covered_exactly_once(self) -> None:
@@ -176,28 +178,28 @@ class StageIndexMathTests(unittest.TestCase):
 
     def test_the_source_names_the_k_value_count_as_the_column_count(self) -> None:
         dense = (ROOT / "csrc" / "gemm.cpp").read_text()
-        self.assertIn("const int row = slot / width;", dense)
-        self.assertIn("const int col = slot % width;", dense)
+        self.assertIn("const int row = slot / cols4;", dense)
+        self.assertIn("const int col4 = slot % cols4;", dense)
         self.assertNotIn("kt * kKT", dense)
-        # A passes its k count as the tile width, B passes n: one walk, two meanings
-        self.assertIn("walk(G::slots_a, G::kt, G::stride_a", dense)
-        self.assertIn("walk(G::slots_b, G::nt, G::stride_b", dense)
+        # A passes its k count as the row width, B passes n: one float4 walk, two meanings
+        self.assertIn("walk(G::mt, G::kt, G::stride_a", dense)
+        self.assertIn("walk(G::kt, G::nt, G::stride_b", dense)
         for bound in ("stride_a * 4 % 16 == 0",
                       "slots_a == MT * kt",
                       "slots_b == kt * NT",
-                      "regs_a * kThreads >= slots_a"):
+                      "regs4_a * kThreads >= vecs_a"):
             self.assertIn(bound, dense)
 
 
 class TileShapeTests(unittest.TestCase):
-    """Two tiles, chosen per shape, and the epilogue default that keeps them at 2 blocks."""
+    """One tile (eight waves need a 128-row minimum), and the epilogue strip that keeps it small."""
 
-    def test_the_tiles_are_instantiated_and_chosen_from_one_table(self) -> None:
+    def test_the_tile_is_instantiated_from_one_table(self) -> None:
         dense = (ROOT / "csrc" / "gemm.cpp").read_text()
         self.assertIn("const Variant kVariants[] = {", dense)
         # the geometry is named by its shape, not a nickname
         self.assertIn("{128, 64, 8, &dense_gemm::dense_kernel_128x64}", dense)
-        self.assertIn("{64, 64, 8, &dense_gemm::dense_kernel_64x64}", dense)
+        self.assertNotIn("dense_kernel_64x64", dense)
         # the shape dispatch: first geometry whose grid fills the device wins
         self.assertIn("if (blocks(variant) >= cus) return variant;", dense)
 
@@ -275,11 +277,11 @@ class KernelLinkageTests(unittest.TestCase):
         self.assertIn("}  // namespace dense_gemm", text)
         self.assertIn("__device__ __forceinline__ void dense_body(const DenseGemm& g)",
                       text)
-        for kernel in ("dense_kernel_128x64", "dense_kernel_64x64"):
-            self.assertIn(f"dense_body<Tile<", text)
+        self.assertIn("dense_body<Tile<128, 64, 8>>(g)", text)
+        self.assertNotIn("dense_kernel_64x64", text)
         # the launch goes through the geometry table, so the kernel appears as an entry
         self.assertIn("&dense_gemm::dense_kernel_128x64", text)
-        self.assertIn("variant->launch<<<grid, dense_gemm::kThreads", text)
+        self.assertIn("DENSE_GEMM_LAUNCH(variant->launch, grid, g)", text)
         # no `__global__` may be templated
         for line in text.splitlines():
             if line.strip().startswith("template") or line.strip().startswith("__global__"):
