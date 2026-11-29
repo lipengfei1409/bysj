@@ -1,27 +1,28 @@
 // The extension's single PYBIND11_MODULE.
 //
-// Every standalone kernel registers its own Python bindings next to its code in
-// `kernels/<name>/<name>.cpp`; this file only calls them, so adding a kernel
-// touches its own `.cpp`, its declaration in `kernels/kernels.h`, and this list.
-// The persistent GEMM comes from `ops.h` and stays here.
+// Nothing here names a kernel.  Each `kernels/<name>/<name>.cpp` defines
+// `<name>_bind(pybind11::module&)` for itself, and the build writes
+// `build/kernel_registry.inc` with one `DPA4_KERNEL(<name>)` line per kernel, so
+// adding or removing a kernel touches `kernels/` only -- this file, and
+// `csrc/` generally, never includes anything from `kernels/`.
+#include "dmk/dmk.h"
 #include "ops.h"
-#include "../kernels/kernels.h"
+
+#define DPA4_KERNEL(name) void name##_bind(pybind11::module& m);
+#include "kernel_registry.inc"
+#undef DPA4_KERNEL
 
 namespace py = pybind11;
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+  // The persistent megakernel, which is framework rather than a standalone kernel.
   m.def("dmk_gemm", &dmk_gemm_hip, py::arg("instructions"), py::arg("a"),
         py::arg("b"), py::arg("c"));
+  m.def("dmk_gemm_flat", &dmk_gemm_flat_hip, py::arg("instructions"),
+        py::arg("a"), py::arg("b"), py::arg("c"));
 
-  rmsnorm_bind(m);
-  gie_bind(m);
-  segment_sum_bind(m);
-  segment_softmax_bind(m);
-  force_assembly_bind(m);
-  slot_ops_bind(m);
-  monomial_bind(m);
-  blockdiag_bind(m);
-  so2_conv_bind(m);
-  edge_combine_bind(m);
-  gemm_bind(m);
+  // Every standalone kernel, in the order the build discovered them.
+#define DPA4_KERNEL(name) name##_bind(m);
+#include "kernel_registry.inc"
+#undef DPA4_KERNEL
 }

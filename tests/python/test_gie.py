@@ -31,11 +31,10 @@ def _inputs(*, requires_grad=False, degree_shape=(2,)):
 
 
 class GIEBuildConfigurationTests(unittest.TestCase):
-    def test_default_build_is_narrowed_to_the_framework(self):
-        # The build now compiles only `csrc/dmk/` and the entry points that
-        # register it (`csrc/ops/` is header-only).  The standalone kernels are
-        # out until they come back together with `csrc/bindings.cpp`, which
-        # registers all of them.
+    def test_default_build_finds_the_shared_headers_and_every_kernel(self):
+        # One module, one include order: patched DTK header, `include/` for the
+        # shared headers, `csrc/` for the framework, `build/` for the generated
+        # kernel registry.
         root = Path(__file__).resolve().parents[2]
         extension_args = {}
 
@@ -55,15 +54,14 @@ class GIEBuildConfigurationTests(unittest.TestCase):
             runpy.run_path(str(root / "setup.py"), run_name="__main__")
 
         self.assertEqual(extension_args["name"], "kernels._C")
-        self.assertEqual(
-            extension_args["sources"],
-            ["csrc/bindings_dmk.cpp", "csrc/dmk/megakernel.cpp",
-             "csrc/dmk/gemm_flat.cpp"],
-        )
-        # `csrc` is always present; a patched DTK header directory may precede it.
+        self.assertIn("csrc/bindings.cpp", extension_args["sources"])
+        self.assertIn("kernels/gie/gie.cpp", extension_args["sources"])
+        # `include` before `csrc`, and both after any patched DTK header dir.
         include_dirs = extension_args["include_dirs"]
+        self.assertIn(str(root / "include"), include_dirs)
         self.assertIn(str(root / "csrc"), include_dirs)
-        self.assertLessEqual(len(include_dirs), 2)
+        self.assertLess(include_dirs.index(str(root / "include")),
+                        include_dirs.index(str(root / "csrc")))
 
 class GIEReferenceTests(unittest.TestCase):
     def test_reference_matches_segment_sum_and_has_gradients(self):

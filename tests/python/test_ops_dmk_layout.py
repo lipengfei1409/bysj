@@ -1,6 +1,6 @@
 """Structural tests for the ops/ + dmk/ split.
 
-``csrc/ops/`` owns the operator templates and the factory; ``csrc/dmk/`` owns
+``include/ops/`` owns the operator templates and the factory; ``csrc/dmk/`` owns
 what persistent scheduling needs.  The split is only worth anything if it holds:
 an op must not reach into the runtime, the runtime must not own op templates, and
 every pair that shares arithmetic must share it through a header rather than by
@@ -14,11 +14,12 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-OPS = ROOT / "csrc" / "ops"
+#: The shared headers the kernels and the framework both include.
+OPS = ROOT / "include" / "ops"
 DMK = ROOT / "csrc" / "dmk"
-#: The dense GEMM kernel lives in kernels/gemm/gemm.cpp (so it also builds standalone
-#: with that directory's Makefile); kernels/kernels.h is the torch adapter, and
-#: csrc/bindings_dmk.cpp includes it.
+#: The dense GEMM kernel lives in kernels/gemm/gemm.cpp, which also builds standalone
+#: with that directory's Makefile.  It carries its own Python binding; csrc/ names no
+#: kernel -- the build generates `build/kernel_registry.inc` instead.
 GEMM_KERNEL = ROOT / "kernels" / "gemm" / "gemm.cpp"
 GEMM_ADAPTER = ROOT / "kernels" / "gemm" / "gemm.cpp"
 
@@ -356,8 +357,9 @@ class PreprocessorBalanceTests(unittest.TestCase):
     """
 
     def test_kernel_sources_have_balanced_conditionals(self) -> None:
-        for name in ("kernels/gemm/gemm.cpp", "kernels/kernels.h",
-                     "csrc/dmk/gemm_flat.cpp", "csrc/dmk/megakernel.cpp"):
+        for name in ("kernels/gemm/gemm.cpp", "csrc/bindings.cpp",
+                     "csrc/dmk/dmk.h", "csrc/dmk/gemm_flat.cpp",
+                     "csrc/dmk/megakernel.cpp"):
             text = (ROOT / name).read_text()
             opens = len(re.findall(r"^\s*#if", text, re.MULTILINE))
             closes = len(re.findall(r"^\s*#endif", text, re.MULTILINE))
@@ -379,7 +381,9 @@ class BuildIncludePathTests(unittest.TestCase):
         # so `-Icsrc` points at nothing there and `csrc/dmk/*.cpp` cannot see
         # `ops.h` (or `ops/...` from any header).  It must be absolute.
         setup_py = (ROOT / "setup.py").read_text()
-        self.assertIn("CSRC = pathlib.Path(__file__).resolve().parent", setup_py)
+        self.assertIn("ROOT = pathlib.Path(__file__).resolve().parent", setup_py)
+        self.assertIn("CSRC = ROOT / \"csrc\"", setup_py)
+        self.assertIn("str(INCLUDE)", setup_py)
         self.assertIn("str(CSRC)", setup_py)
         self.assertNotIn('include_dirs=["csrc"]', setup_py)
 
@@ -461,7 +465,8 @@ class LayoutTests(unittest.TestCase):
     def test_dmk_holds_only_the_persistent_runtime(self) -> None:
         names = {p.name for p in _headers(DMK)}
         self.assertEqual(names,
-                         {"megakernel.h", "state.h", "controller.h", "launch.h"})
+                         {"dmk.h", "megakernel.h", "state.h", "controller.h",
+                          "launch.h"})
         self.assertTrue((DMK / "megakernel.cpp").is_file())
 
     def test_ops_never_include_anything_under_dmk(self) -> None:
@@ -478,7 +483,7 @@ class LayoutTests(unittest.TestCase):
         self.assertIn('#include "ops/', text)
 
     def test_ops_live_in_the_ops_namespace(self) -> None:
-        # Everything under csrc/ops/ is declared in ops:: -- the operator
+        # Everything under include/ops/ is declared in ops:: -- the operator
         # templates, the config contract, the LDS and tensor helpers.  The one
         # exception is the forward declaration of the runtime's per-wave State,
         # which has to name its real home (dmk::mk).
@@ -517,6 +522,9 @@ class LayoutTests(unittest.TestCase):
         # A bare `#include "op.h"` would resolve only by luck once the files are
         # in two directories; every cross-folder include is spelled out.
         known = {p.name for p in _headers(OPS)} | {p.name for p in _headers(DMK)}
+        # `"ops/..."` and `"dmk/..."` resolve against these two roots, in this
+        # order -- the same order setup.py puts them on the include path.
+        roots = (ROOT / "include", ROOT / "csrc")
         for directory in (OPS, DMK):
             for path in [*_headers(directory),
                          *(p for p in sorted(directory.glob("*.cpp"))
@@ -526,14 +534,17 @@ class LayoutTests(unittest.TestCase):
                     if "/" not in target:
                         self.assertNotIn(target, known, f"{path.name}: bare {target}")
                     else:
-                        self.assertTrue((OPS.parent / target).is_file(), f"{path.name}: {target}")
+                        self.assertTrue(
+                            any((root / target).is_file() for root in roots),
+                            f"{path.name}: {target}",
+                        )
 
 
 ORDINARY = ROOT / "csrc" / "so2_conv.cpp"
 
 
 class SpecificOptimisationTests(unittest.TestCase):
-    """`csrc/ops/` is for generic persistent ops; specific work is in `csrc/`."""
+    """`include/ops/` is for generic persistent ops; specific work is in `kernels/`."""
 
     def test_the_specific_optimisations_live_in_kernels(self) -> None:
         self.assertTrue((ROOT / "kernels" / "so2_conv" / "so2_conv.cpp").is_file())

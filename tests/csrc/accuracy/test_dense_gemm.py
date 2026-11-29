@@ -1,8 +1,7 @@
 """DCU accuracy tests for the ordinary dense GEMM (`kernels/gemm/gemm.cpp`).
 
-The kernel is built into the extension by the torch adapter `kernels/kernels.h`
-(included by `csrc/bindings_dmk.cpp`); `kernels/gemm/gemm.cpp` also builds standalone with
-`kernels/gemm/Makefile`.  This kernel is the yardstick the persistent ones are measured
+The kernel is built into the extension from `kernels/gemm/gemm.cpp`, which carries its
+own Python binding (`gemm_bind`); it also builds standalone with `kernels/gemm/Makefile`.  This kernel is the yardstick the persistent ones are measured
 against, so it has to be right on the same shapes and against the same reference --
 `torch.matmul`, which is rocBLAS on the device.  Unlike the persistent kernels it handles
 edges by predicate, so shapes that do not fill the tile are part of the contract here.
@@ -18,8 +17,8 @@ try:
 except Exception:  # noqa: BLE001 - a host build has no extension
     _AVAILABLE = False
 
-_SKIP = ("requires the built dense GEMM (kernels._C.gemm_dense from "
-         "kernels/kernels.h) and a supported DCU")
+_SKIP = ("requires the built dense GEMM (kernels._C.gemm_dense, from "
+         "kernels/gemm/gemm.cpp) and a supported DCU")
 
 #: Tile-filling shapes, then shapes that deliberately leave a partial block.
 SHAPES = (

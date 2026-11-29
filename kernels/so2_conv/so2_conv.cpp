@@ -1,6 +1,6 @@
 // The SO(2) convolution's per-edge span, as a standalone kernel.
 //
-// This file is the *problem-specific* half of the tree: `csrc/ops/` holds the
+// This file is the *problem-specific* half of the tree: `include/ops/` holds the
 // generic operators that run under the persistent megakernel, while a
 // convolution this specialised is written here and launched directly.  Same for
 // `csrc/gie.cpp` (zonal scatter / GIE) and the other model-specific kernels.

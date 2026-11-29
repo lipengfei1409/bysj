@@ -39,19 +39,24 @@ class RMSNormBuildConfigurationTests(unittest.TestCase):
 
         return extension_args, setup_call.call_args.kwargs
 
-    def test_default_build_includes_all_remaining_native_operators(self):
-        # The build is narrowed to the framework (`csrc/ops/` is header-only):
-        # the persistent megakernel plus the entry points that only register it.
-        # The standalone kernels are out of the build for now, and
-        # `csrc/bindings.cpp` -- which registers all of them -- is swapped back in
-        # together with their sources.
+    def test_default_build_compiles_every_kernel(self):
+        # One module registers everything: the framework, and every
+        # `kernels/<name>/<name>.cpp` found on disk -- the list is discovered, so a
+        # kernel needs no edit outside its own directory.
         extension, setup_kwargs = self._capture_native_extension()
         self.assertEqual(extension["name"], "kernels._C")
+        sources = extension["sources"]
+        self.assertEqual(sources[:3], ["csrc/bindings.cpp",
+                                       "csrc/dmk/megakernel.cpp",
+                                       "csrc/dmk/gemm_flat.cpp"])
         self.assertEqual(
-            extension["sources"],
-            ["csrc/bindings_dmk.cpp", "csrc/dmk/megakernel.cpp",
-             "csrc/dmk/gemm_flat.cpp"],
+            sorted(sources[3:]),
+            sorted(f"kernels/{name}/{name}.cpp" for name in (
+                "blockdiag", "edge_combine", "force_assembly", "gemm", "gie",
+                "monomial", "rmsnorm", "segment_softmax", "segment_sum",
+                "slot_ops", "so2_conv")),
         )
+        self.assertNotIn("csrc/bindings_dmk.cpp", sources)
         self.assertEqual(extension["define_macros"], [])
         # Only `build_ext`: the residue cleanup lives in tools/clean_build.py,
         # because subclassing a distutils command inside setup.py broke `setup()`

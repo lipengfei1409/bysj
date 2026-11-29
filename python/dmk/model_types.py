@@ -35,7 +35,7 @@ ELEMENTWISE_PAGE = 2048
 GEMM_TILE = 16
 
 #: Consumer waves per block, i.e. output tiles one GEMM instruction covers along
-#: N.  Mirrors `config::kConsumerWaves` in `csrc/ops/config.h`; a host test reads
+#: N.  Mirrors `config::kConsumerWaves` in `include/ops/config.h`; a host test reads
 #: that header and fails if the two drift.
 GEMM_TILES_PER_INSTRUCTION = 1
 

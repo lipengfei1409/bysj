@@ -1,5 +1,6 @@
-// The dense GEMM `d = a @ b + c`, device kernels and torch binding in one file.
-// Declared by `kernels/kernels.h` as `gemm_dense_hip`.
+// The dense GEMM `d = a @ b + c`: device kernels, torch entry point and Python
+// binding (`gemm_bind`) in one file.  It includes the shared headers from
+// `include/` and nothing from `csrc/`.
 
 #include <hip/hip_runtime.h>
 #include <du_mma.h>
@@ -65,7 +66,7 @@ using Accumulator =
     ::du::dumma::DUFragment<::du::dumma::accumulator, 16, 16, kKT, float>;
 
 //: The DUMMA calls the kernel makes -- the same four thin wrappers as
-//: `csrc/ops/dumma.h`, inlined here so this directory stands alone.
+//: `include/ops/dumma.h`, inlined here so this directory stands alone.
 template <typename Fragment, typename T>
 __device__ inline void fill_fragment(Fragment& dst, const T& value) {
     native::du_fill_fragment(dst, value);
@@ -388,19 +389,17 @@ __device__ __forceinline__ void dense_body(const DenseGemm& g) {
     }
 }
 
-//: The one kernel, defined here so the header is self-contained.  It is included by
-//: exactly one translation unit per binary -- the standalone bench's `main.cpp`, and the
-//: extension's `csrc/bindings_dmk.cpp` through `kernels/kernels.h` -- and the dmk kernels
-//: do not include this header, so the symbol is defined exactly once.
+//: The one kernel.  It is compiled in exactly one translation unit -- this file, by
+//: this directory's Makefile or by `setup.py` -- so the symbol is defined exactly once.
 __global__ void __launch_bounds__(kThreads)
 dense_kernel_128x64(const DenseGemm g) {
     dense_body<Tile<128, 64, 8>>(g);
 }
 
-//: The launch function shared by the standalone bench (`main.cpp`) and the torch adapter
-//: (`kernels.h`): the tile is fixed at 128x64, so the grid follows from the shape and the
-//: block size is `kThreads`.  `stream` defaults to the null stream, which is what the
-//: bench uses; the adapter passes the ambient torch stream.
+//: The launch function the torch entry point below calls: the tile is fixed at
+//: 128x64, so the grid follows from the shape and the block size is `kThreads`.
+//: `stream` defaults to the null stream; the entry point passes the ambient torch
+//: stream.
 inline void launch(const DenseGemm& g, hipStream_t stream = 0) {
     constexpr int MT = 128;
     constexpr int NT = 64;

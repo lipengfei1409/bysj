@@ -59,17 +59,21 @@ gate，torch 默认还会编 gfx906，那会触发 `#error`，并在错误里漂
 
 ## 1. 编译
 
-现在的 `setup.py` **只编框架**：
+`setup.py` **编全部**，一个模块 `kernels._C`：
 
 ```
-csrc/bindings_dmk.cpp      只有 dmk_gemm 一个入口
-csrc/dmk/megakernel.cpp    唯一的 kernel（mk_all + launch）
+include/                   共享头：ops.h / checks.h / ops/**（kernels 和 csrc 都只 include 这里）
+kernels/<name>/<name>.cpp  11 个算子，各自带 Python binding（<name>_bind）
+csrc/bindings.cpp          唯一的 PYBIND11_MODULE
+csrc/dmk/*.cpp             常驻 megakernel
+build/kernel_registry.inc  setup.py 扫 kernels/ 生成的 kernel 清单（X-macro）
 ```
 
-`csrc/ops/` 是 header-only，所以这两个 TU 就是全部。其余手写 kernel（rmsnorm / gie / segment_* /
-force_assembly / slot_ops / edge_combine / monomial / blockdiag / so2_conv）**暂时不编**——每个 kernel
-的 Python binding 已经跟着代码放在 `kernels/<name>/<name>.cpp` 里，`csrc/bindings.cpp` 只是把它们
-逐个调起来，所以换回全量时把 `sources` 换成 `csrc/bindings.cpp` 加那 11 个 `.cpp` 即可。
+关键是 `csrc/` 里**不出现任何 kernel 名字**：`setup.py` 扫 `kernels/<name>/<name>.cpp`，生成
+`build/kernel_registry.inc`，`csrc/bindings.cpp` 用 X-macro 把这份清单展开成声明和调用。所以加一个
+算子只需在 `kernels/` 下放一个目录，`csrc/` 一行都不用改。
+
+include 路径顺序是固定的，不能调换：patched DTK 头 → `include/` → `csrc/` → `build/`。
 
 ```bash
 MAX_JOBS=8 python3 setup.py build_ext --inplace

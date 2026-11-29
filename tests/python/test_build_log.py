@@ -297,8 +297,8 @@ class BuildLogTests(unittest.TestCase):
 
     def test_the_log_path_is_inside_build(self) -> None:
         source = (ROOT / "setup.py").read_text()
-        self.assertIn('BUILD_LOG = pathlib.Path(__file__).resolve().parent / "build" / "build.log"',
-                      source)
+        self.assertIn("BUILD = ROOT / \"build\"", source)
+        self.assertIn('BUILD_LOG = BUILD / "build.log"', source)
         self.assertIn('cmdclass = {"build_ext": QuietBuildExt}', source)
 
 

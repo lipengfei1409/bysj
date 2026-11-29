@@ -23,7 +23,7 @@ PY_INC := $(shell $(PYTHON) -c "import sysconfig; v=sysconfig.get_paths(); print
 # it from in the first place, so a DTK install outside /opt/rocm still works.
 HIP_INC := $(patsubst %,-I%,$(firstword $(wildcard $(HIP_PATH)/include) $(wildcard $(ROCM_PATH)/include) $(wildcard /opt/dtk/include) $(wildcard /opt/rocm/include)))
 
-CXXFLAGS = $(OPT) -std=c++17 -fPIC -Wno-return-type -I../../csrc $(TORCH_INC) $(HIP_INC) $(PY_INC)
+CXXFLAGS = $(OPT) -std=c++17 -fPIC -Wno-return-type -I../../include $(TORCH_INC) $(HIP_INC) $(PY_INC)
 HIPFLAGS = -x hip --offload-arch=$(ARCH)
 
 SRC = $(wildcard *.cpp)
