@@ -4,9 +4,9 @@ Two engines, the same shapes, the same operands:
 
 * **rocBLAS** -- the vendor SGEMM through the test-only C++ wrapper in
   `tests/dcu/rocblas_cpp.py` (the same baseline `test_triton_gemm_compare.py`
-  uses), i.e. what a tuned tuned library achieves on this part;
+  uses), i.e. what a tuned library achieves on this part;
 * **persistent** -- the megakernel with a GEMM-only op pack
-  (`csrc/dmk/gemm_launch.cpp`), one instruction per 16x16 output tile.
+  (`include/dmk/megakernel.h`), one instruction per 16x16 output tile.
 
 The shapes are deliberately larger than a unit test: a 256^3 product is latency
 bound, and the persistent kernel's whole argument is throughput at scale.
@@ -20,7 +20,6 @@ Run on a DCU::
 `DPA4_PERSISTENT_GEMM_JSON=<path>` writes the records; `DPA4_ROCBLAS=0` skips the
 baseline (the accuracy part still runs).
 """
-import inspect
 import json
 import os
 import sys
@@ -74,24 +73,14 @@ def _median(values: list[float]) -> float:
     return 0.5 * (ordered[middle - 1] + ordered[middle])
 
 
-def _launch(globals_, flat: bool):
-    """Launch once, forwarding `flat` only when it is meaningful.
-
-    The switched engine is the only one that needs the keyword; passing
-    `flat=False` to an older `dispatch` would fail for the *default* engine too --
-    which is exactly what happened when a DCU checkout held an older `python/dmk`.
-    """
-    if flat:
-        return dispatch.launch_gemm(globals_.instructions, globals_.a, globals_.b,
-                                    globals_.c, flat=True)
+def _launch(globals_):
     return dispatch.launch_gemm(globals_.instructions, globals_.a, globals_.b,
-                               globals_.c)
+                                globals_.c)
 
 
-def _time_persistent(globals_, *, iterations: int, repeats: int,
-                     flat: bool = False) -> float:
+def _time_persistent(globals_, *, iterations: int, repeats: int) -> float:
     for _ in range(_WARMUP):
-        _launch(globals_, flat)
+        _launch(globals_)
     torch.cuda.synchronize()
     samples = []
     for _ in range(repeats):
@@ -99,7 +88,7 @@ def _time_persistent(globals_, *, iterations: int, repeats: int,
         end = torch.cuda.Event(enable_timing=True)
         start.record()
         for _ in range(iterations):
-            _launch(globals_, flat)
+            _launch(globals_)
         end.record()
         end.synchronize()
         samples.append(start.elapsed_time(end) / iterations)
@@ -140,19 +129,6 @@ def _time_callable(call, *, iterations: int, repeats: int) -> float:
     return _median(samples)
 
 
-def _supports_flat() -> bool:
-    """Whether the installed `dispatch.launch_gemm` takes the `flat` switch.
-
-    A DCU checkout can hold an older `python/dmk` than the tests (the kernel is built
-    from `csrc/`, the tests come from `tests/`), and a missing keyword should downgrade
-    the measurement instead of turning the run into eight identical TypeErrors.
-    """
-    try:
-        return "flat" in inspect.signature(dispatch.launch_gemm).parameters
-    except (TypeError, ValueError):  # pragma: no cover - exotic wrappers
-        return False
-
-
 def _tflops(m: int, n: int, k: int, milliseconds: float) -> float:
     return 2 * m * n * k / (milliseconds * 1e9) if milliseconds else 0.0
 
@@ -189,12 +165,8 @@ class PersistentGemmLatenyTests(unittest.TestCase):
 
     def test_latency_against_rocblas(self) -> None:
         baseline, why = _rocblas_baseline()
-        flat_available = _supports_flat() and getattr(
-            dispatch, "flat_available", lambda: False)()
         dense_available = hasattr(dispatch, "launch_dense") and getattr(
             dispatch, "dense_available", lambda: False)()
-        if flat_available:
-            print("also measuring the role-free kernel (DPA4_GEMM_FLAT engine)")
         if baseline is None:
             print(f"\nrocBLAS baseline unavailable: {why}")
 
@@ -215,12 +187,6 @@ class PersistentGemmLatenyTests(unittest.TestCase):
                             globals_.a, globals_.b,
                             iterations=_ITERATIONS, repeats=_REPEATS,
                         )
-                    flat_ms = None
-                    if flat_available:
-                        flat_ms = _time_persistent(
-                            globals_, iterations=_ITERATIONS, repeats=_REPEATS,
-                            flat=True,
-                        )
                     record = {
                         "shape": [m, n, k],
                         "cus": cus,
@@ -231,12 +197,6 @@ class PersistentGemmLatenyTests(unittest.TestCase):
                     if dense_ms is not None:
                         record["dense_ms"] = dense_ms
                         record["dense_tflops"] = _tflops(m, n, k, dense_ms)
-                    if flat_ms is not None:
-                        record["flat_ms"] = flat_ms
-                        record["flat_tflops"] = _tflops(m, n, k, flat_ms)
-                        record["flat_ratio"] = (
-                            persistent_ms / flat_ms if flat_ms else 0.0
-                        )
                     if baseline is not None:
                         baseline_ms = _time_callable(
                             lambda: baseline(globals_.a, globals_.b),
@@ -248,11 +208,6 @@ class PersistentGemmLatenyTests(unittest.TestCase):
                         record["ratio"] = (
                             baseline_ms / persistent_ms if persistent_ms else 0.0
                         )
-                        flat_note = (
-                            f" | flat {record['flat_ms']:8.3f} ms "
-                            f"({record['flat_tflops']:6.2f} TFLOP/s)"
-                            if flat_ms is not None else ""
-                        )
                         dense_note = (
                             f" | dense {record['dense_ms']:8.3f} ms "
                             f"({record['dense_tflops']:6.2f} TFLOP/s)"
@@ -261,19 +216,14 @@ class PersistentGemmLatenyTests(unittest.TestCase):
                         print(
                             f"  cus {cus:3d}: persistent {persistent_ms:8.3f} ms "
                             f"({record['persistent_tflops']:6.2f} TFLOP/s)"
-                            f"{flat_note}{dense_note} | rocBLAS {baseline_ms:8.3f} ms "
+                            f"{dense_note} | rocBLAS {baseline_ms:8.3f} ms "
                             f"({record['rocblas_tflops']:6.2f} TFLOP/s) | "
                             f"{(record['ratio']):5.3f}x"
                         )
                     else:
-                        flat_note = (
-                            f" | flat {record['flat_ms']:8.3f} ms"
-                            if flat_ms is not None else ""
-                        )
                         print(
                             f"  cus {cus:3d}: persistent {persistent_ms:8.3f} ms "
                             f"({record['persistent_tflops']:6.2f} TFLOP/s)"
-                            f"{flat_note}"
                         )
                     type(self).records.append(record)
                     self.assertGreater(persistent_ms, 0.0)

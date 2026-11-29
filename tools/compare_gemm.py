@@ -9,7 +9,7 @@ Two engines, the same operands:
     dense     kernels/gemm/gemm.cpp: 128x64 block tile, float4 staging, DUMMA m16n16k8
 
 `--with-persistent` adds the two instruction-stream kernels (`scheduled` from
-`include/dmk/megakernel.h`, `flat` from `include/dmk/gemm_flat.h`).  They are off by
+`include/dmk/megakernel.h`).  They are off by
 default because the question this answers is "how far is the ordinary kernel from the
 library", and the persistent engines measure a different design (16x16 tiles, so a
 quarter of the arithmetic intensity).
@@ -54,23 +54,16 @@ def _time(call, iterations: int) -> float:
     return start.elapsed_time(end) / iterations
 
 
-def _persistent(m: int, n: int, k: int, cus: int, flat: bool):
-    """A callable for one instruction-stream engine, or None when it is absent."""
-    if flat:
-        if not getattr(dispatch, "flat_available", lambda: False)():
-            return None
-    elif not dispatch.available(flat=False):
+def _persistent(m: int, n: int, k: int, cus: int):
+    """A callable for the instruction-stream engine, or None when it is absent."""
+    if not dispatch.available():
         return None
     globals_ = mk.GemmGlobals.from_shapes(m, n, k, seed=0)
     globals_.attach(emitters.GemmEmitter(m, n, k).queues(cus))
 
     def call():
-        if flat:
-            dispatch.launch_gemm(globals_.instructions, globals_.a, globals_.b,
-                                 globals_.c, flat=True)
-        else:
-            dispatch.launch_gemm(globals_.instructions, globals_.a, globals_.b,
-                                 globals_.c)
+        dispatch.launch_gemm(globals_.instructions, globals_.a, globals_.b,
+                             globals_.c)
 
     return call
 
@@ -101,8 +94,8 @@ def main(argv: list[str] | None = None) -> int:
     if getattr(dispatch, "dense_available", lambda: False)():
         engines.append(("dense", lambda: dispatch.launch_dense(a, b)))
     if args.with_persistent:
-        for name, flat in (("scheduled", False), ("flat", True)):
-            call = _persistent(m, n, k, args.cus, flat)
+        for name in ("scheduled",):
+            call = _persistent(m, n, k, args.cus)
             if call is not None:
                 engines.append((name, call))
 
@@ -117,7 +110,7 @@ def main(argv: list[str] | None = None) -> int:
         ratio = f"{baseline / milliseconds:10.3f}x" if baseline else f"{'—':>11s}"
         print(f"  {name:10s} {milliseconds:9.3f} {tflops:9.2f} {ratio:>11s}")
 
-    wanted = ["dense"] + (["scheduled", "flat"] if args.with_persistent else [])
+    wanted = ["dense"] + (["scheduled"] if args.with_persistent else [])
     missing = [name for name in wanted if name not in {e for e, _ in engines}]
     if missing:
         print(f"  (not in this build: {', '.join(missing)})")

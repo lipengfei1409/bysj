@@ -78,7 +78,7 @@ class TwoPhaseLookupTests(unittest.TestCase):
 
     def test_the_runtime_does_not_use_unqualified_op_names(self) -> None:
         # Everything in ops/ is reached through a `using` or a qualified name.
-        for header in ("state.h", "controller.h", "megakernel.h", "gemm_flat.h"):
+        for header in ("state.h", "controller.h", "megakernel.h"):
             text = (DMK_HDR / header).read_text()
             self.assertNotIn("dmk::tensor::", text)
             self.assertNotIn("dmk::config::", text)
@@ -93,15 +93,6 @@ class StandaloneKernelNamespaceTests(unittest.TestCase):
         kernel = GEMM_KERNEL.read_text()
         self.assertIn("namespace native = ::du::dumma;", kernel)
         self.assertIn("::du::dumma::DUFragment", kernel)
-
-    def test_the_flat_kernel_inherits_the_runtime_aliases(self) -> None:
-        # It lives in dmk::mk, where megakernel.h already aliases config/lds/tensor.
-        flat = (DMK / "gemm_flat.h").read_text()
-        self.assertIn("namespace dmk::mk {", flat)
-        # config comes from megakernel.h; the fragment API does not, because only a
-        # kernel uses it -- and using it without the alias was this file's first build
-        self.assertNotIn("namespace config =", flat)
-        self.assertIn("namespace dumma = ops::dumma;", flat)
 
 
 class LdsStrideTests(unittest.TestCase):
@@ -253,7 +244,6 @@ class KernelLinkageTests(unittest.TestCase):
     #: file -> the named namespace its kernel is declared in
     KERNELS = {
         "kernels/gemm/gemm.cpp": "namespace gemm {",
-        "include/dmk/gemm_flat.h": "namespace dmk::mk {",
         "include/dmk/megakernel.h": "namespace dmk::mk {",
     }
 
@@ -394,8 +384,7 @@ class PreprocessorBalanceTests(unittest.TestCase):
 
     def test_kernel_sources_have_balanced_conditionals(self) -> None:
         for name in ("kernels/gemm/gemm.cpp", "include/bindings.h",
-                     "include/dmk/dmk.h", "include/dmk/gemm_flat.h",
-                     "include/dmk/megakernel.h"):
+                     "include/dmk/dmk.h", "include/dmk/megakernel.h"):
             text = (ROOT / name).read_text()
             opens = len(re.findall(r"^\s*#if", text, re.MULTILINE))
             closes = len(re.findall(r"^\s*#endif", text, re.MULTILINE))
@@ -474,11 +463,6 @@ class GemmWaveContractTests(unittest.TestCase):
         # single-tile shape, wrong for everything else.
         kernel = (DMK / "megakernel.h").read_text()
         self.assertIn("__launch_bounds__(config::kThreads) mk_all", kernel)
-        # the role-free kernel declares its own block: it is not the scheduler's
-        flat = (DMK / "gemm_flat.h").read_text()
-        self.assertIn("__launch_bounds__(kFlatThreads)", flat)
-        self.assertNotIn("config::kThreads", flat)
-        self.assertIn("kFlatWaves = 4", flat)
         # ...and a clamped launch is refused instead of run: the driver would
         # otherwise drop the service waves without a word.
         shared = (DMK_HDR / "megakernel.h").read_text()
@@ -501,11 +485,10 @@ class LayoutTests(unittest.TestCase):
 
     def test_dmk_is_headers_only(self) -> None:
         # Nothing in the tree is compiled on its own any more: `include/dmk/` is
-        # six headers, and the extension is built from one generated unit.
+        # five headers, and the extension is built from one generated unit.
         self.assertEqual({p.name for p in DMK.glob("*.cpp")}, set())
         self.assertEqual({p.name for p in DMK.glob("*.h")},
-                         {"dmk.h", "megakernel.h", "gemm_flat.h", "state.h",
-                          "controller.h"})
+                         {"dmk.h", "megakernel.h", "state.h", "controller.h"})
 
     def test_ops_never_include_anything_under_dmk(self) -> None:
         # The rule, no exceptions: an operator header may not depend on the

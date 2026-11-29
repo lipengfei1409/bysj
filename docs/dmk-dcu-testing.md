@@ -66,7 +66,7 @@ include/                   全树的头文件，连实现也在里面
 ├── ops.h / checks.h
 ├── ops/**                 共享算子模板
 ├── dmk/**                 常驻框架：dmk.h（入口声明）、megakernel.h（实现）、
-│                          gemm_flat.h（实现）、state.h / controller.h
+│                          state.h / controller.h
 └── bindings.h             唯一的 PYBIND11_MODULE
 
 kernels/<name>/<name>.cpp  11 个算子，各自带 Python binding（<name>_bind）
@@ -180,7 +180,7 @@ python3 tests/run_python_tests.py --dcu -k dense   # 只跑名字含 dense 的
 
 | 套件 | 引擎 | 形状 |
 | --- | --- | --- |
-| `tests/csrc/accuracy/test_persistent_gemm.py` | 分角色 `dmk_gemm` + 无角色 `dmk_gemm_flat` | 11 形状 × CU{1,4,32}，且两者**逐位一致** |
+| `tests/csrc/accuracy/test_persistent_gemm.py` | `dmk_gemm`（分角色常驻 GEMM） | 11 形状 × CU{1,4,32}，对 rocBLAS 逐位 |
 | `tests/csrc/accuracy/test_dense_gemm.py` | 普通 `gemm_dense` | 9 个满 tile + 5 个 partial（含 `1×1×1`） |
 | `tests/csrc/accuracy/test_persistent_gemm_smoke.py` | 冒烟六形状 | 单 tile / 两 tile / 四 tile / 短 run / 深 K |
 

@@ -1,10 +1,9 @@
 """Benchmark one GEMM engine -- the workload a profiler needs.
 
 `rocprofv3` wants a small, quiet program: no test framework, no per-shape bookkeeping,
-just warm-up and a loop.  This is that program for the three engines in this tree:
+just warm-up and a loop.  This is that program for the two engines in this tree:
 
-    python -m dmk.scripts.bench_gemm dense  --shape 2048x2048x2048 --iterations 20
-    python -m dmk.scripts.bench_gemm flat   --shape 1024x1024x1024 --cus 4
+    python -m dmk.scripts.bench_gemm dense     --shape 2048x2048x2048 --iterations 20
     python -m dmk.scripts.bench_gemm scheduled --shape 512x512x512 --cus 2
 
 It prints one line per launch (milliseconds and TFLOP/s) so a profile can be matched to
@@ -34,27 +33,19 @@ def _parse_shape(text: str) -> tuple[int, int, int]:
     return m, n, k
 
 
-def _scheduled(m: int, n: int, k: int, cus: int, iterations: int, flat: bool) -> float:
+def _scheduled(m: int, n: int, k: int, cus: int, iterations: int) -> float:
     globals_ = mk.GemmGlobals.from_shapes(m, n, k, seed=0)
     globals_.attach(emitters.GemmEmitter(m, n, k).queues(cus))
     for _ in range(5):
-        if flat:
-            dispatch.launch_gemm(globals_.instructions, globals_.a, globals_.b,
-                                 globals_.c, flat=True)
-        else:
-            dispatch.launch_gemm(globals_.instructions, globals_.a, globals_.b,
-                                 globals_.c)
+        dispatch.launch_gemm(globals_.instructions, globals_.a, globals_.b,
+                             globals_.c)
     torch.cuda.synchronize()
     start = torch.cuda.Event(enable_timing=True)
     end = torch.cuda.Event(enable_timing=True)
     start.record()
     for _ in range(iterations):
-        if flat:
-            dispatch.launch_gemm(globals_.instructions, globals_.a, globals_.b,
-                                 globals_.c, flat=True)
-        else:
-            dispatch.launch_gemm(globals_.instructions, globals_.a, globals_.b,
-                                 globals_.c)
+        dispatch.launch_gemm(globals_.instructions, globals_.a, globals_.b,
+                             globals_.c)
     end.record()
     end.synchronize()
     return start.elapsed_time(end) / iterations
@@ -80,10 +71,10 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    parser.add_argument("engine", choices=("dense", "flat", "scheduled"))
+    parser.add_argument("engine", choices=("dense", "scheduled"))
     parser.add_argument("--shape", type=_parse_shape, default=(512, 512, 512))
     parser.add_argument("--cus", type=int, default=4,
-                        help="rows for the two persistent engines")
+                        help="rows for the persistent engine")
     parser.add_argument("--iterations", type=int, default=0,
                         help="launches to time; 0 prints the plan and exits")
     args = parser.parse_args(argv)
@@ -105,8 +96,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.engine == "dense":
         milliseconds = _dense(m, n, k, args.iterations)
     else:
-        milliseconds = _scheduled(m, n, k, args.cus, args.iterations,
-                                  flat=args.engine == "flat")
+        milliseconds = _scheduled(m, n, k, args.cus, args.iterations)
     tflops = flops / (milliseconds * 1e9) if milliseconds else 0.0
     print(f"{args.engine}: {milliseconds:.3f} ms  {tflops:.2f} TFLOP/s "
           f"({time.perf_counter() - started:.1f} s wall)", flush=True)
