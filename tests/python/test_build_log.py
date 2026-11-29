@@ -251,7 +251,7 @@ class BuildLogTests(unittest.TestCase):
         self.assertIn('("PAD", os.environ.get("DPA4_DENSE_PAD"))', source)
         self.assertIn('("KSTAGE", os.environ.get("DPA4_DENSE_KSTAGE"))', source)
         self.assertIn('("CCHUNK", os.environ.get("DPA4_DENSE_CCHUNK"))', source)
-        dense = (ROOT / "csrc" / "gemm.cpp").read_text()
+        dense = (ROOT / "kernels" / "gemm" / "gemm.cuh").read_text()
         self.assertIn("#ifndef DPA4_DENSE_PAD", dense)
         self.assertIn("#define DPA4_DENSE_PAD 4", dense)
         self.assertIn("constexpr int kPad = DPA4_DENSE_PAD", dense)

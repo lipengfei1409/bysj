@@ -1,0 +1,385 @@
+// A standalone dense GEMM `d = a @ b + c` for the DCU (gfx928), taken out of
+// `csrc/gemm.cpp` so it needs neither torch nor the ops headers: DUMMA and HIP only.
+//
+// The arithmetic is the same one the extension builds:
+//
+//   block tile   128x64 (10.7 MAC/byte)
+//   k tile       8     (DUMMA m16n16k8; float32 has no k16 fragment)
+//   wave         16 rows of the tile: one 16-row half by four 16-wide column groups,
+//                four accumulators per wave, eight waves covering the 128 rows
+//   staging      two float4 buffers of A and B, filled one k-block ahead through float4
+//                registers, so the global reads overlap the mma instead of preceding it
+//   addend       `c` is loaded straight from HBM into the accumulator (du_load_matrix_sync
+//                with mem_row_major), so the mma's own `d_frag = a*b + c_frag` folds it in
+//   epilogue     `d = acc`, straight to HBM for an in-bounds tile and through a one-strip
+//                C buffer for an edge tile
+//
+// Edges are handled by predicate: the stage zero-fills what is out of bounds and the
+// epilogue skips it, so M, N and K may be anything.
+#pragma once
+
+#include <hip/hip_runtime.h>
+#include <du_mma.h>
+
+#include <cstddef>
+#include <cstdint>
+
+namespace gemm {
+
+namespace native = ::du::dumma;
+
+//: Build-time knobs, so the machine can answer "which of these costs what" without a
+//: profiler: each one changes exactly one decision, and the others stay put.
+//:
+//:   DPA4_DENSE_PAD      row padding in floats (0 disables: the conflict hypothesis)
+//:   DPA4_DENSE_CCHUNK   0 = whole-tile epilogue buffer instead of one 16-row strip
+#ifndef DPA4_DENSE_PAD
+#define DPA4_DENSE_PAD 4
+#endif
+#ifndef DPA4_DENSE_CCHUNK
+#define DPA4_DENSE_CCHUNK 1
+#endif
+constexpr int kPad = DPA4_DENSE_PAD;
+constexpr int kKT = 8;      //: m16n16k8: the widest float32 fragment
+constexpr int kWaveSize = 64;
+constexpr int kWaves = 8;   //: a wave owns a whole 16-row fragment, so MT >= 8*16
+constexpr int kThreads = kWaves * kWaveSize;   //: 512
+
+using AFragment = ::du::dumma::DUFragment<::du::dumma::matrix_a, 16, 16, kKT, float,
+                                          ::du::dumma::row_major>;
+using BFragment = ::du::dumma::DUFragment<::du::dumma::matrix_b, 16, 16, kKT, float,
+                                          ::du::dumma::row_major>;
+using Accumulator =
+    ::du::dumma::DUFragment<::du::dumma::accumulator, 16, 16, kKT, float>;
+
+//: The DUMMA calls the kernel makes -- the same four thin wrappers as
+//: `csrc/ops/dumma.h`, inlined here so this directory stands alone.
+template <typename Fragment, typename T>
+__device__ inline void fill_fragment(Fragment& dst, const T& value) {
+    native::du_fill_fragment(dst, value);
+}
+template <typename Fragment, typename T>
+__device__ inline void ld_matrix(Fragment& dst, const T* src, unsigned ld) {
+    native::du_load_matrix_sync(dst, src, ld);
+}
+template <typename Fragment, typename T, typename NativeLayout>
+__device__ inline void ld_matrix(Fragment& dst, const T* src, unsigned ld,
+                                 NativeLayout layout) {
+    native::du_load_matrix_sync(dst, src, ld, layout);
+}
+template <typename DstFragment, typename AFrag, typename BFrag, typename CFrag>
+__device__ inline void mma(DstFragment& dst, const AFrag& a, const BFrag& b,
+                           const CFrag& c) {
+    native::du_mma_sync(dst, a, b, c);
+}
+template <typename T, typename Fragment, typename NativeLayout>
+__device__ inline void store_matrix(T* dst, const Fragment& src, unsigned ld,
+                                    NativeLayout layout) {
+    native::du_store_matrix_sync(dst, src, ld, layout);
+}
+
+//: What a launch reads and writes: plain row-major HBM views.
+struct DenseGemm {
+    const float* a;
+    size_t a_stride;  // (m, k), row stride
+    const float* b;
+    size_t b_stride;  // (k, n)
+    const float* c;
+    size_t c_stride;  // (m, n) addend
+    float* d;
+    size_t d_stride;  // (m, n) result
+    size_t m, n, k;
+};
+
+//: Everything about one tile size, derived from (MT, NT) in one place.
+//:
+//: Padding rather than swizzling: `du_load_matrix_sync(fragment&, const float* p,
+//: unsigned ldm)` carries no layout except a leading dimension, so the tile it consumes
+//: must be plain row-major.  Padding only changes the stride, which the loader
+//: understands, so it cannot be silently wrong.
+template <int MT, int NT, int KK = 8>
+struct Tile {
+    static constexpr int mt = MT;
+    static constexpr int nt = NT;
+    static constexpr int kt = KK;          //: k values staged per buffer
+    static constexpr int steps = KK / kKT; //: k8 fragments per stage
+    static constexpr int rows_per_wave = MT / kWaves;
+    static constexpr int row_halves = rows_per_wave / 16;
+    static constexpr int groups = NT / 16;
+    static constexpr int fragments = row_halves * groups;
+
+    static constexpr int stride_a = kt + kPad;
+    static constexpr int stride_b = NT + kPad;
+
+    static constexpr int stage_a = MT * stride_a;
+    static constexpr int stage_b = kt * stride_b;
+    //: The epilogue strip is 16 rows by default, so even a 128-row tile keeps its blocks
+    //: per CU; `DPA4_DENSE_CCHUNK=0` takes the whole tile instead (the experiment).
+    static constexpr int chunk_rows = DPA4_DENSE_CCHUNK ? 16 : MT;
+    static constexpr int stage_c = chunk_rows * NT;
+
+    //: Staging is float4: register counts are in float4 units.
+    static constexpr int slots_a = MT * kt;
+    static constexpr int slots_b = kt * NT;
+    static constexpr int vecs_a = slots_a / 4;
+    static constexpr int vecs_b = slots_b / 4;
+    static constexpr int regs4_a = (vecs_a + kThreads - 1) / kThreads;
+    static constexpr int regs4_b = (vecs_b + kThreads - 1) / kThreads;
+
+    static constexpr int lds_bytes = (2 * stage_a + 2 * stage_b + stage_c) * 4;
+
+    static_assert(kWaves * rows_per_wave == MT, "the waves must cover the tile rows");
+    static_assert(rows_per_wave % 16 == 0, "a wave owns whole 16-row fragments");
+    static_assert(NT % 16 == 0, "the tile width must be whole 16-wide groups");
+    static_assert(stride_a * 4 % 16 == 0 && stride_b * 4 % 16 == 0,
+                  "a padded row must stay 16 B aligned for the fragment loader");
+    static_assert(kt % kKT == 0, "the k stage must be whole k8 fragments");
+    static_assert(stage_b == kt * stride_b, "B rows are k values");
+    static_assert(slots_a == MT * kt, "A stage is MT rows of kt columns");
+    static_assert(slots_b == kt * NT, "B stage is kt rows of NT columns");
+    static_assert(slots_a % 4 == 0 && slots_b % 4 == 0,
+                  "a stage must be a whole number of float4");
+    static_assert(stage_a % 4 == 0 && stage_b % 4 == 0,
+                  "a stage must fill the float4 buffer evenly");
+    static_assert(regs4_a * kThreads >= vecs_a, "the register split must cover the stage");
+    static_assert(regs4_b * kThreads >= vecs_b, "the register split must cover the stage");
+};
+
+//: Read a k-block into registers (`store == false`) or write it into the padded stage
+//: (`store == true`), as float4.
+//:
+//: The two directions are inverses, so they share one float4 -> (row, col) walk over A
+//: and B.  The only scalar work left is an edge float4 that does not fit the tensor or
+//: the 16 B row alignment, which falls back element-wise.
+template <class G>
+__device__ __forceinline__ void stage_block(bool store, const DenseGemm& g, size_t m0,
+                                            size_t n0, size_t k0, float* a_stage,
+                                            float* b_stage,
+                                            float4 (&regs_a)[G::regs4_a],
+                                            float4 (&regs_b)[G::regs4_b],
+                                            bool a_aligned, bool b_aligned) {
+    auto walk = [&](int rows, int width, int stride, float* dst, const float* src,
+                    size_t src_stride, size_t first_row, size_t first_col,
+                    size_t row_limit, size_t col_limit, bool aligned, auto& regs) {
+        constexpr int kVec = 4;
+        const int cols4 = width / kVec;       // float4 per row
+        const int slots4 = rows * cols4;      // total float4
+        const int stride4 = stride / kVec;    // padded stride in float4
+#pragma unroll
+        for (int chunk = 0; chunk < (slots4 + kThreads - 1) / kThreads; ++chunk) {
+            const int slot = static_cast<int>(threadIdx.x) + chunk * kThreads;
+            if (slot >= slots4) break;
+            const int row = slot / cols4;
+            const int col4 = slot % cols4;
+            const size_t absolute_row = first_row + static_cast<size_t>(row);
+            const size_t absolute_col = first_col + static_cast<size_t>(col4 * kVec);
+            const bool row_ok = absolute_row < row_limit;
+            const bool col_ok = absolute_col + kVec <= col_limit;
+            if (store) {
+                reinterpret_cast<float4*>(dst)[static_cast<size_t>(row) * stride4 + col4] =
+                    regs[chunk];
+            } else if (row_ok && col_ok && aligned) {
+                regs[chunk] = *reinterpret_cast<const float4*>(
+                    src + absolute_row * src_stride + absolute_col);
+            } else {
+                float f[kVec];
+#pragma unroll
+                for (int i = 0; i < kVec; ++i) {
+                    const size_t ac = absolute_col + static_cast<size_t>(i);
+                    f[i] = (row_ok && ac < col_limit)
+                               ? src[absolute_row * src_stride + ac]
+                               : 0.0f;
+                }
+                regs[chunk] = make_float4(f[0], f[1], f[2], f[3]);
+            }
+        }
+    };
+    walk(G::mt, G::kt, G::stride_a, a_stage, g.a, g.a_stride, m0, k0, g.m, g.k, a_aligned,
+         regs_a);
+    walk(G::kt, G::nt, G::stride_b, b_stage, g.b, g.b_stride, k0, n0, g.k, g.n, b_aligned,
+         regs_b);
+}
+
+//: Store the accumulator strip to HBM as `d = acc`, one thread per element.  The addend
+//: lives in the accumulator already, so there is no second read of `c` here.
+template <class G>
+__device__ __forceinline__ void write_chunk(const DenseGemm& g, const float* stage,
+                                            size_t m0, size_t n0) {
+    for (int slot = static_cast<int>(threadIdx.x); slot < G::stage_c;
+         slot += kThreads) {
+        const int row = slot / G::nt;
+        const int col = slot % G::nt;
+        const size_t absolute_row = m0 + static_cast<size_t>(row);
+        const size_t absolute_col = n0 + static_cast<size_t>(col);
+        if (absolute_row < g.m && absolute_col < g.n)
+            g.d[absolute_row * g.d_stride + absolute_col] = stage[slot];
+    }
+}
+
+//: The whole kernel body, parameterised by the tile.
+//:
+//: `__device__`, not `__global__`: a templated *kernel* is registered under a mangled
+//: name the runtime failed to resolve at launch, while a plain kernel is registered the
+//: way the non-template version always was.  The instantiation is the wrapper below.
+template <class G>
+__device__ __forceinline__ void dense_body(const DenseGemm& g) {
+    // Two of each: the k-block being computed and the one being filled.  With two buffers
+    // one barrier per iteration orders both, and the global reads for k+1 sit in
+    // registers while the mma of k runs.
+    __shared__ float4 stage_a_buffer[2][G::stage_a / 4];
+    __shared__ float4 stage_b_buffer[2][G::stage_b / 4];
+    __shared__ float stage_c_buffer[G::stage_c];
+
+    const int wave = static_cast<int>(threadIdx.x / kWaveSize);
+    const size_t m0 = static_cast<size_t>(blockIdx.y) * G::mt;
+    const size_t n0 = static_cast<size_t>(blockIdx.x) * G::nt;
+    const size_t k_total = g.k;
+    //: The whole tile inside the matrix bounds with a 16 B-aligned result stride: the
+    //: result store goes straight from the accumulator to HBM.  An edge or misaligned
+    //: tile stores through the bounds-checked strip instead.
+    const bool direct = (m0 + G::mt <= g.m) && (n0 + G::nt <= g.n) &&
+                        (g.d_stride % 4 == 0);
+    //: float4 staging needs a 16 B-aligned row stride; an odd stride falls back to scalar.
+    const bool a_aligned = g.a_stride % 4 == 0;
+    const bool b_aligned = g.b_stride % 4 == 0;
+
+    // Two accumulator sets, alternating: `du_mma_sync` writes a destination other than
+    // the one it reads, and a pair per fragment is what that costs.  `c_frag` starts at
+    // the addend, so `d_frag = a_frag * b_frag + c_frag` folds it in as it accumulates.
+    Accumulator c_frag[G::fragments];
+    Accumulator d_frag[G::fragments];
+    AFragment a_fragment[G::row_halves];
+    BFragment b_fragment[G::groups];
+#pragma unroll
+    for (int index = 0; index < G::fragments; ++index)
+        fill_fragment(d_frag[index], 0.0f);  // the first mma overwrites it
+
+    // Load the addend straight from HBM into the accumulator: `du_load_matrix_sync` with
+    // an explicit layout, the documented `d = a*b + c` pattern.  An edge tile's fragment
+    // load reads a little past the matrix, but the store skips those positions.
+    const size_t c_stride = g.c_stride;
+#pragma unroll
+    for (int half = 0; half < G::row_halves; ++half) {
+#pragma unroll
+        for (int group = 0; group < G::groups; ++group)
+            ld_matrix(c_frag[half * G::groups + group],
+                      g.c + (m0 + wave * G::rows_per_wave + half * 16) * c_stride + n0 +
+                          group * 16,
+                      static_cast<unsigned>(c_stride), native::mem_row_major);
+    }
+
+    // Prologue: fill buffer 0, then the loop's single barrier is all that is needed.
+    float4 regs_a[G::regs4_a];
+    float4 regs_b[G::regs4_b];
+    stage_block<G>(false, g, m0, n0, 0, nullptr, nullptr, regs_a, regs_b, a_aligned,
+                   b_aligned);
+    stage_block<G>(true, g, m0, n0, 0, reinterpret_cast<float*>(stage_a_buffer[0]),
+                   reinterpret_cast<float*>(stage_b_buffer[0]), regs_a, regs_b,
+                   a_aligned, b_aligned);
+    __syncthreads();
+
+    for (size_t k0 = 0, buffer = 0; k0 < k_total; k0 += G::kt, buffer ^= 1) {
+        const size_t next = k0 + G::kt;
+        // Issue the next block's global reads now: their latency overlaps the mma below
+        // instead of being paid at the top of the next iteration.
+        if (next < k_total)
+            stage_block<G>(false, g, m0, n0, next, nullptr, nullptr, regs_a, regs_b,
+                           a_aligned, b_aligned);
+
+        float* a_stage = reinterpret_cast<float*>(stage_a_buffer[buffer]);
+        float* b_stage = reinterpret_cast<float*>(stage_b_buffer[buffer]);
+#pragma unroll
+        for (int step = 0; step < G::steps; ++step) {
+#pragma unroll
+            for (int half = 0; half < G::row_halves; ++half) {
+                ld_matrix(a_fragment[half],
+                          a_stage + (wave * G::rows_per_wave + half * 16) * G::stride_a +
+                              step * kKT,
+                          static_cast<unsigned>(G::stride_a));
+            }
+#pragma unroll
+            for (int group = 0; group < G::groups; ++group) {
+                ld_matrix(b_fragment[group],
+                          b_stage + step * kKT * G::stride_b + group * 16,
+                          static_cast<unsigned>(G::stride_b));
+            }
+#pragma unroll
+            for (int half = 0; half < G::row_halves; ++half) {
+#pragma unroll
+                for (int group = 0; group < G::groups; ++group) {
+                    const int index = half * G::groups + group;
+                    mma(d_frag[index], a_fragment[half], b_fragment[group],
+                        c_frag[index]);
+                    Accumulator previous = c_frag[index];
+                    c_frag[index] = d_frag[index];
+                    d_frag[index] = previous;
+                }
+            }
+        }
+
+        // One barrier covers both "I finished reading this buffer" and "the next block is
+        // complete", because the write landed in the buffer nobody reads.
+        if (next < k_total)
+            stage_block<G>(true, g, m0, n0, next,
+                           reinterpret_cast<float*>(stage_a_buffer[buffer ^ 1]),
+                           reinterpret_cast<float*>(stage_b_buffer[buffer ^ 1]),
+                           regs_a, regs_b, a_aligned, b_aligned);
+        __syncthreads();
+    }
+
+    // Epilogue: `d = acc`, straight to HBM for an aligned in-bounds tile, and through the
+    // bounds-checked strip for an edge tile.
+    const size_t d_stride = g.d_stride;
+    if (direct) {
+#pragma unroll
+        for (int half = 0; half < G::row_halves; ++half) {
+#pragma unroll
+            for (int group = 0; group < G::groups; ++group)
+                store_matrix(g.d + (m0 + wave * G::rows_per_wave + half * 16) * d_stride +
+                                 n0 + group * 16,
+                             c_frag[half * G::groups + group],
+                             static_cast<unsigned>(d_stride), native::mem_row_major);
+        }
+    } else {
+#if DPA4_DENSE_CCHUNK
+        constexpr int kPieces = kWaves * G::row_halves;
+        for (int piece = 0; piece < kPieces; ++piece) {
+            const int owner = piece / G::row_halves;
+            const int half = piece % G::row_halves;
+            if (wave == owner) {
+#pragma unroll
+                for (int group = 0; group < G::groups; ++group)
+                    store_matrix(stage_c_buffer + group * 16,
+                                 c_frag[half * G::groups + group],
+                                 static_cast<unsigned>(G::nt), native::mem_row_major);
+            }
+            __syncthreads();
+            write_chunk<G>(g, stage_c_buffer, m0 + static_cast<size_t>(piece) * 16, n0);
+            __syncthreads();
+        }
+#else
+#pragma unroll
+        for (int half = 0; half < G::row_halves; ++half) {
+#pragma unroll
+            for (int group = 0; group < G::groups; ++group) {
+                const int index = half * G::groups + group;
+                store_matrix(stage_c_buffer +
+                                 (wave * G::rows_per_wave + half * 16) * G::nt +
+                                 group * 16,
+                             c_frag[index], static_cast<unsigned>(G::nt),
+                             native::mem_row_major);
+            }
+        }
+        __syncthreads();
+        write_chunk<G>(g, stage_c_buffer, m0, n0);
+#endif
+    }
+}
+
+//: Each geometry gets a plain kernel.
+__global__ void __launch_bounds__(kThreads)
+dense_kernel_128x64(const DenseGemm g) {
+    dense_body<Tile<128, 64, 8>>(g);
+}
+
+}  // namespace gemm

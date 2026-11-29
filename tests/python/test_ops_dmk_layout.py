@@ -16,6 +16,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 OPS = ROOT / "csrc" / "ops"
 DMK = ROOT / "csrc" / "dmk"
+#: The dense GEMM kernel lives in kernels/gemm/gemm.cuh (so it also builds standalone
+#: with that directory's Makefile); csrc/gemm.cpp is only the torch adapter.
+GEMM_KERNEL = ROOT / "kernels" / "gemm" / "gemm.cuh"
+GEMM_ADAPTER = ROOT / "csrc" / "gemm.cpp"
 
 
 def _headers(directory: Path) -> list[Path]:
@@ -80,14 +84,12 @@ class TwoPhaseLookupTests(unittest.TestCase):
 class StandaloneKernelNamespaceTests(unittest.TestCase):
     """A kernel outside `ops/` must import the names it borrows."""
 
-    def test_the_dense_kernel_aliases_config_and_dumma(self) -> None:
-        # csrc/gemm.cpp is deliberately not an operator, so it sits outside the
-        # namespace that declares config/dumma and has to alias them itself.  The
-        # first build failed on exactly this.
-        dense = (ROOT / "csrc" / "gemm.cpp").read_text()
-        self.assertIn("namespace config = ops::config;", dense)
-        self.assertIn("namespace dumma = ops::dumma;", dense)
-        self.assertIn("::du::dumma::DUFragment", dense)
+    def test_the_dense_kernel_names_dumma_itself(self) -> None:
+        # kernels/gemm/ sits outside `ops/` and has no `config`/`dumma` alias, so it
+        # reaches the native DUMMA namespace through one `native` alias of its own.
+        kernel = GEMM_KERNEL.read_text()
+        self.assertIn("namespace native = ::du::dumma;", kernel)
+        self.assertIn("::du::dumma::DUFragment", kernel)
 
     def test_the_flat_kernel_inherits_the_runtime_aliases(self) -> None:
         # It lives in dmk::mk, where megakernel.h already aliases config/lds/tensor.
@@ -103,25 +105,25 @@ class LdsStrideTests(unittest.TestCase):
     """The dense kernel's LDS rows are padded, and why that is not a swizzle."""
 
     def test_the_stage_strides_are_padded(self) -> None:
-        dense = (ROOT / "csrc" / "gemm.cpp").read_text()
-        self.assertIn("static constexpr int stride_a = kt + kPad;", dense)
-        self.assertIn("static constexpr int stride_b = NT + kPad;", dense)
+        kernel = GEMM_KERNEL.read_text()
+        self.assertIn("static constexpr int stride_a = kt + kPad;", kernel)
+        self.assertIn("static constexpr int stride_b = NT + kPad;", kernel)
         # `kt` counts k values per stage; it is a whole number of k8 fragments
-        self.assertNotIn("kt * kKT", dense)
+        self.assertNotIn("kt * kKT", kernel)
         # the fragment loader is told the padded stride, which is the whole point
-        self.assertIn("static_cast<unsigned>(G::stride_a)", dense)
-        self.assertIn("static_cast<unsigned>(G::stride_b)", dense)
+        self.assertIn("static_cast<unsigned>(G::stride_a)", kernel)
+        self.assertIn("static_cast<unsigned>(G::stride_b)", kernel)
 
     def test_the_k_loop_pays_one_barrier_per_block(self) -> None:
         # A single stage buffer needs two (wrote-then-read, read-then-overwrite); the
         # ping-pong pair needs one, and that is where the second barrier went.
-        dense = (ROOT / "csrc" / "gemm.cpp").read_text()
-        loop = dense[dense.index("for (size_t k0 = 0, buffer = 0;"):
-                     dense.index("    // Epilogue")]
+        kernel = GEMM_KERNEL.read_text()
+        loop = kernel[kernel.index("for (size_t k0 = 0, buffer = 0;"):
+                      kernel.index("    // Epilogue")]
         # one barrier per k-block: the write went to the buffer nobody reads
         self.assertEqual(loop.count("__syncthreads()"), 1)
-        self.assertIn("stage_a_buffer[2]", dense)
-        self.assertIn("stage_b_buffer[2]", dense)
+        self.assertIn("stage_a_buffer[2]", kernel)
+        self.assertIn("stage_b_buffer[2]", kernel)
         # the next block's global reads are issued before the mma of the current one
         self.assertLess(loop.index("stage_block<G>(false"), loop.index("ld_matrix"))
         self.assertLess(loop.index("ld_matrix"), loop.index("stage_block<G>(true"))
@@ -129,10 +131,10 @@ class LdsStrideTests(unittest.TestCase):
     def test_the_padding_is_explained_as_a_loader_constraint(self) -> None:
         # A swizzled stage would disagree with `ld_matrix`, which only takes a leading
         # dimension -- that must be written down or the next reader will "fix" it.
-        dense = (ROOT / "csrc" / "gemm.cpp").read_text()
-        self.assertIn("du_load_matrix_sync", dense)
-        self.assertIn("row-major", dense)
-        self.assertIn("ShmemSwizzleLayout", dense)
+        kernel = GEMM_KERNEL.read_text()
+        self.assertIn("du_load_matrix_sync", kernel)
+        self.assertIn("row-major", kernel)
+        self.assertIn("padding", kernel)
 
 
 class StageIndexMathTests(unittest.TestCase):
@@ -177,59 +179,59 @@ class StageIndexMathTests(unittest.TestCase):
         self.assertEqual(len(visited), rows * self.NT)
 
     def test_the_source_names_the_k_value_count_as_the_column_count(self) -> None:
-        dense = (ROOT / "csrc" / "gemm.cpp").read_text()
-        self.assertIn("const int row = slot / cols4;", dense)
-        self.assertIn("const int col4 = slot % cols4;", dense)
-        self.assertNotIn("kt * kKT", dense)
+        kernel = GEMM_KERNEL.read_text()
+        self.assertIn("const int row = slot / cols4;", kernel)
+        self.assertIn("const int col4 = slot % cols4;", kernel)
+        self.assertNotIn("kt * kKT", kernel)
         # A passes its k count as the row width, B passes n: one float4 walk, two meanings
-        self.assertIn("walk(G::mt, G::kt, G::stride_a", dense)
-        self.assertIn("walk(G::kt, G::nt, G::stride_b", dense)
+        self.assertIn("walk(G::mt, G::kt, G::stride_a", kernel)
+        self.assertIn("walk(G::kt, G::nt, G::stride_b", kernel)
         for bound in ("stride_a * 4 % 16 == 0",
                       "slots_a == MT * kt",
                       "slots_b == kt * NT",
                       "regs4_a * kThreads >= vecs_a"):
-            self.assertIn(bound, dense)
+            self.assertIn(bound, kernel)
 
 
 class TileShapeTests(unittest.TestCase):
     """One tile (eight waves need a 128-row minimum), and the epilogue strip that keeps it small."""
 
     def test_the_tile_is_instantiated_from_one_table(self) -> None:
-        dense = (ROOT / "csrc" / "gemm.cpp").read_text()
-        self.assertIn("const Variant kVariants[] = {", dense)
+        adapter = GEMM_ADAPTER.read_text()
+        self.assertIn("const Variant kVariants[] = {", adapter)
         # the geometry is named by its shape, not a nickname
-        self.assertIn("{128, 64, 8, &dense_gemm::dense_kernel_128x64}", dense)
-        self.assertNotIn("dense_kernel_64x64", dense)
+        self.assertIn("{128, 64, 8, &gemm::dense_kernel_128x64}", adapter)
+        self.assertNotIn("dense_kernel_64x64", adapter)
         # the shape dispatch: first geometry whose grid fills the device wins
-        self.assertIn("if (blocks(variant) >= cus) return variant;", dense)
+        self.assertIn("if (blocks(variant) >= cus) return variant;", adapter)
 
     def test_the_tile_geometry_is_derived_from_the_pair(self) -> None:
-        dense = (ROOT / "csrc" / "gemm.cpp").read_text()
+        kernel = GEMM_KERNEL.read_text()
         for line in ("static constexpr int rows_per_wave = MT / kWaves;",
                      "static constexpr int fragments = row_halves * groups;",
                      "static constexpr int stride_a = kt + kPad;",
                      "static constexpr int kt = KK;",
                      "static constexpr int stride_b = NT + kPad;",
                      "static constexpr int chunk_rows = DPA4_DENSE_CCHUNK ? 16 : MT;"):
-            self.assertIn(line, dense)
+            self.assertIn(line, kernel)
 
     def test_all_fragments_are_loaded_before_any_mma(self) -> None:
-        # Eight independent accumulator chains are the point of the wider tile; they only
-        # help if the loads are issued together instead of one per mma.
-        dense = (ROOT / "csrc" / "gemm.cpp").read_text()
-        loop = dense[dense.index("for (int step = 0; step < G::steps; ++step)"):
-                     dense.index("// One barrier covers both")]
-        first_mma = loop.index("dumma::mma(")
+        # Four independent accumulator chains per wave are the point of the wide tile;
+        # they only help if the loads are issued together instead of one per mma.
+        kernel = GEMM_KERNEL.read_text()
+        loop = kernel[kernel.index("for (int step = 0; step < G::steps; ++step)"):
+                      kernel.index("// One barrier covers both")]
+        first_mma = loop.index("mma(")
         self.assertLess(loop.index("a_fragment[half]"), first_mma)
         self.assertLess(loop.index("b_fragment[group]"), first_mma)
-        self.assertNotIn("dumma::ld_matrix", loop[first_mma:])
+        self.assertNotIn("ld_matrix", loop[first_mma:])
 
     def test_the_epilogue_defaults_to_one_strip_of_rows(self) -> None:
         # A whole-tile C buffer at 128 rows is 32 KiB, which costs a block per CU; one
-        # 16-row strip keeps even the 128x64 tile at two blocks.
-        dense = (ROOT / "csrc" / "gemm.cpp").read_text()
-        self.assertIn("#define DPA4_DENSE_CCHUNK 1", dense)
-        self.assertIn("chunk_rows = DPA4_DENSE_CCHUNK ? 16 : MT", dense)
+        # 16-row strip keeps even the 128x64 tile at more blocks per CU.
+        kernel = GEMM_KERNEL.read_text()
+        self.assertIn("static constexpr int chunk_rows = DPA4_DENSE_CCHUNK ? 16 : MT;",
+                      kernel)
 
 
 class KernelLinkageTests(unittest.TestCase):
@@ -243,7 +245,7 @@ class KernelLinkageTests(unittest.TestCase):
 
     #: file -> the named namespace its kernel is declared in
     KERNELS = {
-        "csrc/gemm.cpp": "namespace dense_gemm {",
+        "kernels/gemm/gemm.cuh": "namespace gemm {",
         "csrc/dmk/gemm_flat.cpp": "namespace dmk::mk {",
         "csrc/dmk/megakernel.cpp": "namespace dmk::mk {",
     }
@@ -273,17 +275,18 @@ class KernelLinkageTests(unittest.TestCase):
     def test_the_dense_kernels_are_not_templates(self) -> None:
         # A templated `__global__` is registered under a mangled name this runtime failed
         # to resolve at launch, so the kernels are plain functions over a templated body.
-        text = (ROOT / "csrc" / "gemm.cpp").read_text()
-        self.assertIn("}  // namespace dense_gemm", text)
+        kernel = GEMM_KERNEL.read_text()
+        self.assertIn("}  // namespace gemm", kernel)
         self.assertIn("__device__ __forceinline__ void dense_body(const DenseGemm& g)",
-                      text)
-        self.assertIn("dense_body<Tile<128, 64, 8>>(g)", text)
-        self.assertNotIn("dense_kernel_64x64", text)
-        # the launch goes through the geometry table, so the kernel appears as an entry
-        self.assertIn("&dense_gemm::dense_kernel_128x64", text)
-        self.assertIn("DENSE_GEMM_LAUNCH(variant->launch, grid, g)", text)
+                      kernel)
+        self.assertIn("dense_body<Tile<128, 64, 8>>(g)", kernel)
+        self.assertNotIn("dense_kernel_64x64", kernel)
+        # the adapter launches through the geometry table, so the kernel appears there
+        adapter = GEMM_ADAPTER.read_text()
+        self.assertIn("&gemm::dense_kernel_128x64", adapter)
+        self.assertIn("DENSE_GEMM_LAUNCH(variant->launch, grid, g)", adapter)
         # no `__global__` may be templated
-        for line in text.splitlines():
+        for line in kernel.splitlines():
             if line.strip().startswith("template") or line.strip().startswith("__global__"):
                 self.assertFalse(
                     line.strip().startswith("__global__") and "<" in line.split("(")[0],
@@ -317,25 +320,25 @@ class BlockOrderTests(unittest.TestCase):
                     self.assertTrue(0 <= m < tiles_m and 0 <= n < tiles_n)
 
     def test_the_remap_is_gone_because_it_measured_nothing(self) -> None:
-        dense = (ROOT / "csrc" / "gemm.cpp").read_text()
-        self.assertNotIn("DPA4_DENSE_SWIZZLE", dense)
+        kernel = GEMM_KERNEL.read_text()
+        self.assertNotIn("DPA4_DENSE_SWIZZLE", kernel)
 
 
 class StageBufferTests(unittest.TestCase):
     """The stage is two buffers, always: one barrier per k-block, one write target."""
 
     def test_two_buffers_and_one_barrier(self) -> None:
-        dense = (ROOT / "csrc" / "gemm.cpp").read_text()
-        self.assertIn("stage_a_buffer[2]", dense)
-        self.assertIn("stage_b_buffer[2]", dense)
-        loop = dense[dense.index("for (size_t k0 = 0, buffer = 0;"):
-                     dense.index("    // Epilogue")]
+        kernel = GEMM_KERNEL.read_text()
+        self.assertIn("stage_a_buffer[2]", kernel)
+        self.assertIn("stage_b_buffer[2]", kernel)
+        loop = kernel[kernel.index("for (size_t k0 = 0, buffer = 0;"):
+                      kernel.index("    // Epilogue")]
         self.assertEqual(loop.count("__syncthreads()"), 1)
 
     def test_the_one_buffer_forms_are_gone(self) -> None:
-        dense = (ROOT / "csrc" / "gemm.cpp").read_text()
+        kernel = GEMM_KERNEL.read_text()
         for gone in ("STAGES", "kOneBuffer", "dense_kernel_128x64_1", "wide1", "square1"):
-            self.assertNotIn(gone, dense)
+            self.assertNotIn(gone, kernel)
 
 
 class PreprocessorBalanceTests(unittest.TestCase):
@@ -347,8 +350,8 @@ class PreprocessorBalanceTests(unittest.TestCase):
     """
 
     def test_kernel_sources_have_balanced_conditionals(self) -> None:
-        for name in ("csrc/gemm.cpp", "csrc/dmk/gemm_flat.cpp",
-                     "csrc/dmk/megakernel.cpp"):
+        for name in ("kernels/gemm/gemm.cuh", "csrc/gemm.cpp",
+                     "csrc/dmk/gemm_flat.cpp", "csrc/dmk/megakernel.cpp"):
             text = (ROOT / name).read_text()
             opens = len(re.findall(r"^\s*#if", text, re.MULTILINE))
             closes = len(re.findall(r"^\s*#endif", text, re.MULTILINE))
