@@ -83,31 +83,34 @@ build/kernel_registry.inc  setup.py 扫 kernels/ 生成的 kernel 清单（X-mac
 `build/kernel_registry.inc`，`bindings.h` 用 X-macro 把这份清单展开成声明和调用。所以加一个
 算子只需在 `kernels/` 下放一个目录。
 
-**构建不再跑 hipify**。torch 的 `CUDAExtension` 会在 HIP 环境下对每个扩展跑一遍
-`hipify_python.hipify`，而且（`is_pytorch_extension=True`）把结果写回**源文件旁边**
-（`include/dmk/gemm_flat_hip.h`）。这棵树本来就是 HIP 原生的，那一步只是留下副本、让编译器的
-报错指向副本。`setup.py` 的 `_disable_hipify()` 把它换成一个返回空映射的 passthrough——调用点本身
-是 `if s_abs in hipify_result else s_abs`，空映射就是「照原样编」。
+**构建会跑 hipify，`_hip` 副本是正常的**。torch 的 `CUDAExtension` 在 HIP 环境下对每个扩展跑
+一遍 `hipify_python.hipify`，而且（`is_pytorch_extension=True`）把结果写回**源文件旁边**、名字加
+`_hip` 后缀。所以报错里出现 `include/dmk/gemm_flat_hip.h` 不要去找这个文件：它是上次构建生成的，
+`python3 tools/clean_build.py` 会清掉，下次构建再生成。
 
-它只对**内容真的变了**的文件写副本。对当前这棵树实测（把 `include/` 拷到临时目录、按扩展的方式
-跑一遍 `hipify_python.hipify`）：
+它只对**内容真的变了**的文件写副本。对当前这棵树实测（把 `include/` 拷到临时目录、按扩展的方式跑
+一遍）：
 
 | 文件 | 结果 |
 |---|---|
 | `ops.h`、`checks.h`、`ops/**`、`dmk/state.h`、`dmk/controller.h` | `[skipped, no changes]`，不生成副本 |
 | `dmk/dmk.h`、`dmk/megakernel.h`、`dmk/gemm_flat.h`、`bindings.h` | 生成 `_hip.h` |
 
-被改的三类内容：torch 的 CUDA 拼写换成 HIP 拼写（`<ATen/cuda/CUDAContext.h>` →
+被改的内容有三类：torch 的 CUDA 拼写换成 HIP 拼写（`<ATen/cuda/CUDAContext.h>` →
 `<ATen/hip/HIPContext.h>`、`at::cuda::OptionalCUDAGuard` →
-`at::hip::OptionalHIPGuardMasqueradingAsCUDA`）、`#include "x.h"` 改指 `x_hip.h`、以及给含 device
-代码的文件补 `#include "hip/hip_runtime.h"` 和一行生成标记。副本必须与原文同目录（相对 include 才能
-解析）且加 `_hip` 后缀（不覆盖原文），所以「内容变了」就等于「多一个文件」。
+`at::hip::OptionalHIPGuardMasqueradingAsCUDA`）、`#include "x.h"` 改指 `x_hip.h`、给含 device 代码
+的文件补 `#include "hip/hip_runtime.h"` 和一行生成标记。
+
+副本与原文**同名不同文**，所以同一份头会以两个文件名各编一次。这正是下面两条规则存在的原因。
 
 **头文件之间不能有循环 include**。`launch.h` 曾经和 `megakernel.h` 互相包含，现在它整个
-并进了 `megakernel.h`（两个消费者都 include 那个头）。原因不是洁癖：hipify 会把每个头复制成
-`<name>_hip.h` 放在源文件旁边，循环只靠「同一个文件名」的 `#pragma once` 才成立，一旦
-`megakernel.h` 以 `megakernel_hip.h` 的身份被编译，两份副本就不再共享守卫，定义会晚到，
-报 `use of undeclared identifier 'launch_kernel'`。
+并进了 `megakernel.h`（两个消费者都 include 那个头）。原因不是洁癖：上面那些 `_hip` 副本让同一个
+头以两个文件名出现，而 `#pragma once` 是按文件名生效的，循环一旦跨在这两份副本之间就不再闭合，
+定义会晚到，报 `use of undeclared identifier 'launch_kernel'`。
+
+**同一个翻译单元里不能有重复定义**。整个框架（`dmk/**` + `bindings.h`）现在编进同一个
+`build/extension.cpp`，而两个匿名 namespace 在同一个 TU 里是同一个 namespace——所以一个只该有一份的
+helper（`tileable`）在两个头里各定义一次，就是 `redefinition of 'tileable'`。
 
 include 路径顺序是固定的，不能调换：patched DTK 头 → CUDA 拼写转发头 → `include/` → `build/`。
 

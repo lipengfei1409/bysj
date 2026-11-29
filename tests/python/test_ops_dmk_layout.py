@@ -365,23 +365,6 @@ class SingleTranslationUnitTests(unittest.TestCase):
         self.assertEqual(holders, ["megakernel.h"])
 
 
-class HipifyDisabledTests(unittest.TestCase):
-    """The build must not hipify: this tree is HIP already.
-
-    torch's `CUDAExtension` hipifies every HIP build and writes `<name>_hip.h`
-    copies next to the sources.  Nothing here needs rewriting, and the copies are
-    what the compiler ends up reporting errors against.
-    """
-
-    def test_the_build_turns_hipify_off(self) -> None:
-        setup_py = (ROOT / "setup.py").read_text()
-        self.assertIn("def _disable_hipify()", setup_py)
-        self.assertIn("hipify_python.hipify = lambda *args, **kwargs: {}", setup_py)
-        # and it is applied before the compiler runs
-        build = setup_py.split("class QuietBuildExt", 1)[1]
-        self.assertIn("_disable_hipify()", build.split("BUILD_LOG", 1)[0])
-
-
 class NoCudaSyntaxTests(unittest.TestCase):
     """The tree is HIP-native, so torch's hipify step has nothing to rewrite.
 
