@@ -41,6 +41,8 @@ all: check $(OBJ)
 check:
 	@test -n "$(TORCH_INC)" || { echo "error: $(PYTHON) cannot import torch -- activate the environment that has torch" >&2; exit 1; }
 	@test -n "$(PY_INC)"    || { echo "error: cannot find the python include dir via sysconfig" >&2; exit 1; }
+	@$(PYTHON) -c "import torch,sys; sys.exit(0 if torch.version.hip else 1)" \
+	  || { echo "error: this python's torch is not a HIP build (torch.version.hip is None), so its ATen headers are CUDA's -- activate the DTK python environment" >&2; exit 1; }
 
 %.o: %.cpp
 	$(HIPCC) $(HIPFLAGS) $(CXXFLAGS) -c $< -o $@

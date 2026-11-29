@@ -26,10 +26,10 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 OUT = ROOT / "build" / "hip-compat"
 
-#: CUDA spelling -> the HIP header it should resolve to.
+#: CUDA spelling -> the HIP header it should resolve to, most preferred first.
 SHIMS = {
-    "cuda_runtime_api.h": "hip/hip_runtime_api.h",
-    "cuda_runtime.h": "hip/hip_runtime.h",
+    "cuda_runtime_api.h": ("hip/hip_runtime_api.h", "hip/hip_runtime.h"),
+    "cuda_runtime.h": ("hip/hip_runtime.h", "hip/hip_runtime_api.h"),
 }
 
 
@@ -53,11 +53,26 @@ def main() -> int:
         print("")
         return 0
 
-    missing = {
-        name: target
-        for name, target in SHIMS.items()
-        if not any((root / name).is_file() for root in roots)
-    }
+    def resolve(candidates: tuple[str, ...]) -> str:
+        """The first candidate the install actually ships, or ""."""
+        for candidate in candidates:
+            if any((root / candidate).is_file() for root in roots):
+                return candidate
+        return ""
+
+    missing: dict[str, str] = {}
+    for name, candidates in SHIMS.items():
+        if any((root / name).is_file() for root in roots):
+            continue  # the install has the CUDA spelling itself
+        target = resolve(candidates)
+        if not target:
+            # A forwarder to a header that is not there turns a clear "no
+            # toolchain" failure into a confusing one two includes deeper.
+            print(f"note: no HIP runtime header under "
+                  f"{', '.join(str(r) for r in roots)}; not forwarding {name}",
+                  file=sys.stderr)
+            continue
+        missing[name] = target
     # No early return on `not missing`: a shim written for an earlier toolchain
     # has to be removed on this run, or it keeps shadowing the real header.
     OUT.mkdir(parents=True, exist_ok=True)
