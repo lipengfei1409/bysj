@@ -122,10 +122,16 @@ struct DenseGemm {
 //: in means either a DTK loader that takes a swizzle mode or hand-rolled `ds_read`
 //: fragment packing; padding keeps the layout the loader understands and only changes the
 //: stride, so it cannot be silently wrong.
-template <int MT, int NT>
+template <int MT, int NT, int STAGES = 2>
 struct Tile {
     static constexpr int mt = MT;
     static constexpr int nt = NT;
+    //: LDS stage buffers.  Two make the k loop cost one barrier per block and let the
+    //: next block's writes land while this one is read; one halves the LDS, which is what
+    //: a fourth block per CU needs, at the price of a second barrier.  The vendor kernel
+    //: for this shape (`MT128x64x16_..._BL1_DRB16`) makes the same trade the other way --
+    //: one LDS buffer, deep register buffering -- so both sides deserve a number.
+    static constexpr int stages = STAGES;
     static constexpr int rows_per_wave = MT / kWaves;
     static constexpr int row_halves = rows_per_wave / 16;
     static constexpr int groups = NT / 16;
@@ -148,7 +154,8 @@ struct Tile {
     static constexpr int regs_a = (slots_a + kThreads - 1) / kThreads;
     static constexpr int regs_b = (slots_b + kThreads - 1) / kThreads;
 
-    static constexpr int lds_bytes = (2 * stage_a + 2 * stage_b + stage_c) * 4;
+    static constexpr int lds_bytes =
+        (stages * stage_a + stages * stage_b + stage_c) * 4;
 
     static_assert(kWaves * rows_per_wave == MT, "the waves must cover the tile rows");
     static_assert(rows_per_wave % 16 == 0, "a wave owns whole 16-row fragments");
@@ -254,8 +261,8 @@ __device__ __forceinline__ void dense_body(const DenseGemm& g) {
     // an iteration needs two barriers (wrote-then-read, read-then-overwrite); with two, a
     // single barrier orders both, and the global reads for k+1 sit in registers while the
     // mma of k runs.
-    __shared__ float stage_a_buffer[2][G::stage_a];
-    __shared__ float stage_b_buffer[2][G::stage_b];
+    __shared__ float stage_a_buffer[G::stages][G::stage_a];
+    __shared__ float stage_b_buffer[G::stages][G::stage_b];
     __shared__ float stage_c_buffer[G::stage_c];
 
     const int wave = static_cast<int>(threadIdx.x / config::kWaveSize);
@@ -307,10 +314,14 @@ __device__ __forceinline__ void dense_body(const DenseGemm& g) {
     store_block<G>(stage_a_buffer[0], stage_b_buffer[0], regs_a, regs_b);
     __syncthreads();
 
-    for (size_t k0 = 0, buffer = 0; k0 < k_total; k0 += kStageK, buffer ^= 1) {
+    constexpr bool kSimpleStage = G::stages == 1;
+    for (size_t k0 = 0, buffer = 0; k0 < k_total; k0 += kStageK,
+                buffer = kSimpleStage ? 0 : (buffer ^ 1)) {
         const size_t next = k0 + kStageK;
         // Issue the next block's global reads now: their latency overlaps the mma below
-        // instead of being paid at the top of the next iteration.
+        // instead of being paid at the top of the next iteration.  With one buffer those
+        // reads cannot land until this buffer is free, so they are stored after the
+        // compute and a second barrier publishes them.
         if (next < k_total) load_block<G>(regs_a, regs_b, g, m0, n0, next);
 
         const float* a_stage = stage_a_buffer[buffer];
@@ -352,13 +363,23 @@ __device__ __forceinline__ void dense_body(const DenseGemm& g) {
             }
         }
 
-        // One barrier: every thread has finished reading this buffer *and* finished
-        // writing the other one, which is what the next iteration reads.
-        if (next < k_total) {
-            store_block<G>(stage_a_buffer[buffer ^ 1], stage_b_buffer[buffer ^ 1],
-                           regs_a, regs_b);
+        if (kSimpleStage) {
+            // Read-then-overwrite needs the readers finished first, then the writes
+            // published before the next iteration reads them.
+            __syncthreads();
+            if (next < k_total) {
+                store_block<G>(stage_a_buffer[0], stage_b_buffer[0], regs_a, regs_b);
+                __syncthreads();
+            }
+        } else {
+            // One barrier: every thread has finished reading this buffer *and* finished
+            // writing the other one, which is what the next iteration reads.
+            if (next < k_total) {
+                store_block<G>(stage_a_buffer[buffer ^ 1],
+                               stage_b_buffer[buffer ^ 1], regs_a, regs_b);
+            }
+            __syncthreads();
         }
-        __syncthreads();
     }
 
     // Epilogue through LDS: the accumulator lives in registers and the copy out is a plain
@@ -410,8 +431,14 @@ using TileSquare = Tile<64, 64>;
 //: to sixteen fragments per wave.  Sixteen fragments with a spare set is 128 registers
 //: before fragments and addresses, so this tile only exists when the in-place update
 //: works -- which `DPA4_DENSE_INPLACE=1` plus the accuracy tests answer.
+//: One LDS buffer: half the staging footprint, at the price of a second barrier.  This is
+//: how the vendor kernel is shaped (`MT128x64x16_..._BL1`), and it is what a fourth block
+//: per CU needs -- 128x64 drops from 20.2 to 12.1 KiB.
+using TileWide1 = Tile<128, 64, 1>;
+using TileSquare1 = Tile<64, 64, 1>;
 #if DPA4_DENSE_INPLACE
 using TileWider = Tile<128, 128>;
+using TileWider1 = Tile<128, 128, 1>;
 #endif
 
 __global__ void __launch_bounds__(kThreads)
@@ -424,10 +451,25 @@ dense_kernel_square(const DenseGemm g) {
     dense_body<TileSquare>(g);
 }
 
+__global__ void __launch_bounds__(kThreads)
+dense_kernel_wide1(const DenseGemm g) {
+    dense_body<TileWide1>(g);
+}
+
+__global__ void __launch_bounds__(kThreads)
+dense_kernel_square1(const DenseGemm g) {
+    dense_body<TileSquare1>(g);
+}
+
 #if DPA4_DENSE_INPLACE
 __global__ void __launch_bounds__(kThreads)
 dense_kernel_wider(const DenseGemm g) {
     dense_body<TileWider>(g);
+}
+
+__global__ void __launch_bounds__(kThreads)
+dense_kernel_wider1(const DenseGemm g) {
+    dense_body<TileWider1>(g);
 }
 #endif
 
@@ -442,9 +484,15 @@ const void* const kWideSymbol =
     reinterpret_cast<const void*>(&dense_gemm::dense_kernel_wide);
 const void* const kSquareSymbol =
     reinterpret_cast<const void*>(&dense_gemm::dense_kernel_square);
+const void* const kWide1Symbol =
+    reinterpret_cast<const void*>(&dense_gemm::dense_kernel_wide1);
+const void* const kSquare1Symbol =
+    reinterpret_cast<const void*>(&dense_gemm::dense_kernel_square1);
 #if DPA4_DENSE_INPLACE
 const void* const kWiderSymbol =
     reinterpret_cast<const void*>(&dense_gemm::dense_kernel_wider);
+const void* const kWider1Symbol =
+    reinterpret_cast<const void*>(&dense_gemm::dense_kernel_wider1);
 #endif
 
 //: Which tile to use for this shape.
@@ -453,16 +501,26 @@ const void* const kWiderSymbol =
 //: grid; at 512^3 the wide tile leaves 32 blocks against 120 CUs, so the square one wins
 //: despite doing more traffic per FLOP.
 //: `DPA4_DENSE_TILE=square|wide|wider` forces one geometry; otherwise the choice below.
+//: `1|2|3` are the two-buffer tiles, `4|5|6` the one-buffer ones.
 int forced_tile() {
     const char* value = std::getenv("DPA4_DENSE_TILE");
     if (value == nullptr) return 0;
     const std::string name(value);
     if (name == "square") return 1;
     if (name == "wide") return 2;
+    if (name == "square1") return 4;
+    if (name == "wide1") return 5;
 #if DPA4_DENSE_INPLACE
     if (name == "wider") return 3;
+    if (name == "wider1") return 6;
 #endif
     return 0;
+}
+
+//: `DPA4_DENSE_STAGES=1` prefers the one-buffer variant of whichever tile is chosen.
+int prefer_single_stage() {
+    const char* value = std::getenv("DPA4_DENSE_STAGES");
+    return value != nullptr && std::string(value) == "1" ? 1 : 0;
 }
 
 bool prefer_wide(int64_t m, int64_t n) {
@@ -511,18 +569,24 @@ Tensor gemm_dense_hip(Tensor matrix_a, Tensor matrix_b) {
     ops::tensor::from_torch(c_handle, g.c);
     TORCH_CHECK(g.valid(), "the dense GEMM operands are not consistent");
 
-    // 1 = square, 2 = wide, 3 = wider
+    // 1 = square, 2 = wide, 3 = wider (two buffers); +3 for the one-buffer variants
     int choice = forced_tile();
-    if (choice == 0) choice = prefer_wide(m, n) ? 2 : 1;
+    const int single_stage = prefer_single_stage();
+    if (choice == 0) {
+        choice = prefer_wide(m, n) ? 2 : 1;
+        if (single_stage) choice += 3;
+    }
 #if !DPA4_DENSE_INPLACE
     if (choice == 3) choice = 2;
+    if (choice == 6) choice = 5;
 #endif
-    const int tile_m = choice == 1   ? dense_gemm::TileSquare::mt
-                       : choice == 3 ? dense_gemm::TileWider::mt
-                                     : dense_gemm::TileWide::mt;
-    const int tile_n = choice == 1   ? dense_gemm::TileSquare::nt
-                       : choice == 3 ? dense_gemm::TileWider::nt
-                                     : dense_gemm::TileWide::nt;
+    const int base = choice > 3 ? choice - 3 : choice;
+    const int tile_m = base == 1   ? dense_gemm::TileSquare::mt
+                       : base == 3 ? dense_gemm::TileWider::mt
+                                   : dense_gemm::TileWide::mt;
+    const int tile_n = base == 1   ? dense_gemm::TileSquare::nt
+                       : base == 3 ? dense_gemm::TileWider::nt
+                                   : dense_gemm::TileWide::nt;
     const dim3 grid(static_cast<unsigned>((n + tile_n - 1) / tile_n),
                     static_cast<unsigned>((m + tile_m - 1) / tile_m));
 
@@ -530,17 +594,21 @@ Tensor gemm_dense_hip(Tensor matrix_a, Tensor matrix_b) {
     // profiler would show first, available without one.
     if (std::getenv("DPA4_DEBUG_GEMM") != nullptr) {
         const void* symbol = choice == 1 ? kSquareSymbol
+                             : choice == 2 ? kWideSymbol
                              : choice == 3 ? kWiderSymbol
-                                           : kWideSymbol;
+                             : choice == 4 ? kSquare1Symbol
+                             : choice == 5 ? kWide1Symbol
+                                           : kWider1Symbol;
         hipFuncAttributes attributes{};
         if (hipFuncGetAttributes(&attributes, symbol) == hipSuccess) {
             std::printf(
                 "dense gemm: tile=%dx%d regs=%d static_lds=%zu B threads=%d "
-                "grid=(%u,%u) kKT=%d kStageK=%d inplace=%d swizzle=%d\n",
+                "grid=(%u,%u) kKT=%d kStageK=%d stages=%d inplace=%d swizzle=%d\n",
                 tile_m, tile_n, attributes.numRegs,
                 static_cast<size_t>(attributes.sharedSizeBytes), dense_gemm::kThreads,
                 grid.x, grid.y, dense_gemm::kKT, dense_gemm::kStageK,
-                DPA4_DENSE_INPLACE, DPA4_DENSE_SWIZZLE);
+                (choice > 3 || base == 0) ? 1 : 2, DPA4_DENSE_INPLACE,
+                DPA4_DENSE_SWIZZLE);
             std::fflush(stdout);
         }
     }
@@ -551,11 +619,22 @@ Tensor gemm_dense_hip(Tensor matrix_a, Tensor matrix_b) {
         case 1:
             dense_gemm::dense_kernel_square<<<grid, threads, 0, stream>>>(g);
             break;
-#if DPA4_DENSE_INPLACE
         case 3:
+#if DPA4_DENSE_INPLACE
             dense_gemm::dense_kernel_wider<<<grid, threads, 0, stream>>>(g);
-            break;
 #endif
+            break;
+        case 4:
+            dense_gemm::dense_kernel_square1<<<grid, threads, 0, stream>>>(g);
+            break;
+        case 5:
+            dense_gemm::dense_kernel_wide1<<<grid, threads, 0, stream>>>(g);
+            break;
+        case 6:
+#if DPA4_DENSE_INPLACE
+            dense_gemm::dense_kernel_wider1<<<grid, threads, 0, stream>>>(g);
+#endif
+            break;
         default:
             dense_gemm::dense_kernel_wide<<<grid, threads, 0, stream>>>(g);
             break;
