@@ -377,7 +377,14 @@ def main(argv: list[str] | None = None) -> int:
         # unset); DPA4's contract is strict fp32, which is the ieee variant.
         # Re-time the best-known config under ieee: whatever it delivers is
         # the number a contract-legal Triton GEMM would actually get.
-        best_cfg = (128, 128, 32, 4, 3, False, 1)
+        # Without --sweep the fallback is the MEASURED champion
+        # (64x64x32 w4 s2, GROUP_M=2 -- the model-shape sweep's top row),
+        # not the naive default: stage 9 and --dump-ir must validate what
+        # we would actually adopt.  A shape it cannot evenly tile falls
+        # back to the masked naive config.
+        best_cfg = (64, 64, 32, 4, 2, True, 2)
+        if (m % best_cfg[0]) or (n % best_cfg[1]) or (k % best_cfg[2]):
+            best_cfg = (128, 128, 32, 4, 3, False, 1)
         if args.sweep and rows:
             best = max(rows)
             best_cfg = (best[2], best[3], best[4], best[5], best[6], best[7], best[8])
