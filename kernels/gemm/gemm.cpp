@@ -594,10 +594,14 @@ inline void launch(const DenseGemm& g, hipStream_t stream = 0) {
             tile = 128;
         }
     }
-    int waves = 8;
+    // Wave shape by K depth, from the 2026-11-30 preset matrix: deep K keeps
+    // 8 waves (0.491x vs 0.464x at K=384), shallow K prefers 4 waves with the
+    // halved load ratio (0.435 vs 0.361 at K=192; 0.372 vs 0.217 and 0.275 vs
+    // 0.148 on the 3000-row shapes).  The environment overrides the rule.
+    int waves = g.k >= 384 ? 8 : 4;
     if (const char* env = std::getenv("DPA4_DENSE_WAVES")) {
         const int parsed = std::atoi(env);
-        if ((parsed == 2 || parsed == 4) && tile == 64) {
+        if ((parsed == 2 || parsed == 4 || parsed == 8) && tile == 64) {
             waves = parsed;
         }
     }
