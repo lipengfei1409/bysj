@@ -17,9 +17,10 @@ Stages, each independent, each with a printed verdict:
      was never inspected -- its lowering can differ from the small
      correctness kernels
   7  tl.dot GEMM vs rocBLAS timing (the rocBLAS-parity question); --sweep
-     walks the standard tile/warp/stage configs, masks on and off, then
-     re-times the winner under input_precision="ieee" -- the fp32-strict
-     path, since the default timing may ride tf32 matrix ops
+     walks tile/warp/stage configs, masks on and off, GROUP_M L2
+     rasterization (the grouped pid swizzle), then re-times the winner
+     under input_precision="ieee" -- the fp32-strict path, since the
+     default timing may ride tf32 matrix ops
   8  VALU FFMA chain rate: what a pure FMA-chain kernel sustains -- a
      lower bound on the no-mfma ceiling, and a self-check: if the gemm
      outruns it, the chain kernel (not the machine) is the bottleneck
@@ -128,9 +129,21 @@ def main(argv: list[str] | None = None) -> int:
     def _dot_kernel(a_ptr, b_ptr, c_ptr, M, N, K,
                     sam, sak, sbk, sbn, scm, scn,
                     BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
-                    USE_IEEE: tl.constexpr, EVEN: tl.constexpr):
-        pid_m = tl.program_id(0)
-        pid_n = tl.program_id(1)
+                    USE_IEEE: tl.constexpr, EVEN: tl.constexpr,
+                    GROUP_M: tl.constexpr):
+        # 1-D launch with grouped rasterization (the tutorial's GROUP_M
+        # trick): a group runs GROUP_M m-tiles across all n-tiles, so the
+        # concurrent CTAs share B panels in L2 instead of one wave sweeping
+        # a single n strip.  GROUP_M=1 degenerates to plain n-fastest order.
+        pid = tl.program_id(0)
+        num_pid_m = tl.cdiv(M, BM)
+        num_pid_n = tl.cdiv(N, BN)
+        num_pid_in_group = GROUP_M * num_pid_n
+        group_id = pid // num_pid_in_group
+        first_pid_m = group_id * GROUP_M
+        group_size_m = min(num_pid_m - first_pid_m, GROUP_M)
+        pid_m = first_pid_m + ((pid % num_pid_in_group) % group_size_m)
+        pid_n = (pid % num_pid_in_group) // group_size_m
         rm = pid_m * BM + tl.arange(0, BM)
         rn = pid_n * BN + tl.arange(0, BN)
         rk = tl.arange(0, BK)
@@ -161,12 +174,13 @@ def main(argv: list[str] | None = None) -> int:
         b = torch.randn(k, n, device="cuda", dtype=dtype)
         c = torch.empty(m, n, device="cuda", dtype=torch.float32)
         bm, bn, bk = (128, 128, 32) if max(m, n, k) > 512 else (64, 64, 32)
-        grid = ((m + bm - 1) // bm, (n + bn - 1) // bn)
+        grid = (((m + bm - 1) // bm) * ((n + bn - 1) // bn),)
         for _ in range(iters):
             _dot_kernel[grid](a, b, c, m, n, k,
                               a.stride(0), a.stride(1), b.stride(0), b.stride(1),
                               c.stride(0), c.stride(1),
-                              BM=bm, BN=bn, BK=bk, USE_IEEE=use_ieee, EVEN=False)
+                              BM=bm, BN=bn, BK=bk, USE_IEEE=use_ieee, EVEN=False,
+                              GROUP_M=1)
         torch.cuda.synchronize()
         return a, b, c
 
@@ -254,10 +268,10 @@ def main(argv: list[str] | None = None) -> int:
 
         c = torch.empty(m, n, device="cuda")
 
-        def time_dot(bm, bn, bk, warps, stages, even, use_ieee=False):
-            grid = ((m + bm - 1) // bm, (n + bn - 1) // bn)
+        def time_dot(bm, bn, bk, warps, stages, even, group_m=1, use_ieee=False):
+            grid = (((m + bm - 1) // bm) * ((n + bn - 1) // bn),)
             kwargs = dict(BM=bm, BN=bn, BK=bk, USE_IEEE=use_ieee, EVEN=even,
-                          num_warps=warps, num_stages=stages)
+                          GROUP_M=group_m, num_warps=warps, num_stages=stages)
 
             def launch():
                 _dot_kernel[grid](a, b, c, m, n, k,
@@ -274,8 +288,10 @@ def main(argv: list[str] | None = None) -> int:
             end.synchronize()
             return start.elapsed_time(end) / args.iterations
 
-        # the recorded baseline: boundary masks on, default warps and stages
-        triton_ms = time_dot(128, 128, 32, 4, 3, False)
+        # the recorded baseline: boundary masks on, default warps and stages;
+        # rasterization is now 1-D n-fastest (GROUP_M=1) -- the old 2-D grid
+        # was m-fastest, so this number may move a little against the record
+        triton_ms = time_dot(128, 128, 32, 4, 3, False, 1)
         gemm_tf = flops / (triton_ms * 1e9)
 
         print(f"\n[7 timing] {m}x{n}x{k}, {args.iterations} iterations")
@@ -287,63 +303,73 @@ def main(argv: list[str] | None = None) -> int:
                 f"{flops / (rocblas_ms * 1e9):.2f} TF")
 
         if args.sweep:
-            # (BM, BN, BK, num_warps, num_stages, even) -- the levers the naive
-            # baseline never touched: register pressure (64 accumulators per
-            # lane at 128x128/w4), the boundary-mask VALU tax, BK width, and
-            # the software-pipeline depth.
+            # (BM, BN, BK, num_warps, num_stages, even, GROUP_M) -- the levers
+            # the naive baseline never touched: register pressure (64
+            # accumulators per lane at 128x128/w4), the boundary-mask VALU
+            # tax, BK width, pipeline depth, and the L2 rasterization order.
             configs = [
-                (128, 128, 32, 4, 3, False),   # the recorded baseline, masks on
-                (128, 128, 32, 4, 3, True),
-                (128, 128, 32, 8, 3, True),
-                (128, 128, 64, 8, 3, True),
-                (128, 128, 32, 8, 4, True),
-                (128, 256, 64, 8, 3, True),
-                (128, 64, 64, 4, 4, True),
-                (64, 128, 64, 8, 3, True),
-                (64, 128, 64, 4, 4, True),
-                (64, 64, 64, 4, 4, True),
-                (64, 64, 32, 4, 3, True),
-                (64, 256, 64, 8, 4, True),
-                # around the first sweep's winner (64x64x32 w4 s3, 26.40 TF):
-                # warp split, pipeline depth, narrow tiles, narrow K-step
-                (64, 64, 32, 8, 3, True),
-                (64, 64, 32, 4, 4, True),
-                (64, 64, 32, 4, 2, True),
-                (64, 64, 16, 4, 3, True),
-                (32, 64, 32, 4, 3, True),
-                (64, 32, 32, 4, 3, True),
-                (128, 64, 32, 4, 3, True),
+                (128, 128, 32, 4, 3, False, 1),   # the old baseline, masks on
+                (128, 128, 32, 4, 3, True, 1),
+                (128, 128, 32, 8, 3, True, 1),
+                (128, 128, 64, 8, 3, True, 1),
+                (128, 128, 32, 8, 4, True, 1),
+                (128, 256, 64, 8, 3, True, 1),
+                (128, 64, 64, 4, 4, True, 1),
+                (64, 128, 64, 8, 3, True, 1),
+                (64, 128, 64, 4, 4, True, 1),
+                (64, 64, 64, 4, 4, True, 1),
+                (64, 64, 32, 4, 3, True, 1),
+                (64, 256, 64, 8, 4, True, 1),
+                (64, 64, 32, 8, 3, True, 1),
+                (64, 64, 32, 4, 4, True, 1),
+                (64, 64, 32, 4, 2, True, 1),
+                (64, 64, 16, 4, 3, True, 1),
+                (32, 64, 32, 4, 3, True, 1),
+                (64, 32, 32, 4, 3, True, 1),
+                (128, 64, 32, 4, 3, True, 1),
+                # GROUP_M rasterization on the champion and the runner-up:
+                (64, 64, 32, 4, 2, True, 2),
+                (64, 64, 32, 4, 2, True, 4),
+                (64, 64, 32, 4, 2, True, 8),
+                (64, 64, 32, 4, 3, True, 4),
+                (64, 64, 32, 4, 3, True, 8),
+                (128, 128, 32, 8, 3, True, 4),
+                (128, 128, 32, 8, 3, True, 8),
             ]
             rows = []
             print(f"\n[7 sweep] {m}x{n}x{k}")
-            for bm, bn, bk, warps, stages, even in configs:
+            for bm, bn, bk, warps, stages, even, group_m in configs:
                 if even and not (m % bm == 0 and n % bn == 0 and k % bk == 0):
-                    print(f"  {bm}x{bn}x{bk} w{warps} s{stages} even: skipped, shape not divisible")
+                    print(f"  {bm}x{bn}x{bk} w{warps} s{stages} g{group_m} even: "
+                          f"skipped, shape not divisible")
                     continue
                 try:
-                    ms = time_dot(bm, bn, bk, warps, stages, even)
+                    ms = time_dot(bm, bn, bk, warps, stages, even, group_m)
                 except Exception as error:
-                    print(f"  {bm}x{bn}x{bk} w{warps} s{stages} "
+                    print(f"  {bm}x{bn}x{bk} w{warps} s{stages} g{group_m} "
                           f"{'even' if even else 'mask'} failed: {type(error).__name__}")
                     continue
-                rows.append((flops / (ms * 1e9), ms, bm, bn, bk, warps, stages, even))
-            for tf, ms, bm, bn, bk, warps, stages, even in sorted(rows, reverse=True):
-                print(f"  {bm:3d}x{bn:3d}x{bk:2d} w{warps} s{stages} "
+                rows.append((flops / (ms * 1e9), ms, bm, bn, bk, warps, stages,
+                             even, group_m))
+            for tf, ms, bm, bn, bk, warps, stages, even, group_m in sorted(
+                    rows, reverse=True):
+                print(f"  {bm:3d}x{bn:3d}x{bk:2d} w{warps} s{stages} g{group_m} "
                       f"{'even' if even else 'mask'}: {ms:8.3f} ms  {tf:7.2f} TF")
             if rows:
                 best = max(rows)
-                print(f"  best {best[2]}x{best[3]}x{best[4]} w{best[5]} s{best[6]}: "
-                      f"{best[0]:.2f} TF ({best[0] / (flops / (rocblas_ms * 1e9)):.3f}x rocBLAS; "
+                print(f"  best {best[2]}x{best[3]}x{best[4]} w{best[5]} s{best[6]} "
+                      f"g{best[8]}: {best[0]:.2f} TF "
+                      f"({best[0] / (flops / (rocblas_ms * 1e9)):.3f}x rocBLAS; "
                       f"baseline was {gemm_tf:.2f} TF)")
 
         # The default timing path may ride tf32 matrix ops (input_precision
         # unset); DPA4's contract is strict fp32, which is the ieee variant.
         # Re-time the best-known config under ieee: whatever it delivers is
         # the number a contract-legal Triton GEMM would actually get.
-        best_cfg = (128, 128, 32, 4, 3, False)
+        best_cfg = (128, 128, 32, 4, 3, False, 1)
         if args.sweep and rows:
             best = max(rows)
-            best_cfg = (best[2], best[3], best[4], best[5], best[6], best[7])
+            best_cfg = (best[2], best[3], best[4], best[5], best[6], best[7], best[8])
         try:
             ieee_ms = time_dot(*best_cfg, use_ieee=True)
             print(f"  best config under ieee (fp32-strict): {ieee_ms:8.3f} ms  "
