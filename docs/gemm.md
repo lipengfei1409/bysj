@@ -197,3 +197,24 @@ DPA4_DEBUG_GEMM=1 python3 tools/compare_gemm.py --shape 144000x384x384 --iterati
 目标线：144000×384×384 从 0.495× 起步，0.85 到 0.95× 为现实上限；1.0× 需要
 Tensile 级的手调内层，预期收益折算后另立决策。eager 模型路径的稠密 GEMM 本来
 就是 rocBLAS，本核的兑现点在 megakernel/DMK 槽位段与 fused addend 形态。
+
+## 8. 对照《CUDA 矩阵乘法终极优化指南》的阶梯
+
+MegEngine 的 SGEMM 指南（zhihu p/410278370）给出六级阶梯，逐级对照本核：
+
+| 指南阶段 | 本核状态 |
+| --- | --- |
+| 每线程 4×4 微 tile + SMEM | 对应每波 4 个 m16n16 fragment（矩阵单元版微 tile），从第一版就有 |
+| 128×128 分块 + 占用调优（block 256 线程、≤128 regs、SMEM ≤32K、16 warps） | 128×128 tile 已实现：w8 4×2 网格、约 110 regs、28.7 KB、16 波/CU，与指南建议的资源分配一致 |
+| LDS.128 向量化 SMEM 读 + A 转置进 SMEM | staging 写是 float4；fragment 读走 du_load_matrix_sync，向量化宽度未验证。待做：`gemm_isa.py --dump` 数 ds_read_b64 与 b32 的比例，偏低则 A stage 转置是一条新杠杆 |
+| 双缓冲预取（global→reg→smem ping-pong + fragment 双缓冲 + micro-benchmark 探延迟） | 全部实现：stage 双缓冲、regs 预取、set 0/1、配对流水线。micro-benchmark（量 LDS 与 global 的实际拍数）未做，流水深度决策还靠假设 |
+| 成绩线 | 指南 80% → 97.5% cublas；本核 0.49 到 0.65× rocBLAS |
+| LDGSTS（cp.async） | CDNA1 无 async copy，寄存器中转是本架构的正确做法，未漏 |
+| SASS 调优（maxas：寄存器 bank 排布 + reuse cache） | CDNA 无成熟汇编器；mfma 的操作数 vgpr bank 排布是真实调优点，DUMMA 手册可查，列为极限手段 |
+
+差距定位：指南 1 到 4 阶段的手段在本核全部落地，其成绩线是 97.5% cublas，本核只有
+0.49 到 0.65×。两个解释：一是指南的核是 SIMT FFMA（每线程微 tile 的 FMA 链），本核
+用矩阵单元，同步的 LDS fragment 装载（每 mma 摊 1.25 或 0.75 次）是 mfma 形态特有的
+税；二是指南第 4 阶段最后的 prefetch 结构（128×128 加双缓冲）在本核尚未实测。动作
+按序：先跑 128×128 的 preset 与 gemm_isa 的 ds_read 宽度检查，再决定是否做 A stage
+转置。
