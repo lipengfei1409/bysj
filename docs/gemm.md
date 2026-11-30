@@ -35,6 +35,22 @@ fragment（DUMMA）。四个实例同时编译，运行时按环境变量选择�
 
 2048×2048×2048（rocBLAS 13.1 到 13.7 TF，旧 pod）：
 
+### 本盒（K500SM_AI）重锚，2026-11-30，20 次均值
+
+| 形状 | rocBLAS TF（旧盒） | dense TF（旧盒） | 比值 | 旧盒比值 |
+| --- | ---: | ---: | ---: | ---: |
+| slot-rows-384 | 28.27（15.28） | 12.89（7.56） | 0.456× | 0.491× |
+| slot-rows-192 | 19.56（11.61） | 8.78 | 0.449× | 0.435× |
+| node-mix-384 | 15.58（7.94） | 4.29 | 0.275× | 0.372× |
+| node-mix-576 | 7.72（4.10） | 2.15 | 0.278× | 0.275× |
+
+判读：机器整体 ~1.8×；dense 绝对值 1.6–1.7×，跟机器走但增幅略输 rocBLAS。三条动作含义：
+一是主形状 0.456×（构建版本以 `DPA4_DEBUG_GEMM` 的 `pad=` 打印为准，APAD A/B 要背靠背补）；
+二是 w8/w4 分派在新盒需复核一次（env 覆盖即可，不重编）；三是 **3000 行族掉到 0.275×**——
+更多 CU 的机器上 144 块的 grid 更吃不饱，§5.2 #3 的 split-K 优先级上调。附带坑：本盒首轮
+hipprof 的内层命令报 `ModuleNotFoundError: dmk`（未装），且旧版 hipprof.py 把陈年 pmc 文件
+当本轮数据打表——两个都已在 §6 修正；本轮贴出的 conf 9.28% 那张表是旧文件产物，弃用。
+
 | 配置 | 比值 | TFLOP/s | regs | 结论 |
 | --- | ---: | ---: | ---: | --- |
 | (KT=8, WAVES=8) 交错版基线 | 0.643× | 8.81 | 57 | 记录基线 |
@@ -188,10 +204,14 @@ K=384 的 split-K（块数已够）。
 ```bash
 python3 tools/hipprof.py -- python3 tools/compare_gemm.py --preset dpa4 --iterations 5
 python3 tools/hipprof.py --pmc --kernel-name dense_kernel -- \
-  python3 -m dmk.scripts.bench_gemm dense --shape 144000x384x384 --iterations 5
+  python3 tools/compare_gemm.py --shape 144000x384x384 --iterations 5
 python3 tools/hipprof.py --pmc --json /tmp/dense_pmc.json -- \
   python3 tools/compare_gemm.py --shape 144000x384x384 --iterations 5
 ```
+
+（`dmk.scripts.bench_gemm` 的旧形式在当前盒上报 `ModuleNotFoundError: dmk`——那个包没装；内层命令一律用
+`tools/compare_gemm.py`，同参数同形状。2026-11-30 另修 hipprof.py 一个坑：被测命令秒挂、无新
+pmc 产物时，旧版会把目录里陈年 `pmc_results_*.txt` 当本轮数据打表——现在明确拒绝并点名旧文件。）
 
 hipprof --pmc 的逐 kernel 指标（手册表 2.1/2.2）与判读：
 

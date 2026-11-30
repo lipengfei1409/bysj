@@ -292,7 +292,19 @@ def main(argv: list[str]) -> int:
     after = set(glob.glob("pmc_results_*.txt"))
     if args.output_dir:
         after |= set(glob.glob(os.path.join(args.output_dir, "pmc_results_*.txt")))
-    new_files = sorted(after - before) or sorted(after)
+    new_files = sorted(after - before)
+    if not new_files:
+        # No file this run produced: the launch command died before reaching
+        # the DCU (a missing module, a bad path) and hipprof could not merge
+        # PMC data.  Parsing the stale files left in the tree by earlier runs
+        # would print *their* numbers as if they were this run's -- the exact
+        # trap this guard closes.
+        print("no new pmc_results file from this run -- the launch command "
+              "never reached the DCU, or hipprof failed to merge the counters.")
+        if after:
+            print(f"refusing to parse {len(after)} stale file(s) from earlier runs: "
+                  + ", ".join(os.path.basename(p) for p in sorted(after)))
+        return 2
 
     records: list[dict] = []
     for path in new_files:
