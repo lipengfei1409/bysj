@@ -401,12 +401,20 @@ __device__ __forceinline__ void dense_body(const DenseGemm& g) {
 //: accumulators per wave -- 0.5 LDS fragment loads per mma instead of 1.25, at
 //: the cost of roughly triple the registers).  `DPA4_DENSE_WAVES` picks at
 //: launch time, so one build runs both sides of the experiment.
-__global__ void __launch_bounds__(Tile<128, 64, DPA4_DENSE_KT, 8>::threads)
+//:
+//: The block sizes live in namespace-scope constants: `__launch_bounds__` and
+//: `hipLaunchKernelGGL` both split their arguments on commas, so a
+//: `Tile<...>::threads` template argument written inline would break parsing
+//: (the second DCU build caught exactly that).
+constexpr int kThreadsW8 = Tile<128, 64, DPA4_DENSE_KT, 8>::threads;
+constexpr int kThreadsW2 = Tile<128, 64, DPA4_DENSE_KT, 2>::threads;
+
+__global__ void __launch_bounds__(kThreadsW8)
 dense_kernel_128x64_w8(const DenseGemm g) {
     dense_body<Tile<128, 64, DPA4_DENSE_KT, 8>>(g);
 }
 
-__global__ void __launch_bounds__(Tile<128, 64, DPA4_DENSE_KT, 2>::threads)
+__global__ void __launch_bounds__(kThreadsW2)
 dense_kernel_128x64_w2(const DenseGemm g) {
     dense_body<Tile<128, 64, DPA4_DENSE_KT, 2>>(g);
 }
@@ -443,11 +451,9 @@ inline void launch(const DenseGemm& g, hipStream_t stream = 0) {
         }
     }
     if (waves == 2) {
-        hipLaunchKernelGGL(dense_kernel_128x64_w2, grid,
-                           Tile<128, 64, KT, 2>::threads, 0, stream, g);
+        hipLaunchKernelGGL(dense_kernel_128x64_w2, grid, kThreadsW2, 0, stream, g);
     } else {
-        hipLaunchKernelGGL(dense_kernel_128x64_w8, grid,
-                           Tile<128, 64, KT, 8>::threads, 0, stream, g);
+        hipLaunchKernelGGL(dense_kernel_128x64_w8, grid, kThreadsW8, 0, stream, g);
     }
 }
 

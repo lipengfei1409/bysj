@@ -198,7 +198,8 @@ class TileShapeTests(unittest.TestCase):
                       kernel)
         self.assertIn("hipLaunchKernelGGL(dense_kernel_128x64_w8, grid,", kernel)
         self.assertIn("hipLaunchKernelGGL(dense_kernel_128x64_w2, grid,", kernel)
-        self.assertIn("Tile<128, 64, KT, 2>::threads, 0, stream, g)", kernel)
+        self.assertIn("hipLaunchKernelGGL(dense_kernel_128x64_w2, grid, kThreadsW2, 0, stream, g)", kernel)
+        self.assertIn("hipLaunchKernelGGL(dense_kernel_128x64_w8, grid, kThreadsW8, 0, stream, g)", kernel)
         self.assertNotIn("dense_kernel_64x64", kernel)
         adapter = GEMM_ADAPTER.read_text()
         self.assertIn("gemm::launch(g, at::cuda::getCurrentCUDAStream())", adapter)
@@ -282,6 +283,12 @@ class KernelLinkageTests(unittest.TestCase):
         # the one definition lives in the header (self-contained), over the templated body
         self.assertIn("dense_body<Tile<128, 64, DPA4_DENSE_KT, 8>>(g)", kernel)
         self.assertIn("dense_body<Tile<128, 64, DPA4_DENSE_KT, 2>>(g)", kernel)
+        # __launch_bounds__ and hipLaunchKernelGGL split on commas: a template
+        # argument inline there broke the DCU build once (kThreadsW8/W2 exist
+        # precisely to keep template commas out of both).
+        self.assertIn("constexpr int kThreadsW2 = Tile<128, 64, DPA4_DENSE_KT, 2>::threads;", kernel)
+        self.assertIn("__launch_bounds__(kThreadsW2)", kernel)
+        self.assertNotIn("__launch_bounds__(Tile", kernel)
         # the adapter calls the shared launch, so the kernel is launched in one place
         adapter = GEMM_ADAPTER.read_text()
         self.assertIn("gemm::launch(g, at::cuda::getCurrentCUDAStream())", adapter)
