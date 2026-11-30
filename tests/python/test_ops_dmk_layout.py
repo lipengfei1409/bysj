@@ -205,13 +205,15 @@ class TileShapeTests(unittest.TestCase):
         self.assertIn("hipLaunchKernelGGL(dense_kernel_128x64_w2, grid,", kernel)
         self.assertIn("hipLaunchKernelGGL(dense_kernel_128x64_w2, grid, kThreadsW2, 0, stream, g)", kernel)
         self.assertIn("hipLaunchKernelGGL(dense_kernel_128x64_w8, grid, kThreadsW8, 0, stream, g)", kernel)
+        self.assertIn("hipLaunchKernelGGL(dense_kernel_128x128_w8, grid, kThreads128, 0, stream, g)", kernel)
+        self.assertIn("static constexpr bool strip_reuses_a = stage_a >= strip;", kernel)
         self.assertNotIn("dense_kernel_64x64", kernel)
         adapter = GEMM_ADAPTER.read_text()
         self.assertIn("gemm::launch(g, at::cuda::getCurrentCUDAStream())", adapter)
 
     def test_the_tile_geometry_is_derived_from_the_pair(self) -> None:
         kernel = GEMM_KERNEL.read_text()
-        for line in ("static constexpr int rows_per_wave = MT / WAVES;",
+        for line in ("static constexpr int rows_per_wave = MT / row_groups;",
                      "static constexpr int fragments = row_halves * groups;",
                      "static constexpr int stride_a = kt + kPad;",
                      "static constexpr int kt = KK;",

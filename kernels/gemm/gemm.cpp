@@ -120,7 +120,7 @@ struct DenseGemm {
 //: unsigned ldm)` carries no layout except a leading dimension, so the tile it consumes
 //: must be plain row-major.  Padding only changes the stride, which the loader
 //: understands, so it cannot be silently wrong.
-template <int MT, int NT, int KK = 8, int WAVES = 8>
+template <int MT, int NT, int KK = 8, int WAVES = 8, int COL_GROUPS = 1>
 struct Tile {
     static constexpr int mt = MT;
     static constexpr int nt = NT;
@@ -128,9 +128,12 @@ struct Tile {
     static constexpr int waves = WAVES;    //: warps per block (hardware wave64)
     static constexpr int threads = WAVES * kWaveSize;
     static constexpr int steps = KK / kKT; //: k8 fragments per stage
-    static constexpr int rows_per_wave = MT / WAVES;
+    static constexpr int col_groups = COL_GROUPS; //: waves across the tile width
+    static constexpr int cpw = NT / COL_GROUPS;   //: columns per wave
+    static constexpr int row_groups = WAVES / COL_GROUPS;
+    static constexpr int rows_per_wave = MT / row_groups;
     static constexpr int row_halves = rows_per_wave / 16;
-    static constexpr int groups = NT / 16;
+    static constexpr int groups = cpw / 16;        //: B fragments per wave
     static constexpr int fragments = row_halves * groups;
 
     static constexpr int stride_a = kt + kPad;
@@ -138,9 +141,11 @@ struct Tile {
 
     static constexpr int stage_a = MT * stride_a;
     static constexpr int stage_b = kt * stride_b;
-    //: The epilogue strip is 16 rows and reuses the A stage buffer, so it costs no
-    //: shared memory of its own.
+    //: The epilogue strip is 16 rows x NT; it borrows the dead A stage buffer
+    //: when that stage is large enough (128-row stages), and gets a dedicated
+    //: float4 array otherwise (the 128x128 tile's stage is only 16 rows deep).
     static constexpr int strip = 16 * NT;
+    static constexpr bool strip_reuses_a = stage_a >= strip;
 
     //: Staging is float4: register counts are in float4 units.
     static constexpr int slots_a = MT * kt;
@@ -152,8 +157,10 @@ struct Tile {
 
     static constexpr int lds_bytes = (2 * stage_a + 2 * stage_b) * 4;
 
-    static_assert(WAVES * rows_per_wave == MT, "the waves must cover the tile rows");
+    static_assert(WAVES % COL_GROUPS == 0, "the wave grid must tile the width");
+    static_assert(row_groups * rows_per_wave == MT, "the waves must cover the tile rows");
     static_assert(rows_per_wave % 16 == 0, "a wave owns whole 16-row fragments");
+    static_assert(cpw % 16 == 0, "a wave owns whole 16-wide column groups");
     static_assert(NT % 16 == 0, "the tile width must be whole 16-wide groups");
     static_assert(stride_a * 4 % 16 == 0 && stride_b * 4 % 16 == 0,
                   "a padded row must stay 16 B aligned for the fragment loader");
@@ -167,8 +174,12 @@ struct Tile {
                   "a stage must fill the float4 buffer evenly");
     static_assert(regs4_a * threads >= vecs_a, "the register split must cover the stage");
     static_assert(regs4_b * threads >= vecs_b, "the register split must cover the stage");
-    static_assert(stage_a >= strip, "the epilogue strip reuses the A stage buffer");
 };
+
+//: The per-element reuse ledger this tiling is judged by: the A stage is read
+//: exactly once per byte (each wave loads only its own rows), the B stage is
+//: read by every wave (reuse = the wave count), so B is the part of SMEM that
+//: earns its keep and A is pure loader constraint (section 9.3).
 
 //: Read a k-block into registers (`store == false`) or write it into the padded stage
 //: (`store == true`), as float4.
@@ -229,15 +240,18 @@ __device__ __forceinline__ void stage_block(bool store, const DenseGemm& g, size
 //: lives in the accumulator already, so there is no second read of `c` here.
 template <class G>
 __device__ __forceinline__ void write_chunk(const DenseGemm& g, const float* stage,
-                                            size_t m0, size_t n0) {
-    for (int slot = static_cast<int>(threadIdx.x); slot < G::strip;
+                                            size_t m0, size_t col0) {
+    // One owning wave's strip: 16 rows x G::cpw columns.  The owner stores its
+    // fragments with row stride G::nt, so the read side matches that layout.
+    for (int slot = static_cast<int>(threadIdx.x); slot < 16 * G::cpw;
          slot += G::threads) {
-        const int row = slot / G::nt;
-        const int col = slot % G::nt;
+        const int row = slot / G::cpw;
+        const int col = slot % G::cpw;
         const size_t absolute_row = m0 + static_cast<size_t>(row);
-        const size_t absolute_col = n0 + static_cast<size_t>(col);
+        const size_t absolute_col = col0 + static_cast<size_t>(col);
         if (absolute_row < g.m && absolute_col < g.n)
-            g.d[absolute_row * g.d_stride + absolute_col] = stage[slot];
+            g.d[absolute_row * g.d_stride + absolute_col] =
+                stage[slot / G::cpw * G::nt + slot % G::cpw];
     }
 }
 
@@ -253,12 +267,20 @@ __device__ __forceinline__ void dense_body(const DenseGemm& g) {
     // registers while the mma of k runs.
     __shared__ float4 stage_a_buffer[2][G::stage_a / 4];
     __shared__ float4 stage_b_buffer[2][G::stage_b / 4];
+    __shared__ float4 strip_buffer[G::strip_reuses_a ? 1 : G::strip / 4];
 
     const int wave = static_cast<int>(threadIdx.x / kWaveSize);
+    // The wave grid tiles the block tile in two dimensions: row_groups down,
+    // col_groups across.  A wave's fragment set then covers rows_per_wave rows
+    // and cpw columns, and every offset below composes from (rg, cg, half,
+    // group, step).
+    const int rg = wave / G::col_groups;
+    const int cg = wave % G::col_groups;
+    const int wave_col0 = cg * G::cpw;
     const size_t m0 = static_cast<size_t>(blockIdx.y) * G::mt;
     const size_t n0 = static_cast<size_t>(blockIdx.x) * G::nt;
     const size_t k_total = g.k;
-    const size_t wave_row0 = m0 + static_cast<size_t>(wave) * G::rows_per_wave;
+    const size_t wave_row0 = m0 + static_cast<size_t>(rg) * G::rows_per_wave;
     //: A wave whose 16 rows all sit past `m` produces nothing: it skips the c load and
     //: the wave-local work below, but still stages and hits every barrier.
     const bool wave_live = wave_row0 < g.m;
@@ -296,7 +318,7 @@ __device__ __forceinline__ void dense_body(const DenseGemm& g) {
 #pragma unroll
             for (int group = 0; group < G::groups; ++group)
                 ld_matrix(c_frag[half * G::groups + group],
-                          g.c + (wave_row0 + half * 16) * c_stride + n0 + group * 16,
+                          g.c + (wave_row0 + half * 16) * c_stride + n0 + wave_col0 + group * 16,
                           static_cast<unsigned>(c_stride), native::mem_row_major);
         }
     }
@@ -320,7 +342,7 @@ __device__ __forceinline__ void dense_body(const DenseGemm& g) {
             for (int half = 0; half < G::row_halves; ++half) {
                 ld_matrix(a_fragment[0][step][half],
                           reinterpret_cast<float*>(stage_a_buffer[0]) +
-                              (wave * G::rows_per_wave + half * 16) * G::stride_a +
+                              (rg * G::rows_per_wave + half * 16) * G::stride_a +
                               step * kKT,
                           static_cast<unsigned>(G::stride_a));
             }
@@ -328,7 +350,7 @@ __device__ __forceinline__ void dense_body(const DenseGemm& g) {
             for (int group = 0; group < G::groups; ++group) {
                 ld_matrix(b_fragment[0][step][group],
                           reinterpret_cast<float*>(stage_b_buffer[0]) +
-                              step * kKT * G::stride_b + group * 16,
+                              step * kKT * G::stride_b + wave_col0 + group * 16,
                           static_cast<unsigned>(G::stride_b));
             }
         }
@@ -392,7 +414,7 @@ __device__ __forceinline__ void dense_body(const DenseGemm& g) {
                     for (int half = 0; half < G::row_halves; ++half) {
                         ld_matrix(a_fragment[1][step][half],
                                   reinterpret_cast<float*>(stage_a_buffer[1]) +
-                                      (wave * G::rows_per_wave + half * 16) * G::stride_a +
+                                      (rg * G::rows_per_wave + half * 16) * G::stride_a +
                                       step * kKT,
                                   static_cast<unsigned>(G::stride_a));
                     }
@@ -400,7 +422,7 @@ __device__ __forceinline__ void dense_body(const DenseGemm& g) {
                     for (int group = 0; group < G::groups; ++group) {
                         ld_matrix(b_fragment[1][step][group],
                                   reinterpret_cast<float*>(stage_b_buffer[1]) +
-                                      step * kKT * G::stride_b + group * 16,
+                                      step * kKT * G::stride_b + wave_col0 + group * 16,
                                   static_cast<unsigned>(G::stride_b));
                     }
                 }
@@ -443,7 +465,7 @@ __device__ __forceinline__ void dense_body(const DenseGemm& g) {
                     for (int half = 0; half < G::row_halves; ++half) {
                         ld_matrix(a_fragment[0][step][half],
                                   reinterpret_cast<float*>(stage_a_buffer[0]) +
-                                      (wave * G::rows_per_wave + half * 16) * G::stride_a +
+                                      (rg * G::rows_per_wave + half * 16) * G::stride_a +
                                       step * kKT,
                                   static_cast<unsigned>(G::stride_a));
                     }
@@ -451,7 +473,7 @@ __device__ __forceinline__ void dense_body(const DenseGemm& g) {
                     for (int group = 0; group < G::groups; ++group) {
                         ld_matrix(b_fragment[0][step][group],
                                   reinterpret_cast<float*>(stage_b_buffer[0]) +
-                                      step * kKT * G::stride_b + group * 16,
+                                      step * kKT * G::stride_b + wave_col0 + group * 16,
                                   static_cast<unsigned>(G::stride_b));
                     }
                 }
@@ -485,45 +507,51 @@ __device__ __forceinline__ void dense_body(const DenseGemm& g) {
     }
 
     // Epilogue: `d = acc`, straight to HBM for an aligned in-bounds tile, and through a
-    // 16-row strip for an edge tile.  The strip reuses the first A stage buffer: both
-    // stages are dead by now and `stage_a >= 16 * NT` covers the strip, so the epilogue
-    // adds no shared memory of its own.
+    // 16-row strip for an edge tile.  The strip borrows the dead A stage buffer when
+    // that stage covers 16 x NT (128-row stages), and uses its own float4 array
+    // otherwise (the 128x128 tile's stage is only 16 rows deep).
     const size_t d_stride = g.d_stride;
     if (direct) {
 #pragma unroll
         for (int half = 0; half < G::row_halves; ++half) {
 #pragma unroll
             for (int group = 0; group < G::groups; ++group)
-                store_matrix(g.d + (m0 + wave * G::rows_per_wave + half * 16) * d_stride +
+                store_matrix(g.d + (m0 + rg * G::rows_per_wave + half * 16) * d_stride +
                                  n0 + group * 16,
                              c_frag[half * G::groups + group],
                              static_cast<unsigned>(d_stride), native::mem_row_major);
         }
     } else {
-        float* strip = reinterpret_cast<float*>(stage_a_buffer[0]);
+        float* strip = G::strip_reuses_a
+                           ? reinterpret_cast<float*>(stage_a_buffer[0])
+                           : reinterpret_cast<float*>(strip_buffer);
         constexpr int kPieces = G::waves * G::row_halves;
         for (int piece = 0; piece < kPieces; ++piece) {
             const int owner = piece / G::row_halves;
             const int half = piece % G::row_halves;
+            const int owner_cg = owner % G::col_groups;
             if (wave == owner && wave_live) {
 #pragma unroll
                 for (int group = 0; group < G::groups; ++group)
-                    store_matrix(strip + group * 16,
+                    store_matrix(strip + wave_col0 + group * 16,
                                  c_frag[half * G::groups + group],
                                  static_cast<unsigned>(G::nt), native::mem_row_major);
             }
             __syncthreads();
-            write_chunk<G>(g, strip, m0 + static_cast<size_t>(piece) * 16, n0);
+            write_chunk<G>(g, strip, m0 + static_cast<size_t>(piece) * 16,
+                           n0 + owner_cg * G::cpw);
             __syncthreads();
         }
     }
 }
 
-//: Two wave shapes over one tile, both compiled: 8 waves each own 16 rows (one
-//: fragment row, four accumulators per wave), 2 waves each own 64 rows (sixteen
-//: accumulators per wave -- 0.5 LDS fragment loads per mma instead of 1.25, at
-//: the cost of roughly triple the registers).  `DPA4_DENSE_WAVES` picks at
-//: launch time, so one build runs both sides of the experiment.
+//: Four instantiations over two tile shapes, all compiled: the 128x64 tile in
+//: three wave shapes (8 waves x 16 rows = one fragment row per wave; 4 waves x
+//: 32 rows; 2 waves x 64 rows = sixteen accumulators per wave), and the
+//: CUTLASS-default-shaped 128x128 tile (8 warps in a 4x2 grid, each wave 32
+//: rows x 64 cols, KT=8 so the shallow stage holds two blocks per CU -- stage
+//: arithmetic intensity 32.8 flop/B against 21.3 for the 128x64 tile).
+//: `DPA4_DENSE_TILE` and `DPA4_DENSE_WAVES` pick at launch time.
 //:
 //: The block sizes live in namespace-scope constants: `__launch_bounds__` and
 //: `hipLaunchKernelGGL` both split their arguments on commas, so a
@@ -532,6 +560,7 @@ __device__ __forceinline__ void dense_body(const DenseGemm& g) {
 constexpr int kThreadsW8 = Tile<128, 64, DPA4_DENSE_KT, 8>::threads;
 constexpr int kThreadsW4 = Tile<128, 64, DPA4_DENSE_KT, 4>::threads;
 constexpr int kThreadsW2 = Tile<128, 64, DPA4_DENSE_KT, 2>::threads;
+constexpr int kThreads128 = Tile<128, 128, 8, 8, 2>::threads;
 
 __global__ void __launch_bounds__(kThreadsW8)
 dense_kernel_128x64_w8(const DenseGemm g) {
@@ -548,43 +577,55 @@ dense_kernel_128x64_w2(const DenseGemm g) {
     dense_body<Tile<128, 64, DPA4_DENSE_KT, 2>>(g);
 }
 
-//: The launch function the torch entry point below calls: the tile is fixed at
-//: 128x64, the grid follows from the shape, and the wave shape comes from the
-//: environment (8 by default).  `stream` defaults to the null stream; the entry
-//: point passes the ambient torch stream.
+__global__ void __launch_bounds__(kThreads128)
+dense_kernel_128x128_w8(const DenseGemm g) {
+    dense_body<Tile<128, 128, 8, 8, 2>>(g);
+}
+
+//: The launch function the torch entry point below calls: the tile shape and
+//: the wave shape come from the environment (128x64 and 8 waves by default).
+//: `stream` defaults to the null stream; the entry point passes the ambient
+//: torch stream.
 inline void launch(const DenseGemm& g, hipStream_t stream = 0) {
     constexpr int MT = 128;
-    constexpr int NT = 64;
-    constexpr int KT = DPA4_DENSE_KT;
-    const dim3 grid(static_cast<unsigned>((g.n + NT - 1) / NT),
-                    static_cast<unsigned>((g.m + MT - 1) / MT));
+    int tile = 64;
+    if (const char* env = std::getenv("DPA4_DENSE_TILE")) {
+        if (std::atoi(env) == 128) {
+            tile = 128;
+        }
+    }
     int waves = 8;
     if (const char* env = std::getenv("DPA4_DENSE_WAVES")) {
         const int parsed = std::atoi(env);
-        if (parsed == 2 || parsed == 4) {
+        if ((parsed == 2 || parsed == 4) && tile == 64) {
             waves = parsed;
         }
     }
+    const dim3 grid(static_cast<unsigned>((g.n + tile - 1) / tile),
+                    static_cast<unsigned>((g.m + 127) / 128));
     if (std::getenv("DPA4_DEBUG_GEMM") != nullptr) {
         hipFuncAttributes attributes{};
-        const void* kernel = waves == 8
-                                 ? reinterpret_cast<const void*>(&dense_kernel_128x64_w8)
-                                 : (waves == 4 ? reinterpret_cast<const void*>(&dense_kernel_128x64_w4)
-                                               : reinterpret_cast<const void*>(&dense_kernel_128x64_w2));
+        const void* kernel =
+            tile == 128 ? reinterpret_cast<const void*>(&dense_kernel_128x128_w8)
+                        : (waves == 8 ? reinterpret_cast<const void*>(&dense_kernel_128x64_w8)
+                                      : (waves == 4 ? reinterpret_cast<const void*>(&dense_kernel_128x64_w4)
+                                                    : reinterpret_cast<const void*>(&dense_kernel_128x64_w2)));
         if (hipFuncGetAttributes(&attributes, kernel) == hipSuccess) {
             std::printf(
                 "dense gemm: tile=%dx%dx%d waves=%d regs=%d static_lds=%zu B "
                 "threads=%d grid=(%u,%u)\n",
-                MT, NT, KT, waves, attributes.numRegs,
+                MT, tile, tile == 128 ? 8 : DPA4_DENSE_KT, waves, attributes.numRegs,
                 static_cast<size_t>(attributes.sharedSizeBytes),
                 waves * kWaveSize, grid.x, grid.y);
             std::fflush(stdout);
         }
     }
-    if (waves == 2) {
-        hipLaunchKernelGGL(dense_kernel_128x64_w2, grid, kThreadsW2, 0, stream, g);
+    if (tile == 128) {
+        hipLaunchKernelGGL(dense_kernel_128x128_w8, grid, kThreads128, 0, stream, g);
     } else if (waves == 4) {
         hipLaunchKernelGGL(dense_kernel_128x64_w4, grid, kThreadsW4, 0, stream, g);
+    } else if (waves == 2) {
+        hipLaunchKernelGGL(dense_kernel_128x64_w2, grid, kThreadsW2, 0, stream, g);
     } else {
         hipLaunchKernelGGL(dense_kernel_128x64_w8, grid, kThreadsW8, 0, stream, g);
     }
