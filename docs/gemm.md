@@ -1,0 +1,153 @@
+# dense gemm 调优记录（DCU gfx928）
+
+对象是 `kernels/gemm/gemm.cpp` 的稠密核 `d = a @ b + c`（DUMMA m16n16k8，fp32）。
+本文汇总四轮 DCU 构建的实测、判负结论、存储层次账，以及从实测与 CUTLASS
+参考（`cutlass/examples/05_batched_gemm` 经 `default_gemm_configuration.h` 的默认
+SIMT 配置）推导出的剩余优化点。模型侧的背景与逐元素链在 `optimize_plan.md` 第 9 节。
+
+## 1. 现状：核结构与旋钮
+
+五级切分：矩阵 → block tile → K stage（SMEM 双缓冲）→ wave tile（寄存器）→
+fragment（DUMMA）。四个实例同时编译，运行时按环境变量选择：
+
+| 实例 | tile | KT | 波网格 | 每波累加器 | 装载比 | SMEM |
+| --- | --- | ---: | --- | ---: | ---: | ---: |
+| `128x64_w8`（默认） | 128×64 | 16 | 8×1 行条带 | 4 fragment | 1.25 | 28.5 KB |
+| `128x64_w4` | 128×64 | 16 | 4×1 条带 | 8 | 0.75 | 28.5 KB |
+| `128x64_w2` | 128×64 | 16 | 2×1 条带 | 16 | 0.375 | 28.5 KB |
+| `128x128_w8` | 128×128 | 8 | 4×2 二维 | 8 | 0.75 | 28.7 KB（含独立 strip） |
+
+- 装载比 = 每条 mma 摊到的同步 LDS fragment 装载次数 = (rh+g)/(rh·g)。
+- 旋钮：`DPA4_DENSE_KT`（编译期，默认 16）、`DPA4_DENSE_WAVES`（运行时，64 tile 用）、
+  `DPA4_DENSE_TILE`（运行时，64 默认 / 128）。
+- 已落地的结构性改动：`stage_c` 删除（strip 复用 A stage 或独立缓冲）、per-wave
+  edge 策略（整段越界的波跳过装载与 mma）、fragment 寄存器双缓冲（配对流水线，
+  set 索引为字面量）、128×128 tile 的二维波网格（COL_GROUPS 参数）。
+
+## 2. 实测矩阵（2026-11-30，DCU）
+
+2048×2048×2048（rocBLAS 13.1 到 13.7 TF）：
+
+| 配置 | 比值 | TFLOP/s | regs | 结论 |
+| --- | ---: | ---: | ---: | --- |
+| (KT=8, WAVES=8) 交错版基线 | 0.643× | 8.81 | 57 | 记录基线 |
+| (KT=16, WAVES=8) 交错版 | 0.646× | 8.57 | 53 | 噪声：屏障数不是瓶颈 |
+| (KT=16, WAVES=2) | 0.383× | 5.06 | 144 | 判负：每 SIMD 1 波，同步装载打空 SIMD |
+| (KT=16, WAVES=8) 动态索引版 | 0.129× | 1.76 | 62 | 判负：运行期 set 索引把 fragment 数组赶进 scratch |
+| (KT=16, WAVES=8) 配对+双缓冲 | 0.646× | 8.45 | 90 | 恢复基线，双缓冲无增益 |
+
+144000×384×384（模型主形状，rocBLAS 15.0 到 15.3 TF）：
+
+| 配置 | 比值 | TFLOP/s | regs | 结论 |
+| --- | ---: | ---: | ---: | --- |
+| 交错版 | 0.495× | 7.56 | 未读 | 双缓冲要打败的数 |
+| 配对+双缓冲 | 0.470× | 7.04 | 90 | 约 -5%，等价重构加寄存器开销 |
+
+其余形状（交错版）：512³ 0.369×、1024³ 0.536×、2048×512×2048 0.425×，块数装不满
+机器（16、128 块），不作为调优口径。模型 gemm 族合计 344.1 ms / 28.2%（289 次
+mm/bmm，2.78 TFLOP，族均值 8.08 TF）；逐形状归因用 `tools/bmm_attribution.py`。
+
+## 3. 资源账
+
+### 3.1 存储层次逐元素链
+
+每个元素被读的次数（144000×384×384，KT=16、WAVES=8）：
+
+| 元素 | HBM | L2 | SMEM | 寄存器 | mfma |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| a[m,k] | 1 | 6（x 块数） | 6（每块 stage 一次） | 1（自己的波） | 1 |
+| b[k,n] | 1 | 1125（y 块数） | 1125 | 8（波数） | 8 |
+
+A 链全程零放大；B 的 1125× 是 y-grid 固有（B 片合计 588 KB 在 L2 常驻扛住）、8× 是
+波切分固有。该形状 HBM 663 MB 对 3.1 ms 计算下限有 1.3 ms 余量，瓶颈在矩阵单元利用率
+（约一半）。
+
+### 3.2 SMEM 复用账，以及一重更正
+
+| stage | 占 LDS | 复用倍数 | 判定 |
+| --- | ---: | ---: | --- |
+| A stage（2 缓冲 20.5 KB，70%） | 1× | 每字节只被自己的波读一次 | 见下 |
+| B stage（2 缓冲 8.7 KB，30%） | 8× | 每字节被 8 波各读一次 | 健康：复用 = 波数 |
+
+更正一处早先的结论：A stage 复用 1× 曾经被当作「纯过路费，可以直读 global 删掉」，
+这是错的。SMEM 层承担两重职责：数据复用之外还有访问质量，它把 global 侧的跨步读
+变成 float4 合并读、把 global/L2 长延迟解耦成 LDS 短延迟。fragment 直读 global 保留
+A 侧那一点复用收益，丢掉整个访问质量：每条装载吃 global/L2 长延迟，且 fragment 形状
+的 global 读按 16 行 × 8 列散布（行距 lda），合并度远低于 staging 的打包读。实测前
+已从机制上判负并撤回。
+
+推论：「SMEM tile 是寄存器 tile 的几倍才算好利用」这个问题要分操作数回答。B 侧
+复用 8×（等于波数）达标；A 侧 1× 不达标，但解法是让 loader 的约束消失（见 5.3），
+而不是删掉这一层。
+
+### 3.3 寄存器账
+
+每 lane：累加器 8 fragment × 4 = 32、fragment 双缓冲 2 set × 2 step × (1 A + 4 B)
+× 2 = 40、staging 8、其余为地址与循环（实测 w8 90、w2 144、交错版 53）。gfx928 每
+SIMD 64 KB，4 波/SIMD 在 90 regs 下成立（23 KB ≤ 64 KB）。
+
+## 4. 判负与撤回的路线（含机制，防止复发）
+
+| 路线 | 机制 | 结果 |
+| --- | --- | --- |
+| WAVES=2（每波 64×64） | 占用 16 → 4 波/CU，每 SIMD 1 波，同步装载打空 SIMD；装载比 0.375 的收益盖不住 | 0.383×，判负 |
+| fragment 直读 global | 丢掉 SMEM 的访问质量职责（合并 + 延迟解耦），换 1× 复用的微小收益 | 机制判负，未实测 |
+| KT=32 | LDS 53 KB → 1 块/CU，占用减半 | 未实测，先判负（KT=16 已证明屏障不敏感） |
+| bf16 / tf32 | 换矩阵单元吞吐 | fp32 checkpoint 契约外，不做 |
+
+编译陷阱两记，防止复发：`__launch_bounds__` 与 `hipLaunchKernelGGL` 都按逗号切参，
+模板实参必须写成命名空间级常量；fragment 数组被运行期值索引会进 scratch（寄存器
+数值不涨但每条 mma 过内存），set 索引必须是字面量。
+
+## 5. 剩余优化点（推导，按先验排序）
+
+### 5.1 已实现待测
+
+| 点 | 机制 | 预期 |
+| --- | --- | --- |
+| 128×128 tile（`DPA4_DENSE_TILE=128`，KT=8） | stage AI 21.3 → 32.8 flop/B；8 波 4×2 二维网格（CUTLASS 默认 WarpShape 32×64 的直译）；SMEM 28.7 KB → 2 块/CU 不变 | 主形状 0.495× → 0.6 到 0.7×，若利用率持平 |
+| WAVES=4（`DPA4_DENSE_WAVES=4`） | 装载比 1.25 → 0.75，占用 16 → 8 波/CU | 两端已测，中间点补全曲线 |
+
+### 5.2 未实现，推导出的新点
+
+| # | 点 | 机制 | 前提与代价 |
+| --- | --- | --- | --- |
+| 1 | 形状分派启发式 | launch 内按 (M, N, K) 选 tile 与波形状：大 M 选 128×128，块数不足的形状选 w8 小 tile。CUTLASS/Tensile 的 kernel 选择器就是这个角色 | 依赖 preset 全表与 bmm_attribution 归因数据 |
+| 2 | epilogue 融合进 slot 段 | 累加器落地前附加逐通道 scale / bias / 残差（CUTLASS epilogue visitor 的思路）：slot GEMM 后的缩放 pass（每块 37 到 74 MB 往返）被吸收 | DPA4 槽位段确认融合形态后做；需要 kernel 加一个 epilogue 参数 |
+| 3 | 3000 行族的 split-K | M=3000、N=384 时 grid 只有 144 块，装不满机器；K=384 分 4 份到 2288 块，用部分和归约（原子加或二阶段）换占用 | 归约的正确性成本；这些调用单次 0.06 到 0.2 ms，收益取决于归因 |
+| 4 | 128×128 tile 的 3-stage SMEM 流水 | KT=8 时 20.7 KB/2 stages，3 stages 31 KB 仍 2 块/CU；全局预取加深一拍 | 只在该 tile 上有意义 |
+| 5 | DTK du_mma 的 swizzle 取片变体 | `grep -i swizzle /opt/dtk/include/du_mma.h`，若厂家提供带 swizzle 的装载，pad 可换成 XOR | 一条命令核查；pad 已修冲突，收益有限 |
+| 6 | launch 热路径的 getenv 缓存 | 每次 launch 两个 getenv，约 0.2 μs；292 次调用合计 60 μs/步 | 微优化，顺手做 |
+| 7 | megakernel 兑现 | gemm 族的 megakernel 份额用本核跑；融合省下的 pass 数与 GEMM 半速的净账在 C7 线结算 | C7 排期 |
+
+### 5.3 明确不做
+
+fragment 直读 global（见 4）；bf16/tf32（契约外）；3000 行族之外的占用调优；
+K=384 的 split-K（块数已够）。
+
+## 6. 与 rocBLAS 的差距定位方法
+
+计数器先于改动（本轮两个判负都是无计数器推的学费）。rocprofv3 不在 PATH，
+先 `ls /opt/dtk/bin | grep -i prof` 找真名：
+
+```bash
+<profiler> --pmc SQ_WAVES,SQ_INSTS_MFMA,SQ_INSTS_LDS,SQ_LDS_BANK_CONFLICT,GRBM_GUI_ACTIVE \
+  -f csv -o /tmp/dense_pmc -- \
+  env PYTHONPATH=python python3 -m dmk.scripts.bench_gemm dense --shape 144000x384x384 --iterations 5
+```
+
+判读：`SQ_INSTS_MFMA×4096/duration` 对 MFMA 峰的百分比 = 剩余空间；`SQ_INSTS_LDS`
+与 `SQ_LDS_BANK_CONFLICT` 判装载质量；`SQ_WAVES` 对 16 判占用是否真给满。
+
+## 7. 复现
+
+```bash
+python3 setup.py build_ext --inplace
+python3 tests/run_python_tests.py --dcu -k dense          # 精度门（14 项）
+python3 tools/compare_gemm.py --preset dpa4 --iterations 20   # 模型四形状
+DPA4_DEBUG_GEMM=1 python3 tools/compare_gemm.py --shape 144000x384x384 --iterations 1
+```
+
+目标线：144000×384×384 从 0.495× 起步，0.85 到 0.95× 为现实上限；1.0× 需要
+Tensile 级的手调内层，预期收益折算后另立决策。eager 模型路径的稠密 GEMM 本来
+就是 rocBLAS，本核的兑现点在 megakernel/DMK 槽位段与 fused addend 形态。

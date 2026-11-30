@@ -551,6 +551,8 @@ G2 可以照抄这里的算子骨架、测试和接缝写法。
 
 ## 9. dense gemm 的优化
 
+本节的实测矩阵、资源账与剩余优化点的完整版整理在 `docs/gemm.md`，随 DCU 实测更新。
+
 对象是 `kernels/gemm/gemm.cpp` 的稠密 `d = a @ b + c`：tile 128×64×8（DUMMA m16n16k8，
 fp32 没有 k16 fragment），512 线程 = 8 wave × 每波 16 行 × 4 个 16 列组，寄存器双缓冲
 stage，`c` 直接从 HBM 进累加器，满 tile 直接 `store_matrix` 落 HBM、edge tile 走 16 行
