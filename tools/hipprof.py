@@ -235,9 +235,21 @@ def main(argv: list[str]) -> int:
     else:
         tool_args, app_command = argv[:], []
     parser = argparse.ArgumentParser(prog="tools/hipprof.py",
-                                     description=__doc__.splitlines()[0])
-    parser.add_argument("--mode", default="pmc", choices=sorted(_MODE_FLAGS),
-                        help="hipprof collection group (default --pmc)")
+                                     description=__doc__.splitlines()[0],
+                                     allow_abbrev=False)
+    # Explicit mode flags: argparse's prefix matching turns a bare "--pmc"
+    # into "--pmc-type" and then demands the missing argument.
+    parser.add_argument("--pmc", dest="mode", action="store_const", const="pmc",
+                        help="collect the default PMC group (default)")
+    parser.add_argument("--pmc-read", dest="mode", action="store_const",
+                        const="pmc-read", help="collect the L2 read-request group")
+    parser.add_argument("--pmc-write", dest="mode", action="store_const",
+                        const="pmc-write", help="collect the L2 write-request group")
+    parser.add_argument("--stats", dest="mode", action="store_const", const="stats",
+                        help="print and export statistics only")
+    parser.add_argument("--hip-trace", dest="mode", action="store_const",
+                        const="hip-trace", help="HIP API / kernel timeline trace")
+    parser.set_defaults(mode="pmc")
     parser.add_argument("--kernel-name", default=None,
                         help="limit PMC collection to kernels matching this name")
     parser.add_argument("--pmc-type", type=int, default=0, choices=(0, 1, 2, 3),
