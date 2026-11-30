@@ -1,34 +1,94 @@
-# grid_net 与 edge_combine 的融合接入计划
+# DPA4 算子融合与接入计划
 
-范围：把 DPA4 的 grid pair（`from_grid(to_grid(l)·to_grid(r))`）和我们已有的
-`edge_combine` 逐个做成 DCU 上的算子，并接进 DeepMD 的模型图。
+范围：把 `edge_combine` 接进 DPA4 的模型图，再把 grid pair（`from_grid(to_grid(l)·to_grid(r))`）
+做成 DCU 上的算子并接入。两个算子的收益口径不同，排在后面的第 4 节里对照。
 
-两个数字来自不同的表，不能相加：
+## 1. edge_combine 的作用
 
-| 算子 | 本 trace 单步耗时 | 占 1291.8 ms 窗口 | 来源 |
-| --- | ---: | ---: | --- |
-| grid_net 整棵子树 | 24.4 ms | 1.9% | `/…/bysj/dpa4_inference_trace.json`，`sezm_nn/grid_net.py` 的区间合并 |
-| edge_combine 目标池 | 488.1 ms | 40.1% | `operators.md` 的 C6 行，为池子大小，不是可省金额 |
+DPA4 的前向与反向在 E-major 张量上有大量逐元素 pass，形状是 `[1, E, R, C]`（E 是边，
+R 是行，C 是通道）。一次卷积下来，同一条链往往被拆成三到四趟跑：
 
-`edge_combine` 的池子是 488 ms，但 C6 审计（`c6-elementwise-audit.md`）实测后判定这笔钱
-拿不到：池子里是孤立单点 op，中间被 GEMM/gather/scatter 隔开，长度 ≥3 的同形链只有
-16.2 ms，理论上限 20 到 25 ms。计划按审计结论排，不按 488 ms 排。
+1. 残差加：`x = x + residual`
+2. 门控乘：`x = x * gate`，gate 可以按通道 `(E,1,C)`、按行 `(E,R,1)`、按边 `(E,1,1)` 或为标量
+3. 初值与偏置：先 `zero_()` 再 scatter，或者最后 `x = x + bias`
 
-## 一页结论
+每一趟都在读写同一批字节，而且都已经跑到访存 roofline，所以能省下的只有趟数。
 
-| 项 | grid_net pair | edge_combine |
-| --- | --- | --- |
-| 计算类型 | 两个投影收缩夹一个逐点乘 | 项表驱动的逐元素 FMAD |
-| 是否 GEMM 类 | 是，`(G×P)@(P×C)` 两次，grid 轴即 flash attention 的序列轴 | 否，没有收缩轴 |
-| 能否片上做完 | 能。边粒度驻留寄存器，grid 轴按行分块过 LDS | 能。单边 4 KB 级别，一趟流式，不需要 LDS 分块 |
-| 算子现状 | 本仓库没有；上游 CUDA 与 Triton 两版在 DCU 上都不可用 | 已完成，DCU 精度/延迟/算子级 e2e 都有 |
-| 剩余工作量 | forward 5 天，加 backward 7 天 | 接缝 2.5 到 3 天 |
-| 一周能否做完 | forward 加接缝能；forward 加 backward 很紧 | 能，且建议先做 |
-| 要省的资源 | grid field 的物化与三次读写 | pass 数（k 趟合 1 趟） |
+`edge_combine` 把这三类趟合成一趟，一个核、一次写：
 
-## 1. grid_net pair
+```
+out[e, r, c] = Σ_t coef_t · Π_f factor_{t,f}[e, …]
+```
 
-### 1.1 它算什么
+一个项是单个张量（线性项），或者一个元组（乘积项）。因子按七种方式广播：
+
+| 形状 | 含义 |
+| --- | --- |
+| `(E,R,C)` | 全尺寸 |
+| `(E,R,1)` | 按行 |
+| `(E,1,C)` | 按通道 |
+| `(E,1,1)` | 按边 |
+| `(1,R,1)` | 行常数 |
+| `(1,1,C)` | 通道常数 |
+| `(1,)` | 标量 |
+
+于是 `(x + residual) * gate + bias` 是一次调用：
+
+```python
+edge_combine(x, residual, (gate,), bias, coefficients=(1, 1, 1, 1))
+```
+
+`x * gate` 是一次调用：`edge_combine((x, gate))`。上限是 4 项、8 因子，写在
+`python/kernels/combine.py`。
+
+反向也跟着融合：每个输入的梯度等于「系数 × 该项其它因子的乘积 × 上游梯度」，再按它广播出去的轴
+求和。这样反向不必把中间乘积物化。
+
+它针对的池子在 profile 里是 488.1 ms（占 40.1%），但 `docs/c6-elementwise-audit.md` 实测后判定
+这笔钱拿不到：池子里是孤立单点 op，两侧被 GEMM、gather、scatter 隔开，长度 ≥3 的同形链只有
+16.2 ms，理论上限 20 到 25 ms。所以下面按 20 到 25 ms 排，不按 488 ms 排。
+
+算子已经完成，缺的是模型级接缝：`kernels/edge_combine/edge_combine.cpp` 带 autograd，
+DCU 精度、延迟、算子级 e2e 都有（`tests/csrc/e2e/test_edge_combine_e2e.py`，全尺寸 181838 边，
+覆盖前向链、反向、下游消费与非连续因子）。接缝落在哪个 Python 行还没定位，这是第 1 天的工作。
+
+## 2. edge_combine 的规格与工期
+
+### 2.1 形状与片上账
+
+本 checkpoint 的尺寸：E=181838，C=64，R 由调用点决定（profile 里是 1 到 16）。每个因子每边
+`R·C·4`，R=16 时是 4 KB。
+
+没有收缩轴，也没有中间量。一条 wave 处理一条边的一行 `(r, c)`，部分和留在寄存器，因子按需读。
+单边全部因子加输出按 R=16 算是 4 KB 量级，不需要 LDS 分块，也不需要跨 wave 同步。
+
+结论：能在片上做完，代价只跟读的字节数有关。
+
+### 2.2 是不是 GEMM 类
+
+不是 GEMM。逐元素 FMAD，没有矩阵收缩，省下来的是 pass 数（k 趟合 1 趟）。
+
+### 2.3 工期
+
+| 步 | 产物 | 天数 |
+| --- | --- | ---: |
+| 1 | 把长度 ≥3 的链定位到具体 Python 行，确认落在 `activation.py` 还是 `so2.py` | 0.5 |
+| 2 | 在命中的模块里加 `edge_combine` 分支与回退条件（dtype、形状、链长 ≥3 才走） | 1 |
+| 3 | L3 parity：与 DeepMD 原实现逐元素对照 | 0.5 |
+| 4 | L4 端到端 A/B：`--fused on/off` 两次运行对比 | 0.5 |
+
+2.5 到 3 天。一周有余。
+
+### 2.4 风险
+
+审计给的 20 到 25 ms 是上限，落到端到端可能只有十几毫秒，要接受这个量级再排期。
+如果第 3 天的 A/B 显示没有收益，转替代路线：C1b 35.3 ms（`copy_`/`cat`，`edge_combine` 覆盖不到）、
+`fill_` 审计 75.4 ms、C5 55.4 ms。
+同形链在 profile 里散布在多个模块，接缝可能要开两处以上，第 1 天的定位结果决定工作量。
+
+## 3. grid_net pair
+
+### 3.1 它算什么
 
 上游把每个 grid 算子都写成同一个核心表达式（`source/op/pt/dpa4/grid_pair.cu` 头部注释）：
 
@@ -65,7 +125,7 @@ out[n,p,c] = Σ_g F[g,p] · lg[n,g,c] · rg[n,g,c]
 | T | `(G, P)` | 共 29 KB，常数 |
 | F | `(P, G)` | 共 29 KB，常数 |
 
-### 1.2 不融合时多做了什么
+### 3.2 不融合时多做了什么
 
 grid field 每边 38.9 KB，是系数操作数 12.3 KB 的 3.2 倍。稠密组合要写一次、读两次（逐点乘读、
 反向投影读），再叠加 einsum 跨非相邻轴带来的全尺寸 layout copy。
@@ -73,7 +133,7 @@ grid field 每边 38.9 KB，是系数操作数 12.3 KB 的 3.2 倍。稠密组�
 `deepmd/pt_expt/kernels/cuda/dpa4/grid_pair.py` 的注释写 39 倍，`grid_pair.cu` 写 6 到 10 倍，
 两个口径对不上。按本 checkpoint 的 (152, 48) 算是 3.2 倍，计划只用这个数。
 
-### 1.3 片上账
+### 3.3 片上账
 
 寄存器（forward，一条 wave 负责一条边）：
 
@@ -95,7 +155,7 @@ LDS（两张投影表）：`2 · G · P · 4 = 2 · 152 · 48 · 4 = 58.4 KB`。
 （`CPW` 通道 × `GROUP` 系数切片）。DCU 上一个 block 4 条 wave 就是 4 条边并行，prologue 各一次
 LDS 分块。
 
-### 1.4 是不是 GEMM 类
+### 3.4 是不是 GEMM 类
 
 是。核心是两次 `(G×P) @ (P×C)` 收缩夹一次逐点乘，grid 轴充当序列轴，结构与 flash attention 相同。
 按 DUMMA 看，单边前向是 `M=G=152, N=C=64, K=P=48` 的两个 GEMM，K 只有 6 个 k8。
@@ -103,7 +163,7 @@ LDS 分块。
 建议第一版不走 DUMMA：P=48 太窄，中间量又不落 HBM，收益主要在访存，FFMA 版先把结构跑对
 （上游 CUDA 版也是寄存器驻留的 FFMA 走法）。第二版再把投影换 m16n16k8，量一次再决定。
 
-### 1.5 现状与阻塞
+### 3.5 现状与阻塞
 
 | 来源 | 位置 | DCU 可用性 |
 | --- | --- | --- |
@@ -114,7 +174,7 @@ LDS 分块。
 接缝有三处调用同一个核心表达式：`GridProduct`（无参节点积）、`GridMLP`（多项式 grid MLP）、
 `GridBranch`（单分支 mixer，softmax 在这里恒为 1）。第一版只接 `GridProduct`。
 
-### 1.6 开发步骤与工期
+### 3.6 开发步骤与工期
 
 | 步 | 产物 | 天数 |
 | --- | --- | ---: |
@@ -135,78 +195,37 @@ forward 到接缝 5 天，加 backward 7 天。一周做 forward 加接缝是可
 二阶（力损失的曲率）是另一套 kernel，本周不做，autograd 阶段先用稠密组合兜底。
 数值要按 IEEE fp32、g 递增顺序累加，和上游一致，否则 DCU 上的逐位对照过不了。
 
-## 2. edge_combine
+## 4. 一页结论
 
-### 2.1 它算什么
-
-```
-out[e,r,c] = Σ_t coef_t · Π_f factor_{t,f}[e, …]
-```
-
-一个项是单个张量（线性项）或者一个张量元组（乘积项）。因子按七种方式广播：
-
-| 形状 | 含义 |
-| --- | --- |
-| `(E,R,C)` | 全尺寸 |
-| `(E,R,1)` | 按行 |
-| `(E,1,C)` | 按通道 |
-| `(E,1,1)` | 按边 |
-| `(1,R,1)` | 行常数 |
-| `(1,1,C)` | 通道常数 |
-| `(1,)` | 标量 |
-
-`(x + residual) * gate + bias` 是一次调用：
-`edge_combine(x, residual, (gate,), bias, coefficients=(1,1,1,1))`。
-
-本 checkpoint 的尺寸：E=181838，C=64，R 由调用点决定（profile 里是 1 到 16），每个因子每边
-`R·C·4 = 4 KB`（R=16 时）。上限 4 项、8 因子，写在 `python/kernels/combine.py`。
-
-### 2.2 片上账
-
-没有收缩轴，也没有中间量。一条 wave 处理一条边的一行 `(r, c)`，部分和留在寄存器，因子按需读。
-单边全部因子加输出按 R=16 算是 4 KB 量级，不需要 LDS 分块，也不需要跨 wave 同步。
-
-结论：能在片上做完，成本只跟读的字节数有关。
-
-### 2.3 是不是 GEMM 类
-
-不是 GEMM。逐元素 FMAD，没有矩阵收缩，省下来的是 pass 数（k 趟合 1 趟）。
-
-### 2.4 现状
-
-算子在 `kernels/edge_combine/edge_combine.cpp`，带 autograd（按广播轴求导），已有 DCU 精度、
-延迟、以及算子级 e2e（`tests/csrc/e2e/test_edge_combine_e2e.py`，全尺寸 181838 边，前向链、
-反向、下游消费、非连续因子都对 eager）。缺的只有模型级接缝。
-
-审计给出的收益上限要先接受：20 到 25 ms。同期的替代路线是 C1b 35.3 ms（`edge_combine` 覆盖不到
-的 `copy_`/`cat`）、`fill_` 审计 75.4 ms、C5 55.4 ms。
-
-### 2.5 开发步骤与工期
-
-| 步 | 产物 | 天数 |
-| --- | --- | ---: |
-| 1 | 用 `tools/` 里现有的 trace 脚本把 R≥3 的链定位到具体 Python 行，确认落在 `activation.py` 还是 `so2.py` | 0.5 |
-| 2 | 在命中的模块里加 `edge_combine` 分支与回退条件（dtype、形状、`k≥3` 才走） | 1 |
-| 3 | L3 parity：与 DeepMD 原实现的逐元素对照 | 0.5 |
-| 4 | L4 端到端 A/B：`--fused on/off` 两次运行对比 | 0.5 |
-
-2.5 到 3 天，一个星期有余。建议排在这份计划的第一位，因为它当天就能出第一个端到端数字。
-
-## 3. 排期
-
-| 天 | grid_net | edge_combine |
+| 项 | grid_net pair | edge_combine |
 | --- | --- | --- |
-| 1 | 读上游，定 shape | 接缝定位 |
-| 2 | 参考实现 + 主机测试 | 接线 + 回退 |
-| 3 | forward kernel | parity |
-| 4 | forward kernel | 端到端 A/B，出结论 |
-| 5 | binding + DCU 精度 | 转去 grid_net，或做替代路线 |
-| 6 | 接缝 | |
-| 7 | 缓冲（DCU 数值调试通常吃满） | |
+| 计算类型 | 两个投影收缩夹一个逐点乘 | 项表驱动的逐元素 FMAD |
+| 是否 GEMM 类 | 是，`(G×P)@(P×C)` 两次，grid 轴即 flash attention 的序列轴 | 否，没有收缩轴 |
+| 能否片上做完 | 能。边粒度驻留寄存器，grid 轴按行分块过 LDS | 能。单边 4 KB 级别，一趟流式，不需要 LDS 分块 |
+| 算子现状 | 本仓库没有；上游 CUDA 与 Triton 两版在 DCU 上都不可用 | 已完成，DCU 精度/延迟/算子级 e2e 都有 |
+| 剩余工作量 | forward 5 天，加 backward 7 天 | 接缝 2.5 到 3 天 |
+| 一周能否做完 | forward 加接缝能；forward 加 backward 很紧 | 能，且建议先做 |
+| 要省的资源 | grid field 的物化与三次读写 | pass 数（k 趟合 1 趟） |
 
-两周可以让两个都走到 L4。一周只能到：`edge_combine` 完整，`grid_net` forward 加接缝。
+## 5. 排期
 
-## 4. 前置条件
+先做 edge_combine，它的算子已经完成，第 3 天就能拿到端到端数字。grid_net 排在其后。
+
+| 天 | 工作 | 产出 |
+| --- | --- | --- |
+| 1 | edge_combine 接缝定位 | 命中的 Python 行，每条链的长度 |
+| 2 | edge_combine 接线与回退条件 | 分支合进模型，默认关闭 |
+| 3 | parity 与端到端 A/B | 第一个 L4 数字，决定这条路继续还是停在算子级 |
+| 4 | grid_net 读上游，定 shape | P、G、f、C 固定成模板参数 |
+| 5 | grid_net 参考实现与主机契约测试 | L0 通过 |
+| 6 | grid_net forward kernel | 单个形状跑通 |
+| 7 | 缓冲 | DCU 数值调试通常吃满 |
+| 8 | binding、精度测试、接缝 | L1 与 L3 |
+
+按 5 个工作日算，第 3 天 edge_combine 到 L4，第 5 天 grid_net 到参考实现。两周可以让 grid_net 的
+forward 接缝也落地。
+
+## 6. 前置条件
 
 构建要能跑。上一轮 `setup.py` 卡在 `tileable` 重定义，已经修掉，但还没在 DCU 上重新编过，
 这是所有排期的第 0 天。
@@ -218,7 +237,7 @@ out[e,r,c] = Σ_t coef_t · Π_f factor_{t,f}[e, …]
 
 DCU 上没有 `torch.ops.deepmd.*`，上游 native 融合一个都用不上，所以两个算子都要在本仓库里写。
 
-## 5. 目标如果只是端到端提速
+## 7. 目标如果只是端到端提速
 
 两个算子加起来，端到端大概在 −20 到 −50 ms（1.02 到 1.04 倍）。真正的大头是
 `execution-model.md` 里的 G2 槽位段，580.0 ms / 47.6%，对应 C7 那条线。两条接缝打通之后，
