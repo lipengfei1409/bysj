@@ -1,7 +1,7 @@
 # DPA4 算子融合与接入计划
 
-范围：把 `edge_combine` 接进 DPA4 的模型图，再把 grid pair（`from_grid(to_grid(l)·to_grid(r))`）
-做成 DCU 上的算子并接入。两个算子的收益口径不同，第 5 节里对照。
+范围：把 `edge_combine` 接进 DPA4 的模型图，再把 grid pair（`from_grid(to_grid(l)·to_grid(r))`，
+节点级）做成 DCU 上的算子并接入。两个算子的收益口径不同，第 5 节里对照。
 
 ## 1. edge_combine 的作用
 
@@ -112,7 +112,7 @@ trace 里反向的 `aten::mul` 有 10.49 ms 挂在 `MulBackward0` 下面，说�
 `fill_` 审计 75.4 ms、C5 55.4 ms。
 同形链在 profile 里散布在多个模块，接缝可能要开两处以上，第 1 天的定位结果决定工作量。
 
-## 3. grid_net pair
+## 3. grid_net 融合算子设计与计划
 
 ### 3.1 它算什么
 
@@ -125,101 +125,161 @@ out[n,p,c] = Σ_g F[g,p] · lg[n,g,c] · rg[n,g,c]
 ```
 
 `T` 是 to_grid 矩阵，`F` 是 from_grid 矩阵，两者都是常数（`projector` 的 buffer，没有参数梯度）。
+接缝传给算子的 `F` 是转置好的 `_from_grid_t`（`grid_net.py:753` 的 register_buffer），两个投影表
+在 kernel 里都按 grid 点行主序读。
+
+n 是节点，不是边。`message_node_grid_product` 的调用点 `so2.py:1817` 在注意力归约之后，`out`
+已经是 `(N, D, C_wide)`；FFN 的两处也在节点张量上。trace 里 to_grid einsum 的 batch 维是 3000，
+旧版把 n 写成 181838 条边，按 trace 改正。
+
+三处调用同一个表达式，共用一个接缝入口 `pair_grid`：
+
+| 实例 | 调用点 | 进接缝的操作数 |
+| --- | --- | --- |
+| `message_node_grid_product`（GridProduct）×3 | `so2.py:1817` | FrameExpand 后的 `(N,16,1,K·64)`，帧宽 192 |
+| `ffns[0].act`（GridBranch）×3 | FFN 激活 | `so3_linear_1` 出 `(N,16,1,1152)`，self 拆半后各过一次通道投影，帧宽 `K·192` |
+| `output_ffn.act`（GridMLP）×1 | `forward_scalar` | 本 checkpoint 的推理走解析 scalar 路径，不出网格 |
+
+GridBranch 在 `n_branches == 1` 时也走 `pair_grid`（`grid_net.py:492` 的判定，本 checkpoint 的
+router einsum 轴就是 1），GridMLP 在自身两个通道投影之后走。接缝写一处，六个全量实例全部命中。
+
+### 3.2 尺寸与字节
 
 本 checkpoint（`dpa4-air.txt`：`lmax=3, mmax=1, channels=64`）的具体尺寸：
 
 | 符号 | 含义 | 本 checkpoint 取值 | 怎么来的 |
 | --- | --- | ---: | --- |
-| E | 边数，即 `n` | 181838 | trace 与 `operators.md` 的生产尺寸 |
-| P | 系数槽数，`coeff_dim · n_frames` | 48 | `3·(lmax+1)² = 3·16`，与 `SUPPORTED_SLOTS` 里的 48 对上 |
+| N | 节点数，即 `n` | 3000 | trace 里 to_grid einsum 的 batch 维 |
+| P | 系数槽数，`coeff_dim · n_frames` | 48 | `3·(lmax+1)² = 3·16` |
 | coeff_dim | packed SO(3) 系数维度 | 16 | `(lmax+1)²` |
 | n_frames | 帧数，frame_set `[0,-1,+1]` | 3 | `kmax=1` 决定 |
-| C | 通道数 | 64 | 配置里的 `channels` |
+| C | 进接缝的通道宽 | 64 或 192 | message node 64；GridBranch 192，router einsum 与 `so3_linear_1` 的 1152 输出都指向 `C_h=192` |
 | G | grid 点数 | 152 | Lebedev 9 精度 38 点 × gamma 采样 4 |
-| F | focus 维 | 运行期读 `coeff.shape[2]` | kernel 必须按运行期值分档 |
+| F | focus 维 | 1 | trace 的 `(N,D,F,K,C)` 视图里 n_focus 轴是 1 |
 
 `G = 152` 的推导在 `deepmd/dpmodel/descriptor/dpa4_nn/projection.py`：`required_precision = 3·lmax = 9`
 命中 `LEBEDEV_PRECISION_TO_NPOINTS[9] = 38`，`n_gamma = 3·kmax + 1 = 4`，两者相乘。
 
-张量形状（F 记为 f）：
+张量与每步字节（fp32，F=1）：
 
-| 名字 | shape | 每边字节（f=1） |
-| --- | --- | ---: |
-| left, right | `(E, P, f, C)` | 12.3 KB |
-| grid 中间量 lg, rg | `(E, G, f, C)` | 38.9 KB |
-| out | `(E, P, f, C)` | 12.3 KB |
-| T | `(G, P)` | 共 29 KB，常数 |
-| F | `(P, G)` | 共 29 KB，常数 |
+| 张量 | shape | message node（×3） | GridBranch（×3） |
+| --- | --- | ---: | ---: |
+| left, right | `(N, P, C)` | 36.9 MB 每个 | 110.6 MB 每个 |
+| lg, rg（只有 eager 物化） | `(N, G, C)` | 116.7 MB 每个 | 350.1 MB 每个 |
+| 逐点乘积（只有 eager 物化） | `(N, G, C)` | 116.7 MB | 350.1 MB |
+| out | `(N, P, C)` | 36.9 MB | 110.6 MB |
+| T, F_t | `(G, P)`，29 KB 每个 | 常数 | 常数 |
 
-### 3.2 不融合时多做了什么
-
-grid field 每边 38.9 KB，是系数操作数 12.3 KB 的 3.2 倍。稠密组合要写一次、读两次（逐点乘读、
-反向投影读），再叠加 einsum 跨非相邻轴带来的全尺寸 layout copy。
+eager 每步在 grid 路径上写约 5.7 GB、读约 3.3 GB，合计 9 GB 上下：message 每实例写 lg、rg、
+乘积三份 116.7 MB，branch 每实例写四份 350.1 MB（多出的一份是 `n_branches=1` 时 router einsum
+对乘积的复制），einsum 的布局 copy 另算。融合后每步只读写操作数与输出，约 1.3 GB。
+计算量不变：每 `(n,c)` 约 `6·G·P` flop，全步约 10^11 FLOP，收益全部来自少搬的字节。
 
 `deepmd/pt_expt/kernels/cuda/dpa4/grid_pair.py` 的注释写 39 倍，`grid_pair.cu` 写 6 到 10 倍，
-两个口径对不上。按本 checkpoint 的 (152, 48) 算是 3.2 倍，计划只用这个数。
+两个口径对不上。按本 checkpoint 的 `(152, 48)` 算是 3.2 倍，计划只用这个数。
 
-### 3.3 片上账
+### 3.3 算子接口
 
-寄存器（forward，一条 wave 负责一条边）：
+```cpp
+// kernels/grid_pair/grid_pair.cpp，第二个入口迟一版
+torch::Tensor grid_pair(Tensor left, Tensor right, Tensor to_grid, Tensor from_grid_t);
+std::tuple<Tensor, Tensor> grid_pair_backward(Tensor grad_out, Tensor left, Tensor right,
+                                              Tensor to_grid, Tensor from_grid_t);
+```
+
+| 量 | 约束 | 本 checkpoint |
+| --- | --- | --- |
+| left, right | `(N, P, C)`，fp32，连续，同 shape | P=48；C=64 或 192 |
+| to_grid, from_grid_t | `(G, P)`，fp32，连续 | 都是 152×48，转置 buffer 上游已备好 |
+| out | `(N, P, C)` | 同 left |
+| G, C | 运行期参数，`C % 32 == 0` | 152；64 / 192 |
+| P | 模板参数 | 48 |
+
+输入从 `(N, D, 1, K·C)` 来：张量连续时把 `(D, K)` 合并成 p 就是 `(N, P, C)`，reshape 免费；
+`fndc` 布局先过 `_to_ndfc` 的 permute，那份 copy 在系数侧，量级小。判定上游已经写好：
+`_pair_grid`（`grid_net.py:1034`）检查 fp32 projector、`c_wide % 32`、两操作数同 shape、非训练、
+`F == 1`、`_grid_pair_fn` 非空，算子侧只补 `P in SUPPORTED_SLOTS` 一档。
+
+P=48 的编译期常量（照上游 `group_for` / `block_rows` 推）：
+
+| 常量 | forward | backward |
+| --- | --- | --- |
+| GROUP（lane 分片） | 1，3 数组 × 48 = 144 ≤ 150 | 2，5 数组、slice 24，5×24 = 120 ≤ 150 |
+| CPW（每 warp 通道数） | 32 | 16 |
+| SL（每 lane 系数数） | 48 | 24 |
+| GB（每趟 LDS 行数） | 64 行，64×384 B = 24 KB 整 | 64 行 |
+
+wave 宽度：上游按 warp32 写（`kWarp = 32`、`__shfl_xor_sync`），DCU 是 wave64。逻辑 warp 定为
+32 lane，一个 wave64 放两个逻辑 warp，两半各管各的通道。GROUP=1 时前向没有任何 shuffle；
+backward 唯一的 reduce 步长是 16，`lane ^ 16` 落在半波内，两个逻辑 warp 互不串扰。
+`__syncthreads()` 按 128 线程的 block 走，一个 block 两个 wave64、一份 24 KB LDS。
+
+### 3.4 片上账
+
+寄存器（每个 lane，forward）：
 
 | 数组 | 元素 | 说明 |
 | --- | ---: | --- |
-| left | P·C = 3072 float | 12.3 KB |
-| right | P·C = 3072 float | 12.3 KB |
-| out | P·C = 3072 float | 12.3 KB |
-| 合计 | 9216 float = 36.9 KB | 除 64 lane 得 144 float/lane |
+| left | SL = 48 float | 该 lane 负责的那一个通道 |
+| right | SL = 48 float | |
+| acc | SL = 48 float | 输出累加 |
+| 合计 | 144 float/lane | `kRegisterBudget = 150` 之内 |
 
-144 与上游的 `kRegisterBudget = 150` 对得上，说明这套切分在我们这边同样成立。DCU 上
-wave64、一个 CU 64 KB 寄存器堆，一条 wave 吃 144 reg/lane 还剩余量给 staging 与地址。
+backward 是 5 个数组（left、right、grad_out、g_left、g_right），GROUP=2 切半后 5×24 = 120，
+同样在预算内。LDS 每块 24 KB，放 T 与 F 各 64 行，152 行分 64+64+24 三趟。
 
-LDS（两张投影表）：`2 · G · P · 4 = 2 · 152 · 48 · 4 = 58.4 KB`。dtk 的 LDS 是 64 KB/CU，
-放下两个张量就没有空间给设备栈和其他用途，所以按行分块：
-一行需要 `T[g,:]` 与 `F[g,:]`，`(48+48)·4 = 384 B`，24 KB 预算可放 64 行，152 行分 3 块。
+结论：能在片上做完。grid 轴不落 HBM，每个 `(node, channel 块)` 对读一次操作数、写一次输出，
+lg、rg、乘积全在寄存器与 shuffle 里。并行度：N=3000，每 warp 管 CPW 个通道，message node
+每实例 6000 个 warp（`3000×64/32`），GridBranch 每实例 18000 个（`3000×192/32`），按 128 线程
+一块是 1500 到 4500 块，填充足够。
 
-结论：能在片上做完。grid 轴不落 HBM，系数操作数常驻寄存器，与上游同一套二维切分
-（`CPW` 通道 × `GROUP` 系数切片）。DCU 上一个 block 4 条 wave 就是 4 条边并行，prologue 各一次
-LDS 分块。
-
-### 3.4 是不是 GEMM 类
+### 3.5 是不是 GEMM 类
 
 是。核心是两次 `(G×P) @ (P×C)` 收缩夹一次逐点乘，grid 轴充当序列轴，结构与 flash attention 相同。
-按 DUMMA 看，单边前向是 `M=G=152, N=C=64, K=P=48` 的两个 GEMM，K 只有 6 个 k8。
+按 DUMMA 看，单节点前向是 `M=G=152, N=C, K=P=48` 的两个 GEMM，K 只有 6 个 k8。
 
-建议第一版不走 DUMMA：P=48 太窄，中间量又不落 HBM，收益主要在访存，FFMA 版先把结构跑对
+第一版不走 DUMMA：P=48 太窄，中间量又不落 HBM，收益主要在访存，FFMA 版先把结构跑对
 （上游 CUDA 版也是寄存器驻留的 FFMA 走法）。第二版再把投影换 m16n16k8，量一次再决定。
 
-### 3.5 现状与阻塞
+### 3.6 上游现状与接缝
 
 | 来源 | 位置 | DCU 可用性 |
 | --- | --- | --- |
-| 上游 native inference | `source/op/pt/dpa4/grid_pair.cu`，`P ∈ {12,27,48,75,108}` | 否，native 只在 `USE_CUDA_TOOLKIT AND DEEPMD_TORCH_HAS_CUDA` 下构建 |
-| 上游 Triton training | `deepmd/pt_expt/kernels/triton/sezm/grid_pair.py`，含一阶与二阶 | 否，本机 LLVM 17 编不了 Triton 3.5 的 IR |
+| 上游 native inference | `source/op/pt/dpa4/grid_pair.cu`，`P ∈ {9,12,27,48,75,108,147}` 七档 | 否，native 只在 CUDA toolkit 下构建 |
+| 上游 Triton training | `deepmd/pt_expt/kernels/triton/sezm/grid_pair.py`，`P ≥ 75` 才绑，含一阶与二阶 | 否，本机 LLVM 17 编不了 Triton 3.5 的 IR |
 | 本仓库 | 无 | 要自己写 |
 
-接缝有三处调用同一个核心表达式：`GridProduct`（无参节点积）、`GridMLP`（多项式 grid MLP）、
-`GridBranch`（单分支 mixer，softmax 在这里恒为 1）。第一版只接 `GridProduct`。
+接缝上游已经留好。推理时 `SO3GridNet._forward` 把 `self._pair_grid` 作为 `pair_grid` 传进
+grid_op（三个 op 的用法见 3.1），`_pair_grid` 的推理分支调 `self._grid_pair_fn`。绑定点在
+`BaseGridNet.__init__`（`grid_net.py:716-731`，条件是 `cuda_infer_level() >= 1`、`op_available()`、
+slots 命中、fp32 projector）；pt_expt 侧等价入口是 `_bind_grid_pair`。
 
-### 3.6 开发步骤与工期
+我们的接法：在这个绑定块后面加一个 DCU 分支，条件同四条，算子来自本仓库的 shim
+（`python/kernels/grid_pair.py` 包 `_C` 的绑定）。v1 的绑定条件里排除 `op_type == "mlp"`：
+`forward_scalar`（`grid_net.py:841`）在 `_grid_pair_fn` 非空时会切到全量 grid 路径，而
+output_ffn.act 在本 checkpoint 走的是解析 scalar 路径（trace 里它没有出网格 einsum），先不惊动它，
+两个分支量完再决定放开。
+
+### 3.7 开发步骤与工期
 
 | 步 | 产物 | 天数 |
 | --- | --- | ---: |
-| 1 | 读 `grid_pair.cu` 与 `projection.py`，把 P、G、f、C 从 checkpoint 里读出来固定成模板参数 | 0.5 |
+| 1 | 读 `grid_pair.cu` 与 `projection.py`，P=48 固定成模板参数，G、C 走运行期 | 0.5 |
 | 2 | `python/reference/grid_pair.py` 参考实现 + `tests/python` 主机契约测试（对 einsum 稠密组合） | 0.5 |
-| 3 | `kernels/grid_pair/grid_pair.cpp` forward：warp per edge，LDS 按 24 KB 分 3 块走 grid | 2 |
-| 4 | binding（`grid_pair_bind`）+ DCU 精度测试，对 torch 稠密组合 rtol 1e-5，累加顺序按 g 递增 | 1 |
-| 5 | 接缝：`GridProduct.call` 里按 `P in SUPPORTED` 与 dtype 判定，命中走算子，否则回退 | 1 |
-| 6 | backward：`ggo`、`g2_l`、`g2_r` 共享同一次 walk（trilinear） | 2 |
+| 3 | `kernels/grid_pair/grid_pair.cpp` forward：warp 管一个 (node, channel 块)，LDS 24 KB 分 3 趟走 grid | 2 |
+| 4 | binding（`grid_pair_bind`）+ DCU 精度测试，对 torch 稠密组合 rtol 1e-5，g 递增累加 | 1 |
+| 5 | 接缝：`_grid_pair_fn` 加 DCU 分支，六个实例命中，`--fused on/off` A/B | 1 |
+| 6 | backward：`g_left`、`g_right` 与上游梯度共享同一次 walk，GROUP=2 | 2 |
 
 forward 到接缝 5 天，加 backward 7 天。一周做 forward 加接缝是可行的，前提是第 4 天就在 DCU 上
 跑通第一个形状，不能等 kernel 全写完再上机。
 
 风险项：
 
-`P` 有 7 个取值，第一版只支持 48，其余全部回退，接缝里要写清楚。
-`F` 与 widened operand（`n_branches·C`）会让 C 变成运行期量，kernel 要按 C 分档，否则要重编。
-二阶（力损失的曲率）是另一套 kernel，本周不做，autograd 阶段先用稠密组合兜底。
-数值要按 IEEE fp32、g 递增顺序累加，和上游一致，否则 DCU 上的逐位对照过不了。
+`P` 七档里 v1 只编 48，其余在 shim 里返回 None，接缝自然落回稠密组合。
+`C` 是运行期量（64、192，output_ffn 将来放开还有 384），kernel 按 32 的倍数循环，不按 C 重编。
+二阶（力损失的曲率）是另一套 kernel，本周不做，训练图先用稠密组合兜底。
+数值按 IEEE fp32、g 递增顺序累加，与上游 CUDA 版一致，主机契约测试按同一顺序对齐。
 
 ## 4. conv 与 grid_net 的调用图
 
@@ -233,17 +293,24 @@ forward 到接缝 5 天，加 backward 7 天。一周做 forward 加接缝是可
 ```
 SeZMInteractionBlock._run_so2_unit_impl        block.py:810
 └── SO2Convolution.forward                     so2.py:1778          50.6 ms
-    ├── edge_message   （gather + 局部旋转 + radial mixer）  so2.py:2303   24.5 ms
-    ├── so2_message    （逐边 SO(2) 混合栈）                so2.py:2402   24.5 ms
-    │   ├── _so2_mixing_layers  （norm → 线性 → 门控 → 残差）so2.py:2571   19.5 ms
-    │   └── message_node_grid_product（grid_net，GridProduct）
-    ├── forward_attention     （注意力路径）                 so2.py:1876   37.8 ms
+    ├── forward_attention     （注意力路径）    so2.py:1876          37.8 ms
+    │   ├── so2_message（逐边 SO(2) 混合栈，调用点 2012）   so2.py:2402   24.5 ms
+    │   │   ├── edge_message（gather + 局部旋转 + radial mixer，调用点 2084） so2.py:2303
+    │   │   └── _so2_mixing_layers（norm → 线性 → 门控 → 残差） so2.py:2571   19.5 ms
     │   ├── attention_qk                                     so2.py:2141    2.9 ms
     │   ├── attention_weights （分段门控 softmax）            so2.py:2160   10.0 ms
     │   ├── forward_attention_dense（加权 + dst 归约）        so2.py:2049   37.6 ms
     │   └── attention_head_gate                              so2.py:2259    2.0 ms
+    ├── message_node_grid_product（grid_net，GridProduct）    so2.py:1817
     └── _so2_rotate_back    （逆旋转）                       so2.py:2709    0.8 ms
+```
 
+旧树把 `edge_message`、`so2_message`、`message_node_grid_product` 的嵌套写错了：`so2_message`
+在 `forward_attention` 里调用（`so2.py:2012`），`edge_message` 在 `so2_message` 里调用
+（`so2.py:2084`），`message_node_grid_product` 是 `SO2Convolution.forward` 的第 3 步
+（`so2.py:1817`），与 aggregate 平级。
+
+```
 SO3GridNet.forward                            grid_net.py:805      21.8 ms
 └── _forward                                  grid_net.py:845      24.4 ms
     ├── FrameExpand.forward                   grid_net.py:622       1.8 ms
@@ -271,12 +338,14 @@ descriptor: DescrptSeZM
       message_node_grid_product: SO3GridNet(grid_op=GridProduct)
       pre_focus_mix / post_focus_mix: SO3Linear
     ffns[0]: EquivariantFFN(so3_linear_1, act=SO3GridNet(grid_op=GridBranch), so3_linear_2)
+      （单分支，C_h=192）
   output_ffn: EquivariantFFN(so3_linear_1, act=SO3GridNet(grid_op=GridMLP), so3_linear_2)
+      （推理 trace 走 forward_scalar 的解析 scalar 路径，不出网格）
   fitting_net: SeZMEnergyFittingNet(GLUFittingNet)
 ```
 
 grid_net 一共 7 个 `SO3GridNet` 实例：3 个 block 各一个 `GridProduct` 和一个 `GridBranch`，再加顶层一个 `GridMLP`。
-三处都用同一个 `SO3GridProjector`（`lmax=3, kmax=1`），所以 P、G 相同，只有 `grid_op` 不同。
+三处都用同一个 `SO3GridProjector`（`lmax=3, kmax=1`），所以 P、G 相同，只差 `grid_op` 与进网格的通道宽。
 
 ### 4.3 conv 每一步做什么
 
@@ -288,7 +357,7 @@ grid_net 一共 7 个 `SO3GridNet` 实例：3 个 block 各一个 `GridProduct` 
 | 块对角乘 | `SO2Linear.forward` `so2.py:401` | 压成 `(F, E, in_dim)`，`_block_diagonal_matmul`（548）按 \|m\| 分块套 `weight_m` | 权重 `192×384` | 10.6 ms |
 | 门控 | `GatedActivation.forward` `activation.py:213` | `sigmoid(gate)` reshape 到 `(F,N,3,64)`，`index_select` 展开到 9 行，再 `x[1:] * gates` | gate `(F,N,9,64)` | 7.4 ms |
 | 残差 | `so2.py:2653-2666` | `residual + scale * x`，`scale` 是 LayerScale | 同 `(F,E,10,64)` | 含在混合栈那一行 |
-| 网格积 | `message_node_grid_product` | 把边消息投到网格、逐点乘、投回 | 见 3.1 | 24.4 ms |
+| 网格积 | `message_node_grid_product` | 把归约后的节点特征投到网格、逐点乘、投回 | 见 3.1 | 24.4 ms |
 | 注意力 logits | `attention_qk` `so2.py:2141` | `(q·k).sum(-1)` | `(E, 1)` 每通道 | 2.9 ms |
 | 门控 softmax | `attention_weights` `so2.py:2160` | 段 max、段和、`exp`、`2·ln env` 折进 logit | `(E, 64)` | 10.0 ms |
 | 加权与归约 | `forward_attention_dense` `so2.py:2049` | `weighted_value` 按 dst 归约，`inv_sqrt_deg` 缩放 | `(E,R)` → `(N,R)` | 37.6 ms |
@@ -320,17 +389,20 @@ grid_net 一共 7 个 `SO3GridNet` 实例：3 个 block 各一个 `GridProduct` 
 
 | 步 | 位置 | 操作 | shape | trace |
 | --- | --- | --- | --- | ---: |
-| 帧展开 | `FrameExpand.forward` `grid_net.py:622` | `(E,D,F,K·C)` 拆成 `(E,D,F,K,C)` | `(E,16,F,192)` → `(E,16,F,3,64)` | 1.8 ms |
-| 配对 | `_prepare_pair` `grid_net.py:892` | 把 left、right 拼成一个操作数，一次投影 | | 3.4 ms |
-| 投影 | `_project_pair` `165` → `_to_grid` `1100` | `(G,P)@(P,F·C)` | → `(E,152,F,64)` | 4.0 + 4.0 ms |
-| 网格积 | `GridProduct.forward` `grid_net.py:184` | 逐点相乘 | `(E,152,F,64)` | 3.3 ms |
-| 反投影 | `_from_grid` `1115` | `(P,G)@(G,F·C)` | → `(E,16,F,3,64)` | 2.1 ms |
-| 帧收缩 | `_contract_frames` `936`、`FrameContract.forward` `560` | | → `(E,16,F,192)` | 1.0 + 0.9 ms |
+| 帧展开 | `FrameExpand.forward` `grid_net.py:622` | `(N,D,F,C)` 乘 frame 权重 | `(N,16,1,64)` → `(N,16,1,192)` | 1.8 ms |
+| 配对 | `_prepare_pair` `grid_net.py:892` | cross 模式把 query、context 各自帧展开后作 left、right | | 3.4 ms |
+| 投影 | `_project_pair` `165` → `_to_grid` `1100` | `(G,P)@(P,N·F·C)`，left、right 各一次 | → `(N,152,1,64)` | 4.0 + 4.0 ms |
+| 网格积 | `GridProduct.forward` `grid_net.py:184` | 逐点相乘 | `(N,152,1,64)` | 3.3 ms |
+| 反投影 | `_from_grid` `1115` | `(P,G)@(G,N·F·C)` | → `(N,16,1,192)` | 2.1 ms |
+| 帧收缩 | `_contract_frames` `936`、`FrameContract.forward` `560` | | → `(N,16,1,64)` | 1.0 + 0.9 ms |
 
-尺寸与字节数见 3.1。三个实例共用同一个 projector，所以 P 与 G 相同，只差 `grid_op`。
+尺寸与字节数见 3.2。三个实例共用同一个 projector，所以 P 与 G 相同，只差 `grid_op` 与通道宽。
+表中 shape 以 message node（C=64）为例；GridBranch 的同一步是 192 通道。
 
-`GridBranch` 的 8.9 ms 比 `GridProduct` 的 3.3 ms 贵，因为它多了 `router` 的一次线性与 softmax，且只取单支。
-`GridMLP` 只有 1.4 ms，因为它只在 `output_ffn` 里调用一次，而前两者每个 block 各调用一次。
+`GridBranch` 的 8.9 ms 比 `GridProduct` 的 3.3 ms 贵，主要因为通道宽是 192，是 message node 64
+的三倍，网格场张量也是它的 3 倍；`n_branches=1` 时 router einsum 还要再写一份网格场。
+`GridMLP` 只有 1.4 ms，因为它在本 checkpoint 的推理里走 `forward_scalar` 的解析 scalar 路径
+（`grid_net.py:841` 的判定），不接触网格。
 
 ### 4.5 与 kernels 的对应
 
@@ -342,7 +414,7 @@ grid_net 一共 7 个 `SO3GridNet` 实例：3 个 block 各一个 `GridProduct` 
 | 加权与 dst 归约（`so2.py:2049`） | `segment_sum` | 已接，11.4 ms / 0.9% |
 | 残差与缩放（`so2.py:2653`） | `edge_combine` | 算子完成，候选接缝 |
 | block 级 `post_so2_norm`（`norm.py:244`） | `edge_combine` | 算子完成，候选接缝 |
-| grid pair（`_project_pair`） | 无 | 要新写，见 `optimize_plan.md` 第 3 节 |
+| grid pair（`_pair_grid` 接缝） | `grid_pair` | 要写，设计与排期在第 3 节 |
 | 力与维里装配（`transform_output.py:450`） | `force_assembly` | 已接，5.53× |
 | 初嵌入散射（`embedding.py:327`） | `gie_zonal_scatter` | 算子完成，无 dispatcher |
 | `GridBranch` 的 router、`GridMLP` 的三层通道线性 | 无 | 未做 |
@@ -385,11 +457,11 @@ for key, spans in per.items():
 | --- | --- | --- |
 | 计算类型 | 两个投影收缩夹一个逐点乘 | 项表驱动的逐元素 FMAD |
 | 是否 GEMM 类 | 是，`(G×P)@(P×C)` 两次，grid 轴即 flash attention 的序列轴 | 否，没有收缩轴 |
-| 能否片上做完 | 能。边粒度驻留寄存器，grid 轴按行分块过 LDS | 能。单边 4 KB 级别，一趟流式，不需要 LDS 分块 |
+| 能否片上做完 | 能。节点粒度驻留寄存器，grid 轴按行分块过 LDS | 能。单边 4 KB 级别，一趟流式，不需要 LDS 分块 |
 | 算子现状 | 本仓库没有；上游 CUDA 与 Triton 两版在 DCU 上都不可用 | 已完成，DCU 精度/延迟/算子级 e2e 都有 |
 | 剩余工作量 | forward 5 天，加 backward 7 天 | 接缝 2.5 到 3 天 |
 | 一周能否做完 | forward 加接缝能；forward 加 backward 很紧 | 能，且建议先做 |
-| 要省的资源 | grid field 的物化与三次读写 | pass 数（k 趟合 1 趟） |
+| 要省的资源 | 网格场的物化：eager 每步写读约 9 GB，融合后 1.3 GB | pass 数（k 趟合 1 趟） |
 
 ## 6. 排期
 
@@ -400,7 +472,7 @@ for key, spans in per.items():
 | 1 | edge_combine 接缝定位 | 命中的 Python 行，每条链的长度 |
 | 2 | edge_combine 接线与回退条件 | 分支合进模型，默认关闭 |
 | 3 | parity 与端到端 A/B | 第一个 L4 数字，决定这条路继续还是停在算子级 |
-| 4 | grid_net 读上游，定 shape | P、G、f、C 固定成模板参数 |
+| 4 | grid_net 读上游，定 shape | P=48 固定成模板参数，G、C 走运行期 |
 | 5 | grid_net 参考实现与主机契约测试 | L0 通过 |
 | 6 | grid_net forward kernel | 单个形状跑通 |
 | 7 | 缓冲 | DCU 数值调试通常吃满 |
