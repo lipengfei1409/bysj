@@ -601,8 +601,10 @@ strip。这一节只排 kernel 侧的改法；计时的口径（三引擎与 roc
 | b[k,n] | 1 | 1125（y 块数） | 1125 | 8（波数） | 8 |
 
 A 链全程零放大；B 的 1125× 是 y-grid 固有（L2 扛，B 片合计 588 KB 常驻）、8× 是波切分
-固有。SMEM 里唯一的浪费不是放大，是 A stage 的写入-读出往返本身（复用 1×，见 9.3 的
-复用账），这就是 A 直读 global 在层次意义上是免费的原因。
+固有。注意 A stage 的 SMEM 复用虽然只有 1×，却不等于过路费：SMEM 层还有第二重职责，
+把 global 侧的跨步读变成 float4 合并读、并把长延迟解耦成 LDS 短延迟。删掉这层（fragment
+直读 global）会把合并读换成按 fragment 形状散布的 global 读，每条装载都吃 global/L2
+长延迟，只会更慢（2026-11-30 判定，见 9.4 第 3 条）。
 
 VM 侧的 `64×64×32` 一族一个 block 装下、成本在 launch，同样不作为调优对象。
 
@@ -670,10 +672,11 @@ block 数装不满机器，dense kernel 不为它们动手。
 1. 确认双缓冲的 -5% 是否真实（preset 20 次均值）；真实则回退双缓冲，恢复交错版 0.495×。
 2. WAVES=4 中间点（已加实例，`DPA4_DENSE_WAVES=4`）：每波 32 行 8 个累加器，装载比
    0.75，2 波/SIMD。两端已测（8 波/ratio1.25 = 0.495，2 波/ratio0.375 = 崩），中间点未测。
-3. 大招：fragment 直接从 global 装载，去掉 LDS 中转与全部屏障。A 面板与 B 片在该形状下
-   都 L2 常驻，装载延迟由在飞 mfma 与 4 波/SIMD 盖住；风险是 B 片每块被 8 波各读一遍
-   （约 5.3 GB/GEMM 的 L2 读）。前提是先验证 `du_load_matrix_sync` 接受全局指针
-   （HIP 泛型地址空间大概率支持，一行实验）。
+3. fragment 直读 global：判负。SMEM 层有两重职责——数据复用（A 1×、B 8×）和访问质量
+   （global 侧 float4 合并读、延迟解耦成 LDS 短延迟）。直读只省掉第一重里 A 的那部分，
+   却把第二重整个丢掉：每条 fragment 装载都吃 global/L2 长延迟，且 fragment 形状的
+   global 读是散布的（A 片 16 行 × 8 列，行距 lda；合并度远低于 staging 的 float4 打包读）。
+   剩余路线收敛为：128×128 tile 与 WAVES=4 两个未测配置 + 找到计数器后的精确定位。
 4. 计数器：rocprofv3 不在 PATH，先 `ls /opt/dtk/bin | grep -i prof` 找真名再跑
    `SQ_INSTS_MFMA`/`SQ_WAVES`/`SQ_INSTS_LDS`。
 
