@@ -92,6 +92,17 @@ def torch_include_flags() -> list[str]:
     return out.stdout.split()
 
 
+def cusparse_include_dirs() -> list[str]:
+    """torch's CUDAContextLight.h includes <cusparse.h>; the header lives in
+    a DTK subdirectory that include_paths('cuda') does not carry."""
+    found = []
+    for pattern in ("/opt/dtk*/include", "/opt/rocm*/include"):
+        for directory in sorted(glob.glob(pattern)):
+            if os.path.exists(os.path.join(directory, "cusparse.h")):
+                found.append(f"-I{directory}")
+    return found[:1]
+
+
 def hip_compat_dir() -> list[str]:
     script = os.path.join(_ROOT, "tools", "hip_compat.py")
     if not os.path.exists(script):
@@ -105,7 +116,7 @@ def build_device_object(source: str, out_obj: str, toolchain: dict[str, str]) ->
     """Compile a device-only object; try hipcc first, then bare clang++."""
     includes = ([f"-I{_ROOT}/include"]
                 + python_include_flags() + torch_include_flags()
-                + hip_compat_dir()
+                + hip_compat_dir() + cusparse_include_dirs()
                 + [f"-I{d}/include" for d in _TOOL_DIRS
                    if os.path.isdir(f"{d}/include")])
     base = ["-O3", "-std=c++17"] + includes
@@ -144,6 +155,9 @@ def unbundle_artifact(toolchain: dict[str, str], workdir: str) -> str | None:
                                               "kernels", "gemm", "*.o")))
     artifacts += sorted(glob.glob(os.path.join(_ROOT, "kernels", "gemm", "*.o")))
     artifacts += sorted(glob.glob(os.path.join(_ROOT, "python", "kernels", "_C*.so")))
+    print(f"  unbundler trying {len(artifacts)} artifact(s): "
+          f"{', '.join(os.path.basename(a) for a in artifacts) or 'none found'}",
+          flush=True)
     for artifact in artifacts:
         for targets in ("hipv4-gfx928", "hipgfx928"):
             for bundle_type in ("io", "o"):
@@ -157,6 +171,9 @@ def unbundle_artifact(toolchain: dict[str, str], workdir: str) -> str | None:
                     print(f"  unbundled {os.path.basename(artifact)} "
                           f"({targets}, -type={bundle_type})", flush=True)
                     return out
+                detail = (result.stderr or result.stdout).strip().splitlines()
+                print(f"  ({targets}/{bundle_type} failed: "
+                      f"{detail[-1] if detail else 'no output'})", flush=True)
     return None
 
 
