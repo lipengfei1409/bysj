@@ -668,19 +668,22 @@ block 数装不满机器，dense kernel 不为它们动手。
    百分比、`SQ_INSTS_LDS`、`SQ_WAVES`。
 7. 终测记回本表；0.85 到 0.95× 是现实目标，1.0× 需要 DirectToLds 级的流水，另立一节。
 
-144000×384×384 的主攻顺序（这个形状的瓶颈是每波每块 10 次同步 LDS 装载约 300 到 400 拍加
-每块 2 次屏障，mfma 利用率约一半）：
+144000×384×384 的主攻顺序（hipprof 实测：bank conflict 15.67%、ALU 63%、mfma
+利用率约一半）：
 
-1. 确认双缓冲的 -5% 是否真实（preset 20 次均值）；真实则回退双缓冲，恢复交错版 0.495×。
-2. WAVES=4 中间点（已加实例，`DPA4_DENSE_WAVES=4`）：每波 32 行 8 个累加器，装载比
-   0.75，2 波/SIMD。两端已测（8 波/ratio1.25 = 0.495，2 波/ratio0.375 = 崩），中间点未测。
-3. fragment 直读 global：判负。SMEM 层有两重职责——数据复用（A 1×、B 8×）和访问质量
-   （global 侧 float4 合并读、延迟解耦成 LDS 短延迟）。直读只省掉第一重里 A 的那部分，
-   却把第二重整个丢掉：每条 fragment 装载都吃 global/L2 长延迟，且 fragment 形状的
-   global 读是散布的（A 片 16 行 × 8 列，行距 lda；合并度远低于 staging 的 float4 打包读）。
-   剩余路线收敛为：128×128 tile 与 WAVES=4 两个未测配置 + 找到计数器后的精确定位。
-4. 计数器：rocprofv3 不在 PATH，先 `ls /opt/dtk/bin | grep -i prof` 找真名再跑
-   `SQ_INSTS_MFMA`/`SQ_WAVES`/`SQ_INSTS_LDS`。
+1. 确认双缓冲的 -5% 是否真实：已确认是噪声（preset 20 次均值 0.491× ≈ 交错版
+   0.495×），不回退。
+2. WAVES=4 中间点：已实测（preset 全表），浅 K 形状 +20% 到 +86%，深 K 形状 -6%；
+   K 深度分派规则已按此实现（waves = k>=384 ? 8 : 4）。
+3. fragment 直读 global：判负。SMEM 层有两重职责（数据复用 + 访问质量），直读丢掉
+   访问质量这重：合并读变散布读、长延迟换不回来。
+4. A stage 转置 + col_major fragment（2026-11-30 解锁）：`du_mma.h` 确认存在
+   `DUFragment<matrix_a, 16, 16, 8, float, col_major>` 及对应装载重载。A stage 改
+   (KT, MT) 转置布局后，装载的 bank 模式从「16 行 8 个起点、2-way 冲突」变为
+   「(k·(MT+pad) + m) mod 32 连续铺满、零冲突」，直击 hipprof 量出的 15.67% 冲突。
+   代价：staging 的 A 写入从 float4 连续写变成拆散的转置写。
+5. 计数器：hipprof 已就位（`tools/hipprof.py`，指标与判读见 gemm.md 第 6 节）；
+   静态指令混合用 `tools/gemm_isa.py`。
 
 改法 4 与 KT 旋钮已落进 `gemm.cpp`：`stage_c` 删掉，edge tile 的 strip 复用第一块 A stage
 （LDS 20.25 → 16.25 KB @KT=8）；整段越界的 wave 跳过 c 加载、fragment 装载与 mma，仍参与
