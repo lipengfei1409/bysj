@@ -530,11 +530,17 @@ __device__ __forceinline__ void dense_body(const DenseGemm& g) {
 //: `Tile<...>::threads` template argument written inline would break parsing
 //: (the second DCU build caught exactly that).
 constexpr int kThreadsW8 = Tile<128, 64, DPA4_DENSE_KT, 8>::threads;
+constexpr int kThreadsW4 = Tile<128, 64, DPA4_DENSE_KT, 4>::threads;
 constexpr int kThreadsW2 = Tile<128, 64, DPA4_DENSE_KT, 2>::threads;
 
 __global__ void __launch_bounds__(kThreadsW8)
 dense_kernel_128x64_w8(const DenseGemm g) {
     dense_body<Tile<128, 64, DPA4_DENSE_KT, 8>>(g);
+}
+
+__global__ void __launch_bounds__(kThreadsW4)
+dense_kernel_128x64_w4(const DenseGemm g) {
+    dense_body<Tile<128, 64, DPA4_DENSE_KT, 4>>(g);
 }
 
 __global__ void __launch_bounds__(kThreadsW2)
@@ -554,15 +560,17 @@ inline void launch(const DenseGemm& g, hipStream_t stream = 0) {
                     static_cast<unsigned>((g.m + MT - 1) / MT));
     int waves = 8;
     if (const char* env = std::getenv("DPA4_DENSE_WAVES")) {
-        if (std::atoi(env) == 2) {
-            waves = 2;
+        const int parsed = std::atoi(env);
+        if (parsed == 2 || parsed == 4) {
+            waves = parsed;
         }
     }
     if (std::getenv("DPA4_DEBUG_GEMM") != nullptr) {
         hipFuncAttributes attributes{};
-        const void* kernel = waves == 2
-                                 ? reinterpret_cast<const void*>(&dense_kernel_128x64_w2)
-                                 : reinterpret_cast<const void*>(&dense_kernel_128x64_w8);
+        const void* kernel = waves == 8
+                                 ? reinterpret_cast<const void*>(&dense_kernel_128x64_w8)
+                                 : (waves == 4 ? reinterpret_cast<const void*>(&dense_kernel_128x64_w4)
+                                               : reinterpret_cast<const void*>(&dense_kernel_128x64_w2));
         if (hipFuncGetAttributes(&attributes, kernel) == hipSuccess) {
             std::printf(
                 "dense gemm: tile=%dx%dx%d waves=%d regs=%d static_lds=%zu B "
@@ -575,6 +583,8 @@ inline void launch(const DenseGemm& g, hipStream_t stream = 0) {
     }
     if (waves == 2) {
         hipLaunchKernelGGL(dense_kernel_128x64_w2, grid, kThreadsW2, 0, stream, g);
+    } else if (waves == 4) {
+        hipLaunchKernelGGL(dense_kernel_128x64_w4, grid, kThreadsW4, 0, stream, g);
     } else {
         hipLaunchKernelGGL(dense_kernel_128x64_w8, grid, kThreadsW8, 0, stream, g);
     }

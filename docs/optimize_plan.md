@@ -637,6 +637,10 @@ block 数装不满机器，dense kernel 不为它们动手。
 | (KT=16, WAVES=8) | 0.646× | 53 | 29184 B | 噪声：屏障数不是瓶颈 |
 | (KT=16, WAVES=2) | 0.383× | 144 | 29184 B | 判负：4 波/CU（每 SIMD 1 波），同步 LDS 装载把 SIMD 打空；LDS 流量占用率本来就只有约 1.3%，等待才是瓶颈 |
 
+模型形状 144000×384×384 的实测（fragment 双缓冲版，单次迭代，20 次均值待 preset 确认）：
+0.470×（7.04 TF，6.032 ms），对交错版的 0.495×（7.56 TF）约 -5%，与「等价重构 + 37 个寄存器
+开销」的预判一致；占用不变（16 波/CU，4 波/SIMD）。优化主攻见下。
+
 顺序（按这组数重排）：
 
 1. 改法 4：per-wave 边界 + 删 `stage_c`。（已落）
@@ -648,6 +652,19 @@ block 数装不满机器，dense kernel 不为它们动手。
 6. 计数器判读（下次反直觉时先跑再改，本轮已付学费）：`SQ_INSTS_MFMA×4096/duration` 对峰值的
    百分比、`SQ_INSTS_LDS`、`SQ_WAVES`。
 7. 终测记回本表；0.85 到 0.95× 是现实目标，1.0× 需要 DirectToLds 级的流水，另立一节。
+
+144000×384×384 的主攻顺序（这个形状的瓶颈是每波每块 10 次同步 LDS 装载约 300 到 400 拍加
+每块 2 次屏障，mfma 利用率约一半）：
+
+1. 确认双缓冲的 -5% 是否真实（preset 20 次均值）；真实则回退双缓冲，恢复交错版 0.495×。
+2. WAVES=4 中间点（已加实例，`DPA4_DENSE_WAVES=4`）：每波 32 行 8 个累加器，装载比
+   0.75，2 波/SIMD。两端已测（8 波/ratio1.25 = 0.495，2 波/ratio0.375 = 崩），中间点未测。
+3. 大招：fragment 直接从 global 装载，去掉 LDS 中转与全部屏障。A 面板与 B 片在该形状下
+   都 L2 常驻，装载延迟由在飞 mfma 与 4 波/SIMD 盖住；风险是 B 片每块被 8 波各读一遍
+   （约 5.3 GB/GEMM 的 L2 读）。前提是先验证 `du_load_matrix_sync` 接受全局指针
+   （HIP 泛型地址空间大概率支持，一行实验）。
+4. 计数器：rocprofv3 不在 PATH，先 `ls /opt/dtk/bin | grep -i prof` 找真名再跑
+   `SQ_INSTS_MFMA`/`SQ_WAVES`/`SQ_INSTS_LDS`。
 
 改法 4 与 KT 旋钮已落进 `gemm.cpp`：`stage_c` 删掉，edge tile 的 strip 复用第一块 A stage
 （LDS 20.25 → 16.25 KB @KT=8）；整段越界的 wave 跳过 c 加载、fragment 装载与 mma，仍参与
