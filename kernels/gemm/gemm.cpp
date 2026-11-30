@@ -334,21 +334,21 @@ __device__ __forceinline__ void dense_body(const DenseGemm& g) {
         }
     }
 
+    // Staged blocks are processed in pairs, so each fragment set index is a
+    // literal: a runtime set index makes the fragment arrays dynamically indexed,
+    // which lands them in scratch memory (the second DCU build ran at 0.13x
+    // because of exactly that).
+    const int n_blocks = static_cast<int>((k_total + G::kt - 1) / G::kt);
+    const int n_pairs = n_blocks / 2;
+
     // Prefetch block 1's global reads: the first pair body stages it into
-    // buffer 1 behind the first burst.
+    // buffer 1 behind the first burst.  Invariant entering a pair: set 0 holds
+    // staged block 2p, buffer 0 stages it, and regs_a/regs_b hold block 2p+1's
+    // global reads.
     if (n_blocks > 1) {
         stage_block<G>(false, g, m0, n0, G::kt, nullptr, nullptr, regs_a, regs_b,
                        a_aligned, b_aligned);
     }
-
-    // Staged blocks are processed in pairs, so each fragment set index is a
-    // literal: a runtime set index makes the fragment arrays dynamically indexed,
-    // which lands them in scratch memory (the second DCU build ran at 0.13x
-    // because of exactly that).  Invariant entering a pair: set 0 holds staged
-    // block 2p, buffer 0 stages it, and regs_a/regs_b hold block 2p+1's global
-    // reads.
-    const int n_blocks = static_cast<int>((k_total + G::kt - 1) / G::kt);
-    const int n_pairs = n_blocks / 2;
 
     for (int pair = 0; pair < n_pairs; ++pair) {
         const size_t k0 = static_cast<size_t>(pair) * (2 * G::kt);
