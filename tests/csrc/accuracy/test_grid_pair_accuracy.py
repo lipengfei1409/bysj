@@ -32,11 +32,12 @@ def _check(actual: torch.Tensor, expected: torch.Tensor) -> None:
 )
 class GridPairDCUAccuracyTests(unittest.TestCase):
     def test_full_and_partial_node_counts(self):
-        # (N, C, G): N=1 single warp row, N=7 exercises the dead warps of the
-        # last block, 3000 is the production node count, C=192 is the GridBranch
-        # width after its projections, G=8 is a single staged block.
+        # (N, C, G): N=1 single warp, N=7 exercises the dead warps of the last
+        # block, 3000 is the production node count, C=192 is the GridBranch
+        # width after its projections, C=96 overruns the second 64-lane channel
+        # block (the mask path), G=8 is a single staged block.
         for n, c, g in ((1, 64, 152), (7, 64, 152), (3000, 64, 152),
-                        (64, 192, 152), (5, 32, 8)):
+                        (64, 192, 152), (3, 96, 152), (5, 32, 8), (5, 64, 8)):
             with self.subTest(shape=(n, c, g)):
                 torch.manual_seed(n * 7 + c)
                 left = torch.randn(n, 48, c, device="cuda")

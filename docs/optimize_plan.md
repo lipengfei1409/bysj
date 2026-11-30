@@ -209,10 +209,12 @@ P=48 的编译期常量（照上游 `group_for` / `block_rows` 推）：
 | SL（每 lane 系数数） | 48 | 24 |
 | GB（每趟 LDS 行数） | 64 行，64×384 B = 24 KB 整 | 64 行 |
 
-wave 宽度：上游按 warp32 写（`kWarp = 32`、`__shfl_xor_sync`），DCU 是 wave64。逻辑 warp 定为
-32 lane，一个 wave64 放两个逻辑 warp，两半各管各的通道。GROUP=1 时前向没有任何 shuffle；
-backward 唯一的 reduce 步长是 16，`lane ^ 16` 落在半波内，两个逻辑 warp 互不串扰。
-`__syncthreads()` 按 128 线程的 block 走，一个 block 两个 wave64、一份 24 KB LDS。
+wave 宽度：上游按 warp32 写（`kWarp = 32`、`__shfl_xor_sync`），DCU 的 wavefront 是 64
+（warpSize=64）。核直接用硬件 warp 拥有一个 (node, channel block)：lane = 通道，GROUP=1 下每
+lane 三组 48 个系数，前向没有任何 shuffle，正确性与 wave 宽度无关。channel block 允许超出
+c_wide（接缝只承诺 32 的倍数），超出的 lane 不读不算不写。backward 的 GROUP=2 把每 lane 系数
+砍到 24，唯一的规约步长是 32，在 wave64 里就是一条普通的全波 shuffle。`__syncthreads()` 按
+128 线程的 block 走，一个 block 两个 warp、一份 24 KB LDS。
 
 ### 3.4 片上账
 
@@ -228,10 +230,10 @@ backward 唯一的 reduce 步长是 16，`lane ^ 16` 落在半波内，两个逻
 backward 是 5 个数组（left、right、grad_out、g_left、g_right），GROUP=2 切半后 5×24 = 120，
 同样在预算内。LDS 每块 24 KB，放 T 与 F 各 64 行，152 行分 64+64+24 三趟。
 
-结论：能在片上做完。grid 轴不落 HBM，每个 `(node, channel 块)` 对读一次操作数、写一次输出，
-lg、rg、乘积全在寄存器与 shuffle 里。并行度：N=3000，每 warp 管 CPW 个通道，message node
-每实例 6000 个 warp（`3000×64/32`），GridBranch 每实例 18000 个（`3000×192/32`），按 128 线程
-一块是 1500 到 4500 块，填充足够。
+结论：能在片上做完。grid 轴不落 HBM，每个 `(node, channel block)` 对读一次操作数、写一次输出，
+lg、rg、乘积全在寄存器与 shuffle 里。并行度：N=3000，一个 warp（64 通道）管一个 channel
+block，message node 每实例 3000 个 warp（C=64 一块），GridBranch 每实例 9000 个（C=192 三块），
+按 2 warp 一块是 1500 到 4500 块，填充足够。
 
 ### 3.5 是不是 GEMM 类
 

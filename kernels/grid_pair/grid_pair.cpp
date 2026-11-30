@@ -15,10 +15,12 @@
 // both coefficient operands and the accumulator in registers, and walks the grid
 // points against the two staged projector rows.
 //
-//   wave split   one lane holds all P coefficients of one channel (three arrays x
-//                P registers), so the warp needs no lane reduction and no shuffle.
-//                That is also what makes the wave64 port safe: two logical warps
-//                share one hardware wave and never exchange data.
+//   wave split   the hardware wavefront (warpSize = 64 on gfx928) owns one
+//                (node, channel block) pair outright: lane = channel, three
+//                arrays x P registers per lane, no lane reduction and no shuffle
+//                -- correct on any wave width, native on wave64.  A channel
+//                block may overrun c_wide (the seam only promises a multiple of
+//                32); the overrun lanes load, contribute and store nothing.
 //   grid walk    both projectors are staged GB rows at a time (24 KB budget, 64
 //                rows at P=48, so 152 rows take three passes); every lane of a
 //                wave broadcasts the same staged row, which is conflict-free LDS.
@@ -40,8 +42,9 @@
 
 namespace grid_pair {
 
-constexpr int kWarp = 32;             // logical warp: one (node, channel block)
-constexpr int kThreads = 128;         // four logical warps, two hardware wave64s
+constexpr int kWarp = 64;             // hardware wavefront on gfx928 (warpSize):
+                                      // one (node, channel block) per warp
+constexpr int kThreads = 2 * kWarp;   // two warps per block
 constexpr int kWarps = kThreads / kWarp;
 constexpr int kRegisterBudget = 150;  // three P-sized arrays must fit
 constexpr int kSharedBudget = 24 * 1024;
@@ -87,13 +90,18 @@ __device__ __forceinline__ void grid_pair_body(const GridPairArgs& g) {
     __shared__ float sm_t[GB * P];
     __shared__ float sm_f[GB * P];
 
-    const int warp = blockIdx.x * kWarps + static_cast<int>(threadIdx.x >> 5);
-    const int lane = static_cast<int>(threadIdx.x) & (kWarp - 1);
-    const int chunks = g.c_wide / CPW;
+    const int warp = blockIdx.x * kWarps + static_cast<int>(threadIdx.x) / kWarp;
+    const int lane = static_cast<int>(threadIdx.x) % kWarp;
+    const int chunks = (g.c_wide + CPW - 1) / CPW;
     const bool live = warp < g.n_node * chunks;
     const int node = live ? warp / chunks : 0;
-    const int channel = live ? (warp - node * chunks) * CPW + lane : 0;
-    const long base = static_cast<long>(node) * P * g.c_wide + channel;
+    const int channel = (warp - node * chunks) * CPW + lane;
+    // A channel block overruns c_wide when the width is not a multiple of the
+    // wavefront (the seam only promises a multiple of 32): the overrun lanes
+    // load, contribute and store nothing.
+    const bool chan_live = live && channel < g.c_wide;
+    const int safe_channel = chan_live ? channel : 0;
+    const long base = static_cast<long>(node) * P * g.c_wide + safe_channel;
 
     // === Step 1. Load this lane's coefficient vectors ===
     float lv[SL];
@@ -102,8 +110,8 @@ __device__ __forceinline__ void grid_pair_body(const GridPairArgs& g) {
 #pragma unroll
     for (int k = 0; k < SL; ++k) {
         const long at = base + static_cast<long>(k) * g.c_wide;
-        lv[k] = live ? left[at] : 0.f;
-        rv[k] = live ? right[at] : 0.f;
+        lv[k] = chan_live ? left[at] : 0.f;
+        rv[k] = chan_live ? right[at] : 0.f;
         acc[k] = 0.f;
     }
 
@@ -143,7 +151,7 @@ __device__ __forceinline__ void grid_pair_body(const GridPairArgs& g) {
     }
 
     // === Step 3. Store this lane's slice of the result ===
-    if (live) {
+    if (chan_live) {
 #pragma unroll
         for (int k = 0; k < SL; ++k) {
             out[base + static_cast<long>(k) * g.c_wide] = acc[k];
@@ -162,7 +170,7 @@ grid_pair_kernel_48(const GridPairArgs g) {
 //: (node, channel block) pair, four logical warps per block.
 inline void launch(const GridPairArgs& g, hipStream_t stream = 0) {
     const long warps =
-        static_cast<long>(g.n_node) * (g.c_wide / kWarp);
+        static_cast<long>(g.n_node) * ((g.c_wide + kWarp - 1) / kWarp);
     const dim3 grid(static_cast<unsigned>((warps + kWarps - 1) / kWarps));
     if (std::getenv("DPA4_DEBUG_GRID_PAIR") != nullptr) {
         hipFuncAttributes attributes{};
@@ -187,7 +195,9 @@ inline void launch(const GridPairArgs& g, hipStream_t stream = 0) {
 Tensor grid_pair_hip(Tensor left, Tensor right, Tensor to_grid, Tensor from_grid) {
   TORCH_CHECK(left.dim() == 3 && right.sizes() == left.sizes(),
               "grid_pair: operands must be (N, P, C) of equal shape");
-  TORCH_CHECK(left.size(2) % grid_pair::kWarp == 0,
+  // The upstream seam only promises a multiple of 32; the kernel masks the
+  // lanes of a channel block that overruns c_wide.
+  TORCH_CHECK(left.size(2) % 32 == 0,
               "grid_pair: channel width must be a multiple of 32");
   TORCH_CHECK(to_grid.dim() == 2 && from_grid.dim() == 2 &&
                   to_grid.size(1) == left.size(1) &&
