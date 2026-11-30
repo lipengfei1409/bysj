@@ -44,7 +44,8 @@ namespace grid_pair {
 
 constexpr int kWarp = 64;             // hardware wavefront on gfx928 (warpSize):
                                       // one (node, channel block) per warp
-constexpr int kThreads = 2 * kWarp;   // two warps per block
+constexpr int kThreads = 4 * kWarp;   // four warps per block: one block covers
+                                      // all four SIMD units of a CU
 constexpr int kWarps = kThreads / kWarp;
 constexpr int kRegisterBudget = 150;  // three P-sized arrays must fit
 constexpr int kSharedBudget = 24 * 1024;

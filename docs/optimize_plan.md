@@ -214,7 +214,8 @@ wave 宽度：上游按 warp32 写（`kWarp = 32`、`__shfl_xor_sync`），DCU �
 lane 三组 48 个系数，前向没有任何 shuffle，正确性与 wave 宽度无关。channel block 允许超出
 c_wide（接缝只承诺 32 的倍数），超出的 lane 不读不算不写。backward 的 GROUP=2 把每 lane 系数
 砍到 24，唯一的规约步长是 32，在 wave64 里就是一条普通的全波 shuffle。`__syncthreads()` 按
-128 线程的 block 走，一个 block 两个 warp、一份 24 KB LDS。
+128 线程改成 256 线程、一个 block 四个 warp——正好占满一个 CU 的四个 SIMD——一份 24 KB LDS；
+LDS 允许 2 块/CU，第二块把四个 SIMD 再填一遍。
 
 ### 3.4 片上账
 
@@ -233,7 +234,7 @@ backward 是 5 个数组（left、right、grad_out、g_left、g_right），GROUP
 结论：能在片上做完。grid 轴不落 HBM，每个 `(node, channel block)` 对读一次操作数、写一次输出，
 lg、rg、乘积全在寄存器与 shuffle 里。并行度：N=3000，一个 warp（64 通道）管一个 channel
 block，message node 每实例 3000 个 warp（C=64 一块），GridBranch 每实例 9000 个（C=192 三块），
-按 2 warp 一块是 1500 到 4500 块，填充足够。
+按 4 warp 一块是 750 到 2250 块，填充足够。
 
 ### 3.5 是不是 GEMM 类
 
@@ -287,6 +288,28 @@ forward 到接缝 5 天，加 backward 7 天。一周做 forward 加接缝是可
 `C` 是运行期量（64、192，output_ffn 将来放开还有 384），kernel 按 32 的倍数循环，不按 C 重编。
 二阶（力损失的曲率）是另一套 kernel，本周不做，训练图先用稠密组合兜底。
 数值按 IEEE fp32、g 递增顺序累加，与上游 CUDA 版一致，主机契约测试按同一顺序对齐。
+
+### 3.8 三种调用位置的加速空间
+
+接缝只替掉「投到网格 → 逐点乘 → 投回」这一段，三个位置的差别在接缝外面还包着什么。每实例
+计算量按 N=3000 生产尺寸算：接缝是 `6·G·P` 每 (n,c)，通道投影是 `2·N·D·K·C_in·C_out`。
+
+| 实例 | mode | 接缝外的包覆 | 接缝宽度 | 接缝 GF | 接缝外 GF | 融合收益 | 还能加速什么 |
+| --- | --- | --- | ---: | ---: | ---: | --- | --- |
+| message ×3 | cross | FrameExpand ×2 + FrameContract + scalar 路径 | 64 | 8.4 | 3.5 | 少物化 350 MB 写读 | expand/contract 是 3 次 launch 的小 GEMM；调用点的 `out = out + …` 可折成算子的加法项，省一次 74 MB 往返 |
+| GridBranch ×3 | self | left/right/out_proj，各 10.6 | 192 | 25.2 | 31.9 | 少物化 1.4 GB 写读，六个实例里最大 | 三次投影都是 per-degree 192×192 GEMM，正是 blockdiag_gemm（C7b 已建未接）的形状 |
+| GridMLP ×1 | self + forward_scalar | left/right 通道 MLP 各 42.5、out_proj 21.2 | (384) | 50.4 | 106 | 不绑：解析 scalar 路径连网格都不碰，绑上净增 50 GF 与网格流量 | 钱在两次 384×384 的 per-degree MLP，同属 blockdiag 形状 |
+
+按位置三条结论：
+
+1. message node：接缝是主要收益，接缝外只剩小钱；residual 折进 epilogue 和合并两次
+   FrameExpand 都排后。
+2. GridBranch：接缝之外，投影占它一半的计算。blockdiag_gemm 按存储原样吃 per-degree 权重，
+   FFN 的三个投影就是它的形状——这是 C7b 在 FFN 侧的第一次真实用武之地。
+3. GridMLP：维持 `op_type == "mlp"` 不绑。绑了接缝，`forward_scalar` 会从解析 scalar 路径切到
+   全量 grid 路径，计算翻倍还添网格流量；它要加速，动的是通道 MLP。
+
+接缝本身的账不变：六个全量实例合计 100 GF 接缝计算，融合后 1.33 GB 流量对 eager 约 9 GB。
 
 ## 4. conv 与 grid_net 的调用图
 
