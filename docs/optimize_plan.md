@@ -522,7 +522,7 @@ strip。这一节只排 kernel 侧的改法；计时的口径（三引擎与 roc
 
 模型侧的 dense 形状一族是 `144000×384×384` 这类 tall-N：M/128、N/64、K/8 全整除，
 全是满 tile，edge 路径不咬；compute 与流量的 roofline 交点在这张卡上约 27 flop/B
-（511 GB/s 对 13.9 TFLOP/s），这一族约 128 flop/B，是算力约束，TFLOP/s 就是目标。
+（511 GB/s 对 13.9 TFLOP/s），这一族约 64 flop/B，是算力约束，TFLOP/s 就是目标。
 VM 侧的 `64×64×32` 一族一个 block 装下、一半 wave 在算越界的零行、epilogue 走 strip，
 成本在 launch，不值得为它改 kernel。所以下面的改法全部按大形状评估，小形状只吃顺手
 的修正。
