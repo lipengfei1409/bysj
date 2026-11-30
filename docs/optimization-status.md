@@ -22,7 +22,7 @@
 
 | # | 优化项 | 解决的问题 | 方案 | 状态 | 收益 |
 | --- | --- | --- | --- | --- | --- |
-| A1 | Triton 可行性判定（D0） | 不确定是否该在 Triton 上调优 | 冒烟 + IR 分析：前端 LLVM 22 发 `getelementptr inbounds nuw`，gcvm（LLVM 17）解析失败并 SIGSEGV | ✅ 完成（旧环境判负；2026-11-30 本盒复测：七级全过，`tl.dot` 不降 mfma，判负见 §7） | 避免整周投入不可用路线 |
+| A1 | Triton 可行性判定（D0） | 不确定是否该在 Triton 上调优 | 冒烟 + IR 分析：前端 LLVM 22 发 `getelementptr inbounds nuw`，gcvm（LLVM 17）解析失败并 SIGSEGV | ✅ 完成（旧环境判负；本盒定案：**tl.dot 走 v_mma 矩阵指令且达 rocBLAS 平价**，见 §7 末行） | 避免整周投入不可用路线 |
 | A2 | trace 归因工具 | 不知道时间花在哪 | `analyze_trace.py`、`scan_fusion_patterns.py`（launch → aten op → 形状） | ✅ 完成 | 得出"64% 在反向、74.9% edge-major" |
 | A3 | A/B 对比工具 | 融合后没有可信的端到端判据 | profile CLI `--fused` + `compare_fused_runs.py`（设备时间 / launch 数 / 逐 kernel 增量） | ✅ 完成 | 使"接缝是否生效"可观测 |
 | A4 | 融合接缝框架 | 算子写好但 DeepMD 不调用 | `deepmd_patch()`：绑 DeepMD 自己的接缝，逐调用前置检查 + 回退 + 命中计数 | ✅ 完成 | 端到端接入的载体 |
@@ -124,6 +124,7 @@
 | 2026-11-23 | C6 落地为 `edge_combine`（`csrc/edge_combine.cpp` + `kernels.combine`）：`out = Σ_t coef_t·term_t`，每项可对 channel / row / 两者广播或为标量，一趟 pass 替代 `add`/`mul`/`copy_`/`fill_` 链；autograd 按广播轴求和；新增主机 5 项、DCU accuracy 与 latency 用例（181838 边 / 9 行 / C=64），并接入验证梯子的 acc/lat 两级；接缝待做 |
 | 2026-11-30 | A1 复测（新 pod，K500SM_AI）：`tools/triton_probe.py` 七级全过——triton 3.5.0 导入/驱动/冒烟/fp32 ieee dot/fp16 dot 数值全 PASS，但 ISA dump `mfma x0`：**DTK Triton 后端不把 `tl.dot` 降到 mfma**，走 VALU FMA。2048³ 计时：triton 20.23 TF vs rocBLAS 30.56 TF（0.662×）。判定：旧 A1 的 SIGSEGV 判负是旧环境特有，本盒 Triton **可用**；但作为稠密 GEMM 快路径**判负**（天花板是 SIMT），只当 elementwise/融合 codegen 的备选。另：本 pod rocBLAS 2048³ 30.56 TF 对旧盒记录 13.1–13.7 TF——**pod 换过，旧盒全部 TF/比值基线要在本盒重锚**（见 gemm.md §2） |
 | 2026-11-30 | Triton sweep（`triton_probe.py --sweep`，2048³）：基线 128×128 w4（每 lane 64 累加器）20.03 TF → **64×64×32 w4 s3 even 26.40 TF（0.864× rocBLAS，+32%）**；BK=64 全 OutOfResources（stages×tile 超 LDS）；mask 税仅 ~3%。判定修正：SIMT 路径离 rocBLAS 只差 14%，Triton 升格为「可用的 SIMT/融合 codegen 底座」；纯 GEMM 仍判负。同轮发现 roofline 核自测翻车（10.07 TF < gemm 实测）——乘数为字面常数时后端拆 mul/add、链未饱和，已改 runtime 标量 + 防反转自检；真向量上限 ≥ 26.4 TF。K500 实测：rocBLAS(矩阵) 30.55 vs best-SIMT 26.4 TF，比值 1.16:1，远平于 CDNA1 的 2:1 |
+| 2026-11-30 | Triton 判定第三次修正（**定案**）：6b 计时后重扫 v_mma x3080/x2440——**tl.dot 走矩阵单元**，此前两次「无矩阵指令」判负全部是探针自身 bug 的假阴性（gfx928 助记符 `v_mma_*` 不含子串 `mfma`；首轮扫描又发生在计时核编译之前）。sweep 定案：**64×64×32 w4 s2**，2048³ 31.13 TF（1.021× rocBLAS）、模型主形状 31.06 TF（1.024×），**ieee fp32-strict 同速 31.03**；GROUP_M 栅格化两形状 ≤0.5% 判负；深流水 s4<s3<s2；mask 税长条形 ~12%。战略影响：稠密 GEMM 手写追赶目标（0.85–0.95×）被 Triton 直接越过（1.02×，契约内），DUMMA 手核剩余价值收敛到融合形态（gemm.md §5.2 #2 epilogue 吸收）与 megakernel/DMK 线，APAD/转置降级为 megakernel 线 LDS 诊断；探针补 stage 9（champion 数值门）与 `--dump-ir`（TTIR/TTGIR/LLIR/amdgcn 全栈导出 + ISA 普查） |
 
 ## 8. 边界说明
 

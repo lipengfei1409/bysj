@@ -24,6 +24,10 @@ Stages, each independent, each with a printed verdict:
   8  VALU FFMA chain rate: what a pure FMA-chain kernel sustains -- a
      lower bound on the no-mfma ceiling, and a self-check: if the gemm
      outruns it, the chain kernel (not the machine) is the bottleneck
+  9  champion numerics on the timing shape: the swept config re-run against
+     torch.mm with a printed max scaled error -- parity means nothing for
+     adoption if the number is wrong, and the default-precision variant
+     tells fp32 from tf32 empirically
 
 Exit code 0 when stages 1-4 pass.  Stage 7 needs a shape; pass
 --gemm-shape MxNxK (default 2048x2048x2048).
@@ -493,6 +497,32 @@ def main(argv: list[str] | None = None) -> int:
         verdict("8 roof", True, f"VALU FFMA chain rate {roof_tf:.2f} TF")
     except Exception as error:
         verdict("8 roof", False, f"{type(error).__name__}: {error}")
+
+    # ---- stage 9: champion numerics on the timing shape ----------------------
+    # Stage 4 checked a 256^3 with the default config; the adoption question
+    # is whether the swept champion stays inside the fp32 gate on the real
+    # shape.  Default precision is timed too: if it passes at this tolerance
+    # it is genuine fp32, if it fails the timing path was riding tf32.
+    try:
+        ref = a @ b
+        scale = ref.abs().max().clamp(min=1.0)
+        for use_ieee in (True, False):
+            bm, bn, bk, warps, stages, even, group_m = best_cfg
+            out = torch.empty(m, n, device="cuda")
+            grid = (((m + bm - 1) // bm) * ((n + bn - 1) // bn),)
+            _dot_kernel[grid](a, b, out, m, n, k,
+                              a.stride(0), a.stride(1), b.stride(0), b.stride(1),
+                              out.stride(0), out.stride(1),
+                              BM=bm, BN=bn, BK=bk, USE_IEEE=use_ieee, EVEN=even,
+                              GROUP_M=group_m, num_warps=warps, num_stages=stages)
+            torch.cuda.synchronize()
+            err = ((out - ref).abs() / scale).max().item()
+            verdict(f"9 numerics {'ieee' if use_ieee else 'default'}",
+                    err < 1e-3,
+                    f"max scaled err {err:.2e} on {m}x{n}x{k} "
+                    f"({'fp32' if err < 1e-4 else 'suspect tf32' if use_ieee is False else 'fp32-ish'})")
+    except Exception as error:
+        verdict("9 numerics", False, f"{type(error).__name__}: {error}")
 
     print("\nverdict:")
     for stage, status in _VERDICTS:
