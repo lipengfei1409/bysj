@@ -118,9 +118,11 @@ class LdsStrideTests(unittest.TestCase):
         self.assertEqual(loop.count("__syncthreads()"), 1)
         self.assertIn("stage_a_buffer[2]", kernel)
         self.assertIn("stage_b_buffer[2]", kernel)
-        # the next block's global reads are issued before the mma of the current one
-        self.assertLess(loop.index("stage_block<G>(false"), loop.index("ld_matrix"))
-        self.assertLess(loop.index("ld_matrix"), loop.index("stage_block<G>(true"))
+        # the next block's global reads are issued before the mma of the current one,
+        # and the next block's fragment preload sits behind the barrier, where the
+        # in-flight mfma covers its latency
+        self.assertLess(loop.index("stage_block<G>(false"), loop.index("mma("))
+        self.assertGreater(loop.index("ld_matrix"), loop.index("__syncthreads()"))
 
     def test_the_padding_is_explained_as_a_loader_constraint(self) -> None:
         # A swizzled stage would disagree with `ld_matrix`, which only takes a leading
@@ -214,16 +216,17 @@ class TileShapeTests(unittest.TestCase):
                      "static constexpr int strip = 16 * NT;"):
             self.assertIn(line, kernel)
 
-    def test_all_fragments_are_loaded_before_any_mma(self) -> None:
-        # Four independent accumulator chains per wave are the point of the wide tile;
-        # they only help if the loads are issued together instead of one per mma.
+    def test_the_mma_burst_runs_on_preloaded_fragments(self) -> None:
+        # The burst must not contain LDS loads at all: its fragments were
+        # preloaded one iteration earlier, so the synchronous du_load_matrix_sync
+        # stalls overlap the in-flight mfma instead of fronting the next burst.
         kernel = GEMM_KERNEL.read_text()
-        loop = kernel[kernel.index("for (int step = 0; step < G::steps; ++step)"):
+        loop = kernel[kernel.index("const int set = static_cast<int>((k0 / G::kt) & 1);"):
                       kernel.index("// One barrier covers both")]
-        first_mma = loop.index("mma(")
-        self.assertLess(loop.index("a_fragment[half]"), first_mma)
-        self.assertLess(loop.index("b_fragment[group]"), first_mma)
-        self.assertNotIn("ld_matrix", loop[first_mma:])
+        self.assertIn("mma(", loop)
+        self.assertNotIn("ld_matrix", loop)
+        self.assertIn("AFragment a_fragment[2][G::steps][G::row_halves]", kernel)
+        self.assertIn("BFragment b_fragment[2][G::steps][G::groups]", kernel)
 
     def test_the_epilogue_strip_reuses_the_a_stage(self) -> None:
         # A dedicated C buffer costs every block its shared memory; the first A stage is

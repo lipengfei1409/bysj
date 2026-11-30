@@ -30,6 +30,9 @@
 //                at the cost of roughly triple the registers per lane.
 //   staging      two float4 buffers of A and B, filled one k-block ahead through float4
 //                registers, so the global reads overlap the mma instead of preceding it
+//   fragments    two fragment sets: the mma burst of staged block k runs on the set
+//                preloaded one iteration earlier, so the synchronous LDS loads stall
+//                the wave behind the in-flight mfma instead of fronting the burst
 //   addend       `c` is loaded straight from HBM into the accumulator (du_load_matrix_sync
 //                with mem_row_major), so the mma's own `d_frag = a*b + c_frag` folds it in
 //   epilogue     `d = acc`, straight to HBM for an in-bounds tile; an edge tile goes
@@ -273,8 +276,11 @@ __device__ __forceinline__ void dense_body(const DenseGemm& g) {
     // the addend, so `d_frag = a_frag * b_frag + c_frag` folds it in as it accumulates.
     Accumulator c_frag[G::fragments];
     Accumulator d_frag[G::fragments];
-    AFragment a_fragment[G::row_halves];
-    BFragment b_fragment[G::groups];
+    // Two fragment sets, same trick one level up: the mma burst of block k runs
+    // on the set preloaded one iteration earlier, so the synchronous LDS loads
+    // stall the wave behind the in-flight mfma instead of in front of its burst.
+    AFragment a_fragment[2][G::steps][G::row_halves];
+    BFragment b_fragment[2][G::steps][G::groups];
 #pragma unroll
     for (int index = 0; index < G::fragments; ++index)
         fill_fragment(d_frag[index], 0.0f);  // the first mma overwrites it
@@ -305,8 +311,32 @@ __device__ __forceinline__ void dense_body(const DenseGemm& g) {
                    a_aligned, b_aligned);
     __syncthreads();
 
+    // Preload set 0 (block k0 = 0): the loop's mma burst then always runs on
+    // fragments that are already resident.
+    if (wave_live) {
+#pragma unroll
+        for (int step = 0; step < G::steps; ++step) {
+#pragma unroll
+            for (int half = 0; half < G::row_halves; ++half) {
+                ld_matrix(a_fragment[0][step][half],
+                          reinterpret_cast<float*>(stage_a_buffer[0]) +
+                              (wave * G::rows_per_wave + half * 16) * G::stride_a +
+                              step * kKT,
+                          static_cast<unsigned>(G::stride_a));
+            }
+#pragma unroll
+            for (int group = 0; group < G::groups; ++group) {
+                ld_matrix(b_fragment[0][step][group],
+                          reinterpret_cast<float*>(stage_b_buffer[0]) +
+                              step * kKT * G::stride_b + group * 16,
+                          static_cast<unsigned>(G::stride_b));
+            }
+        }
+    }
+
     for (size_t k0 = 0, buffer = 0; k0 < k_total; k0 += G::kt, buffer ^= 1) {
         const size_t next = k0 + G::kt;
+        const int set = static_cast<int>((k0 / G::kt) & 1);
         // Issue the next block's global reads now: their latency overlaps the mma below
         // instead of being paid at the top of the next iteration.  Every wave joins the
         // staging, even a dead one: the stage walk hands out slots by threadIdx, so a
@@ -315,34 +345,18 @@ __device__ __forceinline__ void dense_body(const DenseGemm& g) {
             stage_block<G>(false, g, m0, n0, next, nullptr, nullptr, regs_a, regs_b,
                            a_aligned, b_aligned);
 
-        float* a_stage = reinterpret_cast<float*>(stage_a_buffer[buffer]);
-        float* b_stage = reinterpret_cast<float*>(stage_b_buffer[buffer]);
-        // Dead waves skip the wave-local work (fragment loads, mma); the barrier below
-        // stays unconditional.
+        // Dead waves skip the wave-local work (mma); the barrier below stays
+        // unconditional.
         if (wave_live) {
 #pragma unroll
             for (int step = 0; step < G::steps; ++step) {
 #pragma unroll
                 for (int half = 0; half < G::row_halves; ++half) {
-                    ld_matrix(a_fragment[half],
-                              a_stage +
-                                  (wave * G::rows_per_wave + half * 16) * G::stride_a +
-                                  step * kKT,
-                              static_cast<unsigned>(G::stride_a));
-                }
-#pragma unroll
-                for (int group = 0; group < G::groups; ++group) {
-                    ld_matrix(b_fragment[group],
-                              b_stage + step * kKT * G::stride_b + group * 16,
-                              static_cast<unsigned>(G::stride_b));
-                }
-#pragma unroll
-                for (int half = 0; half < G::row_halves; ++half) {
 #pragma unroll
                     for (int group = 0; group < G::groups; ++group) {
                         const int index = half * G::groups + group;
-                        mma(d_frag[index], a_fragment[half], b_fragment[group],
-                            c_frag[index]);
+                        mma(d_frag[index], a_fragment[set][step][half],
+                            b_fragment[set][step][group], c_frag[index]);
                         Accumulator previous = c_frag[index];
                         c_frag[index] = d_frag[index];
                         d_frag[index] = previous;
@@ -359,6 +373,29 @@ __device__ __forceinline__ void dense_body(const DenseGemm& g) {
                            reinterpret_cast<float*>(stage_b_buffer[buffer ^ 1]),
                            regs_a, regs_b, a_aligned, b_aligned);
         __syncthreads();
+
+        // Preload the next block's fragments into the other set: the load chain
+        // now stalls the wave while the current burst's mfma is still in flight.
+        if (next < k_total && wave_live) {
+#pragma unroll
+            for (int step = 0; step < G::steps; ++step) {
+#pragma unroll
+                for (int half = 0; half < G::row_halves; ++half) {
+                    ld_matrix(a_fragment[set ^ 1][step][half],
+                              reinterpret_cast<float*>(stage_a_buffer[buffer ^ 1]) +
+                                  (wave * G::rows_per_wave + half * 16) * G::stride_a +
+                                  step * kKT,
+                              static_cast<unsigned>(G::stride_a));
+                }
+#pragma unroll
+                for (int group = 0; group < G::groups; ++group) {
+                    ld_matrix(b_fragment[set ^ 1][step][group],
+                              reinterpret_cast<float*>(stage_b_buffer[buffer ^ 1]) +
+                                  step * kKT * G::stride_b + group * 16,
+                              static_cast<unsigned>(G::stride_b));
+                }
+            }
+        }
     }
 
     // Epilogue: `d = acc`, straight to HBM for an aligned in-bounds tile, and through a
