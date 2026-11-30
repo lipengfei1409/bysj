@@ -112,17 +112,20 @@ class LdsStrideTests(unittest.TestCase):
         # A single stage buffer needs two (wrote-then-read, read-then-overwrite); the
         # ping-pong pair needs one, and that is where the second barrier went.
         kernel = GEMM_KERNEL.read_text()
-        loop = kernel[kernel.index("for (size_t k0 = 0, buffer = 0;"):
+        loop = kernel[kernel.index("for (int pair = 0; pair < n_pairs; ++pair) {"):
                       kernel.index("    // Epilogue")]
-        # one barrier per k-block: the write went to the buffer nobody reads
-        self.assertEqual(loop.count("__syncthreads()"), 1)
+        # one barrier per staged block: two staged blocks per pair
+        self.assertEqual(loop.count("__syncthreads()"), 2)
         self.assertIn("stage_a_buffer[2]", kernel)
         self.assertIn("stage_b_buffer[2]", kernel)
-        # the next block's global reads are issued before the mma of the current one,
-        # and the next block's fragment preload sits behind the barrier, where the
-        # in-flight mfma covers its latency
-        self.assertLess(loop.index("stage_block<G>(false"), loop.index("mma("))
-        self.assertGreater(loop.index("ld_matrix"), loop.index("__syncthreads()"))
+        # each pair refills both stage buffers: two global prefetches (false) and
+        # two LDS stores (true) per iteration
+        self.assertEqual(loop.count("stage_block<G>(false"), 2)
+        self.assertEqual(loop.count("stage_block<G>(true"), 2)
+        # every preload sits behind the barrier that publishes its stage, where
+        # the in-flight mfma covers its latency
+        self.assertLess(loop.index("stage_block<G>(true"), loop.index("__syncthreads()"))
+        self.assertLess(loop.index("__syncthreads()"), loop.index("ld_matrix"))
 
     def test_the_padding_is_explained_as_a_loader_constraint(self) -> None:
         # A swizzled stage would disagree with `ld_matrix`, which only takes a leading
@@ -221,10 +224,13 @@ class TileShapeTests(unittest.TestCase):
         # preloaded one iteration earlier, so the synchronous du_load_matrix_sync
         # stalls overlap the in-flight mfma instead of fronting the next burst.
         kernel = GEMM_KERNEL.read_text()
-        loop = kernel[kernel.index("const int set = static_cast<int>((k0 / G::kt) & 1);"):
-                      kernel.index("// One barrier covers both")]
-        self.assertIn("mma(", loop)
-        self.assertNotIn("ld_matrix", loop)
+        # The set index must be a literal in every burst: a runtime index makes
+        # the fragment arrays dynamically indexed, which lands them in scratch
+        # memory (the second DCU build ran at 0.13x because of that).
+        self.assertIn("mma(d_frag[index], a_fragment[0][step][half],", kernel)
+        self.assertIn("mma(d_frag[index], a_fragment[1][step][half],", kernel)
+        self.assertNotIn("a_fragment[set]", kernel)
+        self.assertNotIn("b_fragment[set]", kernel)
         self.assertIn("AFragment a_fragment[2][G::steps][G::row_halves]", kernel)
         self.assertIn("BFragment b_fragment[2][G::steps][G::groups]", kernel)
 
@@ -344,9 +350,9 @@ class StageBufferTests(unittest.TestCase):
         kernel = GEMM_KERNEL.read_text()
         self.assertIn("stage_a_buffer[2]", kernel)
         self.assertIn("stage_b_buffer[2]", kernel)
-        loop = kernel[kernel.index("for (size_t k0 = 0, buffer = 0;"):
+        loop = kernel[kernel.index("for (int pair = 0; pair < n_pairs; ++pair) {"):
                       kernel.index("    // Epilogue")]
-        self.assertEqual(loop.count("__syncthreads()"), 1)
+        self.assertEqual(loop.count("__syncthreads()"), 2)
 
     def test_the_one_buffer_forms_are_gone(self) -> None:
         kernel = GEMM_KERNEL.read_text()

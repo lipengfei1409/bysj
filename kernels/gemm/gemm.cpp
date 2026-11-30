@@ -311,7 +311,7 @@ __device__ __forceinline__ void dense_body(const DenseGemm& g) {
                    a_aligned, b_aligned);
     __syncthreads();
 
-    // Preload set 0 (block k0 = 0): the loop's mma burst then always runs on
+    // Preload set 0 (block 0): the loop's mma bursts then always run on
     // fragments that are already resident.
     if (wave_live) {
 #pragma unroll
@@ -334,19 +334,31 @@ __device__ __forceinline__ void dense_body(const DenseGemm& g) {
         }
     }
 
-    for (size_t k0 = 0, buffer = 0; k0 < k_total; k0 += G::kt, buffer ^= 1) {
-        const size_t next = k0 + G::kt;
-        const int set = static_cast<int>((k0 / G::kt) & 1);
-        // Issue the next block's global reads now: their latency overlaps the mma below
-        // instead of being paid at the top of the next iteration.  Every wave joins the
-        // staging, even a dead one: the stage walk hands out slots by threadIdx, so a
-        // skipped wave would leave live rows unstaged.
-        if (next < k_total)
-            stage_block<G>(false, g, m0, n0, next, nullptr, nullptr, regs_a, regs_b,
-                           a_aligned, b_aligned);
+    // Prefetch block 1's global reads: the first pair body stages it into
+    // buffer 1 behind the first burst.
+    if (n_blocks > 1) {
+        stage_block<G>(false, g, m0, n0, G::kt, nullptr, nullptr, regs_a, regs_b,
+                       a_aligned, b_aligned);
+    }
 
-        // Dead waves skip the wave-local work (mma); the barrier below stays
-        // unconditional.
+    // Staged blocks are processed in pairs, so each fragment set index is a
+    // literal: a runtime set index makes the fragment arrays dynamically indexed,
+    // which lands them in scratch memory (the second DCU build ran at 0.13x
+    // because of exactly that).  Invariant entering a pair: set 0 holds staged
+    // block 2p, buffer 0 stages it, and regs_a/regs_b hold block 2p+1's global
+    // reads.
+    const int n_blocks = static_cast<int>((k_total + G::kt - 1) / G::kt);
+    const int n_pairs = n_blocks / 2;
+
+    for (int pair = 0; pair < n_pairs; ++pair) {
+        const size_t k0 = static_cast<size_t>(pair) * (2 * G::kt);
+        const size_t k1 = k0 + G::kt;
+        const size_t k2 = k1 + G::kt;
+        const bool has1 = k1 < k_total;
+        const bool has2 = k2 < k_total;
+        const bool has3 = k2 + G::kt < k_total;
+
+        // Burst of block 2p, on the set that entered the pair.
         if (wave_live) {
 #pragma unroll
             for (int step = 0; step < G::steps; ++step) {
@@ -355,8 +367,8 @@ __device__ __forceinline__ void dense_body(const DenseGemm& g) {
 #pragma unroll
                     for (int group = 0; group < G::groups; ++group) {
                         const int index = half * G::groups + group;
-                        mma(d_frag[index], a_fragment[set][step][half],
-                            b_fragment[set][step][group], c_frag[index]);
+                        mma(d_frag[index], a_fragment[0][step][half],
+                            b_fragment[0][step][group], c_frag[index]);
                         Accumulator previous = c_frag[index];
                         c_frag[index] = d_frag[index];
                         d_frag[index] = previous;
@@ -365,34 +377,108 @@ __device__ __forceinline__ void dense_body(const DenseGemm& g) {
             }
         }
 
-        // One barrier covers both "I finished reading this buffer" and "the next block is
-        // complete", because the write landed in the buffer nobody reads.
-        if (next < k_total)
-            stage_block<G>(true, g, m0, n0, next,
-                           reinterpret_cast<float*>(stage_a_buffer[buffer ^ 1]),
-                           reinterpret_cast<float*>(stage_b_buffer[buffer ^ 1]),
+        if (has1) {
+            // block 2p+1's global reads are already in the staging registers
+            stage_block<G>(true, g, m0, n0, k1,
+                           reinterpret_cast<float*>(stage_a_buffer[1]),
+                           reinterpret_cast<float*>(stage_b_buffer[1]),
                            regs_a, regs_b, a_aligned, b_aligned);
-        __syncthreads();
+            __syncthreads();
+            if (wave_live) {
+                // preload set 1 behind the in-flight mfma of block 2p
+#pragma unroll
+                for (int step = 0; step < G::steps; ++step) {
+#pragma unroll
+                    for (int half = 0; half < G::row_halves; ++half) {
+                        ld_matrix(a_fragment[1][step][half],
+                                  reinterpret_cast<float*>(stage_a_buffer[1]) +
+                                      (wave * G::rows_per_wave + half * 16) * G::stride_a +
+                                      step * kKT,
+                                  static_cast<unsigned>(G::stride_a));
+                    }
+#pragma unroll
+                    for (int group = 0; group < G::groups; ++group) {
+                        ld_matrix(b_fragment[1][step][group],
+                                  reinterpret_cast<float*>(stage_b_buffer[1]) +
+                                      step * kKT * G::stride_b + group * 16,
+                                  static_cast<unsigned>(G::stride_b));
+                    }
+                }
+            }
+        }
 
-        // Preload the next block's fragments into the other set: the load chain
-        // now stalls the wave while the current burst's mfma is still in flight.
-        if (next < k_total && wave_live) {
+        // Burst of block 2p+1.
+        if (has1 && wave_live) {
 #pragma unroll
             for (int step = 0; step < G::steps; ++step) {
 #pragma unroll
                 for (int half = 0; half < G::row_halves; ++half) {
-                    ld_matrix(a_fragment[set ^ 1][step][half],
-                              reinterpret_cast<float*>(stage_a_buffer[buffer ^ 1]) +
-                                  (wave * G::rows_per_wave + half * 16) * G::stride_a +
-                                  step * kKT,
-                              static_cast<unsigned>(G::stride_a));
+#pragma unroll
+                    for (int group = 0; group < G::groups; ++group) {
+                        const int index = half * G::groups + group;
+                        mma(d_frag[index], a_fragment[1][step][half],
+                            b_fragment[1][step][group], c_frag[index]);
+                        Accumulator previous = c_frag[index];
+                        c_frag[index] = d_frag[index];
+                        d_frag[index] = previous;
+                    }
                 }
+            }
+        }
+
+        if (has2) {
+            // refill the pair: prefetch block 2p+2's global reads, stage them
+            // into buffer 0, preload set 0
+            stage_block<G>(false, g, m0, n0, k2, nullptr, nullptr, regs_a, regs_b,
+                           a_aligned, b_aligned);
+            stage_block<G>(true, g, m0, n0, k2,
+                           reinterpret_cast<float*>(stage_a_buffer[0]),
+                           reinterpret_cast<float*>(stage_b_buffer[0]),
+                           regs_a, regs_b, a_aligned, b_aligned);
+            __syncthreads();
+            if (wave_live) {
+#pragma unroll
+                for (int step = 0; step < G::steps; ++step) {
+#pragma unroll
+                    for (int half = 0; half < G::row_halves; ++half) {
+                        ld_matrix(a_fragment[0][step][half],
+                                  reinterpret_cast<float*>(stage_a_buffer[0]) +
+                                      (wave * G::rows_per_wave + half * 16) * G::stride_a +
+                                      step * kKT,
+                                  static_cast<unsigned>(G::stride_a));
+                    }
+#pragma unroll
+                    for (int group = 0; group < G::groups; ++group) {
+                        ld_matrix(b_fragment[0][step][group],
+                                  reinterpret_cast<float*>(stage_b_buffer[0]) +
+                                      step * kKT * G::stride_b + group * 16,
+                                  static_cast<unsigned>(G::stride_b));
+                    }
+                }
+            }
+        }
+
+        if (has3) {
+            // block 2p+3's global reads, for the next pair's stage into buffer 1
+            stage_block<G>(false, g, m0, n0, k2 + G::kt, nullptr, nullptr,
+                           regs_a, regs_b, a_aligned, b_aligned);
+        }
+    }
+
+    // Odd staged-block count: the last block sits in set 0 / buffer 0.
+    if (n_blocks % 2 == 1 && wave_live) {
+#pragma unroll
+        for (int step = 0; step < G::steps; ++step) {
+#pragma unroll
+            for (int half = 0; half < G::row_halves; ++half) {
 #pragma unroll
                 for (int group = 0; group < G::groups; ++group) {
-                    ld_matrix(b_fragment[set ^ 1][step][group],
-                              reinterpret_cast<float*>(stage_b_buffer[buffer ^ 1]) +
-                                  step * kKT * G::stride_b + group * 16,
-                              static_cast<unsigned>(G::stride_b));
+                    const int index = half * G::groups + group;
+                    mma(d_frag[index], a_fragment[0][step][half],
+                        b_fragment[0][step][group], c_frag[index]);
+                    Accumulator previous = c_frag[index];
+                    c_frag[index] = d_frag[index];
+                    d_frag[index] = previous;
                 }
             }
         }
