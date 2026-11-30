@@ -279,6 +279,8 @@ def main(argv: list[str]) -> int:
     if args.output_dir:
         command += ["-o", args.output_dir]
     command += app_command
+    print("hipprof command:")
+    print("  " + " ".join(command) + "\n", flush=True)
 
     before = set(glob.glob("pmc_results_*.txt"))
     if args.output_dir:
