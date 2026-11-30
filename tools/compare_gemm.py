@@ -2,6 +2,7 @@
 """Time the dense GEMM against rocBLAS on one shape.
 
     python3 tools/compare_gemm.py --shape 2048x2048x2048 --iterations 20
+    python3 tools/compare_gemm.py --preset dpa4 --iterations 20    # the model's own shapes
 
 Two engines, the same operands:
 
@@ -31,6 +32,18 @@ sys.path.insert(0, str(ROOT / "python"))
 import torch  # noqa: E402
 
 from dmk import dispatch, emitters, mk  # noqa: E402
+
+
+#: The dense shapes the DPA4 model actually issues (read off the inference
+#: trace's einsums); ``--preset dpa4`` runs the list in one go.  The batched
+#: per-degree GEMMs ([B,3000,1152]@[16,1152,64] and friends) belong to the
+#: blockdiag track and are not dense 2-D.
+DPA4_SHAPES = (
+    ("slot-rows-384", 144000, 384, 384),
+    ("slot-rows-192", 144000, 192, 192),
+    ("node-mix-384", 3000, 192, 384),
+    ("node-mix-576", 3000, 64, 576),
+)
 
 
 def _parse_shape(text: str) -> tuple[int, int, int]:
@@ -68,6 +81,43 @@ def _persistent(m: int, n: int, k: int, cus: int):
     return call
 
 
+def _run_preset(args) -> int:
+    """Time every DPA4 shape and print one combined table."""
+    rows = []
+    for name, m, n, k in DPA4_SHAPES:
+        torch.manual_seed(0)
+        a = torch.randn(m, k, device="cuda")
+        b = torch.randn(k, n, device="cuda")
+        flops = 2 * m * n * k
+        engines: list[tuple[str, object]] = [
+            ("rocBLAS", lambda a=a, b=b: a @ b),
+        ]
+        if getattr(dispatch, "dense_available", lambda: False)():
+            engines.append(
+                ("dense", lambda a=a, b=b: dispatch.launch_dense(a, b)))
+        for engine_name, call in engines:
+            ms = _time(call, args.iterations)
+            rows.append((name, (m, n, k), engine_name, ms, flops / (ms * 1e9)))
+        del a, b
+
+    print(f"\npreset dpa4  ({args.iterations} iterations per shape)")
+    print(f"  {'shape':16s} {'engine':10s} {'ms':>9s} {'TFLOP/s':>9s} "
+          f"{'vs rocBLAS':>11s}")
+    baseline: dict[tuple[str, tuple[int, int, int]], float] = {}
+    for name, shape, engine_name, ms, tflops in rows:
+        key = (name, shape)
+        if engine_name == "rocBLAS":
+            baseline[key] = ms
+        ratio = baseline.get(key)
+        ratio_text = f"{ratio / ms:10.3f}x" if ratio else f"{'-':>11s}"
+        print(f"  {name:16s} {engine_name:10s} {ms:9.3f} {tflops:9.2f} "
+              f"{ratio_text:>11s}")
+    missing = ("dense" not in {engine_name for _, _, engine_name, _, _ in rows})
+    if missing:
+        print("  (the dense engine is not in this build)")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
@@ -78,11 +128,16 @@ def main(argv: list[str] | None = None) -> int:
                         help="also time the instruction-stream engines")
     parser.add_argument("--cus", type=int, default=4,
                         help="rows for the instruction-stream engines")
+    parser.add_argument("--preset", default="", choices=("", "dpa4"),
+                        help="run a named shape list instead of --shape")
     args = parser.parse_args(argv)
 
     if not torch.cuda.is_available():
         print("this needs a DCU", file=sys.stderr)
         return 2
+
+    if args.preset == "dpa4":
+        return _run_preset(args)
 
     m, n, k = args.shape
     torch.manual_seed(0)
