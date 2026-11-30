@@ -183,7 +183,7 @@ class StageIndexMathTests(unittest.TestCase):
         for bound in ("stride_a * 4 % 16 == 0",
                       "slots_a == MT * kt",
                       "slots_b == kt * NT",
-                      "regs4_a * kThreads >= vecs_a"):
+                      "regs4_a * threads >= vecs_a"):
             self.assertIn(bound, kernel)
 
 
@@ -196,16 +196,16 @@ class TileShapeTests(unittest.TestCase):
         kernel = GEMM_KERNEL.read_text()
         self.assertIn("inline void launch(const DenseGemm& g, hipStream_t stream = 0)",
                       kernel)
-        self.assertIn(
-            "hipLaunchKernelGGL(dense_kernel_128x64, grid, kThreads, 0, stream, g)",
-            kernel)
+        self.assertIn("hipLaunchKernelGGL(dense_kernel_128x64_w8, grid,", kernel)
+        self.assertIn("hipLaunchKernelGGL(dense_kernel_128x64_w2, grid,", kernel)
+        self.assertIn("Tile<128, 64, KT, 2>::threads, 0, stream, g)", kernel)
         self.assertNotIn("dense_kernel_64x64", kernel)
         adapter = GEMM_ADAPTER.read_text()
         self.assertIn("gemm::launch(g, at::cuda::getCurrentCUDAStream())", adapter)
 
     def test_the_tile_geometry_is_derived_from_the_pair(self) -> None:
         kernel = GEMM_KERNEL.read_text()
-        for line in ("static constexpr int rows_per_wave = MT / kWaves;",
+        for line in ("static constexpr int rows_per_wave = MT / WAVES;",
                      "static constexpr int fragments = row_halves * groups;",
                      "static constexpr int stride_a = kt + kPad;",
                      "static constexpr int kt = KK;",
@@ -280,7 +280,8 @@ class KernelLinkageTests(unittest.TestCase):
                       kernel)
         self.assertNotIn("dense_kernel_64x64", kernel)
         # the one definition lives in the header (self-contained), over the templated body
-        self.assertIn("dense_body<Tile<128, 64, DPA4_DENSE_KT>>(g)", kernel)
+        self.assertIn("dense_body<Tile<128, 64, DPA4_DENSE_KT, 8>>(g)", kernel)
+        self.assertIn("dense_body<Tile<128, 64, DPA4_DENSE_KT, 2>>(g)", kernel)
         # the adapter calls the shared launch, so the kernel is launched in one place
         adapter = GEMM_ADAPTER.read_text()
         self.assertIn("gemm::launch(g, at::cuda::getCurrentCUDAStream())", adapter)

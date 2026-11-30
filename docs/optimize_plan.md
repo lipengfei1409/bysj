@@ -586,10 +586,16 @@ VM 侧的 `64×64×32` 一族一个 block 装下、一半 wave 在算越界的�
 | 4 | per-wave 边界策略 | 行方向落在界内且 stride 对齐的 wave 直接 `store_matrix` 落 HBM；整片越界的 wave 跳过 mma 与 stage | M=64 一类形状省一半 mma；顺手修掉 edge tile fragment 读越界（现在靠 allocator 兜底，是隐患） | epilogue 分支重写，精度测试里的 5 个 partial 形状就是回归集 |
 | 5 | L2 raster（block 分组重排） | `blockIdx` 重排成 4×4 组，一组共享 A 面板与 B 面板 | `TCC_HIT` 低时有效；`144000×384×384` 的 grid 是 6×1125，A 面板重读 6 次、B 片重读 1125 次，目前靠 L2 兜 | 十行索引算术；计数器说不缺就不用做 |
 | 6 | DTK 的 swizzle 取片变体 | 若 `grep -i swizzle /opt/dtk/include/du_mma.h` 有，替换 pad 方案 | 省下 pad 的几百字节，bank 偏移由 padding 变成 XOR | pad 已经把冲突修掉，这条只在做了 1、2 之后 LDS 重新吃紧时考虑 |
+| 7 | wave 形状：每波 16 个累加器（64×64 输出/波，2 warp/块） | 每 mma 的 LDS fragment 读 1.25 → 0.5；每波 16 条独立 mma 链喂矩阵单元 | 直接打内层瓶颈，Tensile 类内核的标配结构 | 寄存器 ~190/lane（8 波形状是 57），occupancy 16 波/CU → 4 波/CU；`DPA4_DENSE_WAVES` 运行时切换，一次构建跑两侧 |
 
-### 9.4 基线（2026-11-30 实测）与顺序
+### 9.4 顺序与判读
 
-`tools/compare_gemm.py`，20 次平均；`DPA4_DEBUG_GEMM=1` 读出 regs=57、static_lds=20736 B、512 线程：
+先把目标说准：eager 模型的稠密 GEMM 本来就走 rocBLAS（`torch.mm`/`torch.bmm`），这个核的战场是
+megakernel/DMK 槽位段和 fused addend 形态：对齐 rocBLAS 是让 megakernel 里的 GEMM 不拖后腿，
+不是替换 eager 路径。
+
+基线（2026-11-30 实测，KT=8 + stage_c 版本，`tools/compare_gemm.py`，20 次平均；`DPA4_DEBUG_GEMM=1`
+读出 regs=57、static_lds=20736 B）：
 
 | 形状 | rocBLAS | dense | 比值 | 说明 |
 | --- | --- | --- | --- | --- |
@@ -607,11 +613,17 @@ block 数装不满机器，dense kernel 不为它们动手。
 顺序（按这组数重排）：
 
 1. 改法 4：per-wave 边界 + 删 `stage_c`（满 tile 用不到它，edge tile 改为界内 wave 直接
-   `store_matrix`），LDS 20.25 → 16.25 KB，partial 回归过，重跑五形状。
-2. 改法 1 的 KT=16：LDS 28.5 KB、regs 约 61，都还容 2 块/CU，K=384 的屏障从 48 降到 24。
-3. 改法 2 的 NT=128：regs 约 110，寄存器只容 1 块/CU，AI +50% 换 occupancy 减半，
-   只看 144000×384×384 与 2048³ 两个数。
-4. 计数器只在比值反直觉时上；终测把五形状比值记回本表。
+   `store_matrix`），LDS 20.25 → 16.25 KB，partial 回归过，重跑五形状。（已落）
+2. 改法 1 的 KT=16：LDS 28.5 KB、regs 约 61，都还容 2 块/CU，K=384 的屏障从 48 降到 24。（已落，默认）
+3. 改法 7 的 WAVES=2：运行时 env 切换，一次构建跑两侧；寄存器 ~190，occupancy 16 → 4 波/CU，
+   换每 mma 的 LDS 读减半与更长的 mma 链。
+4. 改法 2 的 NT=128：regs 再涨，只看 144000×384×384 与 2048³ 两个数。
+5. 实验矩阵（一次构建，`DPA4_DENSE_WAVES=8|2` 运行时切，KT 仍编译期）：
+   (KT=16, WAVES=8) 五形状 → (KT=16, WAVES=2) 五形状 → (KT=8, WAVES=2) 两个主形状确认无交互。
+6. 计数器只在比值反直觉时上：`SQ_INSTS_MFMA×4096/duration` 对 MFMA 峰的百分比就是剩余空间，
+   `SQ_INSTS_LDS` 与 `SQ_WAVES` 判读 LDS 与占用。
+7. 终测把五形状比值记回本表；0.85 到 0.95× 是现实目标，1.0× 需要 Tensile 级的
+   DirectToLds/双缓冲流水，视计数器结果另立一节。
 
 改法 4 与 KT 旋钮已落进 `gemm.cpp`：`stage_c` 删掉，edge tile 的 strip 复用第一块 A stage
 （LDS 20.25 → 16.25 KB @KT=8）；整段越界的 wave 跳过 c 加载、fragment 装载与 mma，仍参与
