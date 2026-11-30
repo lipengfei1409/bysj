@@ -65,6 +65,15 @@ DCU 精度、延迟、算子级 e2e 都有（`tests/csrc/e2e/test_edge_combine_e
 `GatedActivation.forward`），两个算子在这一处重叠，要先决定留哪个：`slot_pack_scale` 已经在用，
 `edge_combine` 覆盖面更宽，但多一层项表调度。
 
+三处都在同一条栈上：`so2.py` 的 `# === Step 1. Multi-layer SO(2) mixing (pre-norm + residual) ===`
+里那个循环，依次是 `inter_norm`（`norm.py` 的 `EquivariantRMSNorm`）、`so2_linear`、`non_linear`
+（`GatedActivation`）、残差。也就是说这全是 SO(2) 消息传递（conv）侧，没有一处落在 FFN 上。
+
+FFN 侧不值得接：本 trace 里 `fitting` 覆盖 1.8 ms，`descriptor` 99.1 ms（其中 so2 51.9 ms、
+grid_net 24.4 ms）。FFN 的逐元素链是 GEMM 的 epilogue（bias、激活、残差），紧邻矩阵乘，
+一个独立的逐元素核没有想象空间。上游对这段的做法是 C2 `graph_fitting`，把 epilogue 吸进 GEMM，
+不属于 `edge_combine` 的形态。
+
 trace 里反向的 `aten::mul` 有 10.49 ms 挂在 `MulBackward0` 下面，说明这些链的钱主要在反向上，
 接缝必须走带 autograd 的那个入口，只换前向不会有效果。
 
