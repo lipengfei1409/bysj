@@ -77,6 +77,20 @@ mm/bmm，2.78 TFLOP，族均值 8.08 TF）；逐形状归因用 `tools/bmm_attri
 
 ## 3. 资源账
 
+hipprof 实测（2026-11-30，`tools/hipprof.py`，144000×384×384、10 次迭代、w8）：
+Gflops（hipprof 口径）2034、**ALU% 62.99**、LDS ops 14850000、**bank conflict
+15.67%**、L2 hit 78.37%、vgpr 90、scratch 0。三条判读：一是 ALU 62.99% 偏高，
+64 位地址算术（每条 global/LDS 访问的 long 乘加）是主要嫌疑，DPA4 全部 dense
+形状的元素数都小于 2^31（最大 55.3M），索引算术可换 int32；二是 bank conflict
+15.67% 实锤，且 16B 对齐（stride 必须是 4 的倍数）使 A stage 的 16 行最多只能
+得到 8 个不同 bank 起点，2-way 冲突是结构性的，缓解要看 du_mma 是否支持
+col_major 的 A fragment（`grep -n "col_major" /opt/dtk/include/du_mma.h`）；
+三是 L2 hit 78% 低于预期 90%，次要。DUMMA 手册表 3.1 另给出一个吞吐杠杆：
+gfx928 支持 **tf32 m16n16k8**（精度契约外，需精度评估后另立决策）。注意
+hipprof 的开销：node-mix 小形状在采样下慢 10 倍（0.15 → 1.5 ms），小形状的
+采样数字只看比值不看绝对值。preset 混合采样下 w4 的 bank conflict 7.45%、
+w8 7.66%，与单形状的 15.67% 都是 w8 的 A 装载冲突方向。
+
 ### 3.1 存储层次逐元素链
 
 每个元素被读的次数（144000×384×384，KT=16、WAVES=8）：
