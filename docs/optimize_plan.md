@@ -50,7 +50,23 @@ edge_combine(x, residual, (gate,), bias, coefficients=(1, 1, 1, 1))
 
 算子已经完成，缺的是模型级接缝：`kernels/edge_combine/edge_combine.cpp` 带 autograd，
 DCU 精度、延迟、算子级 e2e 都有（`tests/csrc/e2e/test_edge_combine_e2e.py`，全尺寸 181838 边，
-覆盖前向链、反向、下游消费与非连续因子）。接缝落在哪个 Python 行还没定位，这是第 1 天的工作。
+覆盖前向链、反向、下游消费与非连续因子）。本仓库里没有任何模型代码调用它，
+`python/model/` 零处引用，调用它的只有测试与验证脚本。
+
+接缝在 `deepmd-kit` 里定位到三处候选：
+
+| 位置 | 原表达式 | 融合后 |
+| --- | --- | --- |
+| `pt/model/descriptor/sezm_nn/so2.py:2653-2666` | 先存 `residual = x_local`，再 `x_local = residual + scale * x_local` | 一次 `edge_combine((residual,), (scale, x_local))` |
+| `pt/model/descriptor/sezm_nn/norm.py:244` | `x * weight + bias` | 一次 `edge_combine((x, weight), bias)`，trace 里 mul 1.25 ms、add 0.61 ms |
+| `pt/model/descriptor/sezm_nn/activation.py:294-301` | `index_select` 展开 gate，再 `x[1:] * gates` 写进 `x.new_empty` 的两段 | 一次 `edge_combine(x0, (x[1:], gates))` |
+
+第三处已经有 `slot_pack_scale` 占着（`operators.md` 记的 `activation.py:213` 就是同一个
+`GatedActivation.forward`），两个算子在这一处重叠，要先决定留哪个：`slot_pack_scale` 已经在用，
+`edge_combine` 覆盖面更宽，但多一层项表调度。
+
+trace 里反向的 `aten::mul` 有 10.49 ms 挂在 `MulBackward0` 下面，说明这些链的钱主要在反向上，
+接缝必须走带 autograd 的那个入口，只换前向不会有效果。
 
 ## 2. edge_combine 的规格与工期
 
@@ -72,7 +88,7 @@ DCU 精度、延迟、算子级 e2e 都有（`tests/csrc/e2e/test_edge_combine_e
 
 | 步 | 产物 | 天数 |
 | --- | --- | ---: |
-| 1 | 把长度 ≥3 的链定位到具体 Python 行，确认落在 `activation.py` 还是 `so2.py` | 0.5 |
+| 1 | 确认三处候选的实际链长与布局，选出要接的一到两处（尤其是 `activation.py` 与 `slot_pack_scale` 的重叠） | 0.5 |
 | 2 | 在命中的模块里加 `edge_combine` 分支与回退条件（dtype、形状、链长 ≥3 才走） | 1 |
 | 3 | L3 parity：与 DeepMD 原实现逐元素对照 | 0.5 |
 | 4 | L4 端到端 A/B：`--fused on/off` 两次运行对比 | 0.5 |
