@@ -498,3 +498,69 @@ DCU 上没有 `torch.ops.deepmd.*`，上游 native 融合一个都用不上，�
 两个算子加起来，端到端大概在 −20 到 −50 ms（1.02 到 1.04 倍）。真正的大头是
 `execution-model.md` 里的 G2 槽位段，580.0 ms / 47.6%，对应 C7 那条线。两条接缝打通之后，
 G2 可以照抄这里的算子骨架、测试和接缝写法。
+
+## 9. dense gemm 的优化
+
+对象是 `kernels/gemm/gemm.cpp` 的稠密 `d = a @ b + c`：tile 128×64×8（DUMMA m16n16k8，
+fp32 没有 k16 fragment），512 线程 = 8 wave × 每波 16 行 × 4 个 16 列组，寄存器双缓冲
+stage，`c` 直接从 HBM 进累加器，满 tile 直接 `store_matrix` 落 HBM、edge tile 走 16 行
+strip。这一节只排 kernel 侧的改法；计时的口径（三引擎与 rocBLAS 同形状）与计数器命令
+沿用 `dmk-profiling.md` 的「定位 dense GEMM 的瓶颈」一节，不重复抄。
+
+### 9.1 现状的三个数
+
+| 资源 | 数值 | 怎么来的 |
+| --- | --- | --- |
+| LDS | 20.25 KB/block | `(2·128·12 + 2·8·68 + 16·64)·4`，pad=4、C 用 16 行 strip |
+| 寄存器 | 估 60 到 80/lane | 累加器 4 fragment × 2 份 × 4 float/lane = 32，A/B fragment 10，staging 2 个 float4 = 8；真值用 `DPA4_DEBUG_GEMM=1` 读 `numRegs` |
+| 计算强度 | 21.3 flop/B | 每 k8 块从 HBM 拿 6 KB（A 4 KB + B 2 KB），做 131072 flop |
+
+对照点：rocBLAS 在这张卡上 2048³ 实测 13.9 TFLOP/s。本核到现在没有记录过自己的数，
+所以第 0 步是测量，不是改代码。
+
+### 9.2 形状分两条线
+
+模型侧的 dense 形状一族是 `144000×384×384` 这类 tall-N：M/128、N/64、K/8 全整除，
+全是满 tile，edge 路径不咬；compute 与流量的 roofline 交点在这张卡上约 27 flop/B
+（511 GB/s 对 13.9 TFLOP/s），这一族约 128 flop/B，是算力约束，TFLOP/s 就是目标。
+VM 侧的 `64×64×32` 一族一个 block 装下、一半 wave 在算越界的零行、epilogue 走 strip，
+成本在 launch，不值得为它改 kernel。所以下面的改法全部按大形状评估，小形状只吃顺手
+的修正。
+
+### 9.3 候选改法
+
+| # | 改法 | 动什么 | 预期 | 代价与风险 |
+| --- | --- | --- | --- | --- |
+| 1 | `kKT` 8 → 16 / 32（做成模板旋钮） | 屏障数 ÷2 或 ÷4；A 行装载 32 B → 64/128 B，一个事务吃整行 | 长消 barrier 与分批开销 | LDS 涨到 32.5 / 57.0 KB，可能从 3 块/CU 掉到 1 块；寄存器 staging 只多 4 到 8 个 |
+| 2 | `NT` 64 → 128（宏 tile） | 每 k8 的 HBM 从 6 KB 变 8 KB、flop 翻倍，AI 21.3 → 32.0 flop/B；每 mma 的 LDS 读 640 → 576 B | 算力约束形状的直接收益 | 累加器寄存器 32 → 64，估 110 到 130 regs，occupancy 可能掉到 1 block/CU；必须实测 |
+| 3 | `c` 允许 nullptr | 纯乘路径跳过 `c` 的 HBM 读（`fill_fragment(0)` 代替 `du_load_matrix_sync`） | K 小的形状直接省 `M·N·4` 字节读；算力约束的大形状不动时间 | 一行分支，无风险 |
+| 4 | per-wave 边界策略 | 行方向落在界内且 stride 对齐的 wave 直接 `store_matrix` 落 HBM；整片越界的 wave 跳过 mma 与 stage | M=64 一类形状省一半 mma；顺手修掉 edge tile fragment 读越界（现在靠 allocator 兜底，是隐患） | epilogue 分支重写，精度测试里的 5 个 partial 形状就是回归集 |
+| 5 | L2 raster（block 分组重排） | `blockIdx` 重排成 4×4 组，一组共享 A 面板与 B 面板 | `TCC_HIT` 低时有效；`144000×384×384` 的 grid 是 6×1125，A 面板重读 6 次、B 片重读 1125 次，目前靠 L2 兜 | 十行索引算术；计数器说不缺就不用做 |
+| 6 | DTK 的 swizzle 取片变体 | 若 `grep -i swizzle /opt/dtk/include/du_mma.h` 有，替换 pad 方案 | 省下 pad 的几百字节，bank 偏移由 padding 变成 XOR | pad 已经把冲突修掉，这条只在做了 1、2 之后 LDS 重新吃紧时考虑 |
+
+### 9.4 顺序与判读
+
+1. `DPA4_DEBUG_GEMM=1` 读 `regs` 与 `static_lds`，`tools/compare_gemm.py` 跑
+   512³、1024³、2048³、2048×512×2048、144000×384×384 五个形状，拿到第一组比值。
+2. 改法 3（c 可选）与改法 4（per-wave 边界）先落，它们不动主循环，精度回归集就是
+   `test_dense_gemm.py` 的 5 个 partial 形状。
+3. 改法 1、2 各做成编译期旋钮（`DPA4_DENSE_KT`、`DPA4_DENSE_NT`），一次只动一个，
+   每次重跑第 1 步的五个形状；哪一档赢了记进本节。
+4. 计数器判读沿用 `dmk-profiling.md` 的表，dense 特有两条：`SQ_WAVES` 不足 8 说明
+   occupancy 掉了（对照改法 1、2 的 LDS/寄存器代价）；`SQ_INSTS_MFMA×4096/duration`
+   对不上实测 TFLOP/s 说明矩阵单元在等数据（改法 1 的方向）。
+5. 目标线：dense ≥ 0.6× rocBLAS（2048³ 上 ≥8.3 TFLOP/s）。到了就停，不追 0.9×；
+   模型侧真正的大头仍然是第 6 节的接缝，不在通用 SGEMM 上。
+
+### 9.5 工期
+
+| 步 | 产物 | 天数 |
+| --- | --- | ---: |
+| 1 | 基线：五形状比值 + regs/LDS 读数 | 0.5 |
+| 2 | c 可选 + per-wave 边界，partial 回归过 | 1 |
+| 3 | KT/NT 旋钮矩阵，选出并固定一档 | 1.5 |
+| 4 | （视计数器）L2 raster 或 swizzle 变体 | 1 |
+| 5 | 终测：五形状 + 两个融合轨的形状不回退 | 0.5 |
+
+4 到 5 天，与第 6 节的两个融合轨并行：那边在主机侧接缝，这条全在 kernel 文件里，
+互不阻塞。
