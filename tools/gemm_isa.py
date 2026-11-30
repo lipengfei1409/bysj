@@ -120,12 +120,43 @@ def build_device_object(source: str, out_obj: str, toolchain: dict[str, str]) ->
                          "-o", out_obj, "-D__HIP_PLATFORM_AMD__"] + base)
 
     for command in attempts:
+        print(f"  compiling device-only via {os.path.basename(command[0])} "
+              f"(torch headers make this slow)...", flush=True)
         result = subprocess.run(command, capture_output=True, text=True)
         if result.returncode == 0 and os.path.exists(out_obj):
             return command[0]
+        lines = [line.strip() for line in (result.stderr or result.stdout).splitlines()
+                 if "error" in line.lower()]
         print(f"  ({os.path.basename(command[0])} failed: "
-              f"{(result.stderr or result.stdout).strip().splitlines()[-1] if (result.stderr or result.stdout).strip() else 'no output'})",
-              flush=True)
+              f"{' | '.join(lines[-3:]) or 'no output'})", flush=True)
+    return None
+
+
+def unbundle_artifact(toolchain: dict[str, str], workdir: str) -> str | None:
+    """Extract a gfx928 device object from an existing build artifact.
+
+    Preferred over a fresh compile: it analyses exactly what the last
+    build produced, and it is fast."""
+    bundler = toolchain.get("bundler")
+    if not bundler:
+        return None
+    artifacts = sorted(glob.glob(os.path.join(_ROOT, "build", "temp*",
+                                              "kernels", "gemm", "*.o")))
+    artifacts += sorted(glob.glob(os.path.join(_ROOT, "kernels", "gemm", "*.o")))
+    artifacts += sorted(glob.glob(os.path.join(_ROOT, "python", "kernels", "_C*.so")))
+    for artifact in artifacts:
+        for targets in ("hipv4-gfx928", "hipgfx928"):
+            for bundle_type in ("io", "o"):
+                out = os.path.join(workdir, "unbundled.o")
+                result = subprocess.run([bundler, f"-type={bundle_type}",
+                                         f"-inputs={artifact}",
+                                         f"-outputs={out}",
+                                         f"-targets={targets}"],
+                                        capture_output=True, text=True)
+                if result.returncode == 0 and os.path.exists(out) and os.path.getsize(out) > 0:
+                    print(f"  unbundled {os.path.basename(artifact)} "
+                          f"({targets}, -type={bundle_type})", flush=True)
+                    return out
     return None
 
 
@@ -171,6 +202,7 @@ def main(argv: list[str] | None = None) -> int:
         "clangpp": find_tool(["clang++"]),
         "objdump": find_tool(["llvm-objdump", "amdgpu-objdump", "objdump"]),
         "nm": find_tool(["llvm-nm", "nm"]),
+        "bundler": find_tool(["clang-offload-bundler"]),
     }
     print("toolchain:")
     for name, path in toolchain.items():
@@ -181,9 +213,12 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     with tempfile.TemporaryDirectory(prefix="gemm-isa-") as workdir:
-        dev_obj = os.path.join(workdir, "device.o")
-        compiler = build_device_object(source, dev_obj, toolchain)
-        if compiler is None:
+        dev_obj = unbundle_artifact(toolchain, workdir)
+        compiler = "clang-offload-bundler"
+        if dev_obj is None:
+            dev_obj = os.path.join(workdir, "device.o")
+            compiler = build_device_object(source, dev_obj, toolchain)
+        if dev_obj is None:
             print("device-only compilation failed on every strategy")
             return 2
         print(f"device object: {dev_obj} (via {os.path.basename(compiler)})")
