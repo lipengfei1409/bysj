@@ -65,14 +65,19 @@ class OracleTests(unittest.TestCase):
     def test_dense_oracle_matches_the_matmul_composition(self):
         n, p, c, g = 3, 48, 64, 12
         torch.manual_seed(0)
-        left = torch.randn(n, p, c)
-        right = torch.randn(n, p, c)
-        to_grid, from_grid = _projectors(g, p)
+        # float64: einsum and matmul may lower to different BLAS reduction
+        # orders, and an fp32 comparison would be testing the BLAS build
+        # rather than the formula.
+        left = torch.randn(n, p, c, dtype=torch.float64)
+        right = torch.randn(n, p, c, dtype=torch.float64)
+        gen = torch.Generator().manual_seed(1)
+        to_grid = torch.randn(g, p, generator=gen, dtype=torch.float64)
+        from_grid = torch.randn(g, p, generator=gen, dtype=torch.float64)
         lg = torch.matmul(to_grid, left)
         rg = torch.matmul(to_grid, right)
         expected = torch.matmul(from_grid.transpose(0, 1), lg * rg)
         actual = reference_grid_pair(left, right, to_grid, from_grid)
-        torch.testing.assert_close(actual, expected, rtol=1e-6, atol=1e-6)
+        torch.testing.assert_close(actual, expected, rtol=1e-12, atol=1e-12)
 
     def test_self_pair_composition_falls_back_when_pair_fn_rejects(self):
         n, d, frames, ch = 3, 4, 3, 32

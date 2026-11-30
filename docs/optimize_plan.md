@@ -464,7 +464,7 @@ grid_net 一共 7 个 `SO3GridNet` 实例：3 个 block 各一个 `GridProduct` 
 | 加权与 dst 归约（`so2.py:2049`） | `segment_sum` | 已接，11.4 ms / 0.9% |
 | 残差与缩放（`so2.py:2653`） | `edge_combine` | 算子完成，候选接缝 |
 | block 级 `post_so2_norm`（`norm.py:244`） | `edge_combine` | 算子完成，候选接缝 |
-| grid pair（`_pair_grid` 接缝） | `grid_pair` | forward 与 seam 已落，`fused_deepmd` 绑定；待 DCU 精度与 A/B |
+| grid pair（`_pair_grid` 接缝） | `grid_pair` | forward 已落，L1 精度 DCU 全绿（2026-11-30，含掩码与逐位稳定）；待 composition 重跑与 L4 A/B |
 | 力与维里装配（`transform_output.py:450`） | `force_assembly` | 已接，5.53× |
 | 初嵌入散射（`embedding.py:327`） | `gie_zonal_scatter` | 算子完成，无 dispatcher |
 | `GridBranch` 的 router、`GridMLP` 的三层通道线性 | 无 | 未做 |

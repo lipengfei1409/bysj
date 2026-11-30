@@ -71,8 +71,10 @@ class GridPairDCUAccuracyTests(unittest.TestCase):
     def test_grid_branch_self_pair_composition(self):
         # The full GridBranch (single-branch) composition the FFN seam serves:
         # chunk -> per-degree projections -> fused pair -> output projection,
-        # against the same composition with the dense pair.
-        n, d, frames, ch = 6, 4, 3, 32
+        # against the same composition with the dense pair.  d=16 makes the flat
+        # slot count D*K equal 48, the instantiated one; C=32 puts the fused
+        # kernel on its channel-block mask path.
+        n, d, frames, ch = 6, 16, 3, 32
         torch.manual_seed(3)
         query = torch.randn(n, d, 1, 2 * frames * ch, device="cuda")
         weights = [torch.randn(d, ch, ch, device="cuda") for _ in range(3)]
