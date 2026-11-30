@@ -88,8 +88,10 @@ __device__ __forceinline__ void grid_pair_body(const GridPairArgs& g) {
                   "the P specialization must fit the register budget");
     static_assert(P % 4 == 0, "the projector staging walks float4");
 
-    __shared__ float sm_t[GB * P];
-    __shared__ float sm_f[GB * P];
+    // Declared as float4 so the staging writes stay 16 B aligned; the dot loop
+    // reads the staged rows back through the float view.
+    __shared__ float4 sm_t[GB * P / 4];
+    __shared__ float4 sm_f[GB * P / 4];
 
     const int warp = blockIdx.x * kWarps + static_cast<int>(threadIdx.x) / kWarp;
     const int lane = static_cast<int>(threadIdx.x) % kWarp;
@@ -111,8 +113,8 @@ __device__ __forceinline__ void grid_pair_body(const GridPairArgs& g) {
 #pragma unroll
     for (int k = 0; k < SL; ++k) {
         const long at = base + static_cast<long>(k) * g.c_wide;
-        lv[k] = chan_live ? left[at] : 0.f;
-        rv[k] = chan_live ? right[at] : 0.f;
+        lv[k] = chan_live ? g.left[at] : 0.f;
+        rv[k] = chan_live ? g.right[at] : 0.f;
         acc[k] = 0.f;
     }
 
@@ -126,16 +128,14 @@ __device__ __forceinline__ void grid_pair_body(const GridPairArgs& g) {
             const int row = i / (P / 4);
             const int vec = i - row * (P / 4);
             const long src = static_cast<long>(g0 + row) * P + vec * 4;
-            reinterpret_cast<float4*>(sm_t)[row * (P / 4) + vec] =
-                *reinterpret_cast<const float4*>(g.to_grid + src);
-            reinterpret_cast<float4*>(sm_f)[row * (P / 4) + vec] =
-                *reinterpret_cast<const float4*>(g.from_grid + src);
+            sm_t[row * (P / 4) + vec] = *reinterpret_cast<const float4*>(g.to_grid + src);
+            sm_f[row * (P / 4) + vec] = *reinterpret_cast<const float4*>(g.from_grid + src);
         }
         __syncthreads();
 #pragma unroll 2
         for (int row = 0; row < rows; ++row) {
-            const float* t_row = sm_t + row * P;
-            const float* f_row = sm_f + row * P;
+            const float* t_row = reinterpret_cast<const float*>(sm_t) + row * P;
+            const float* f_row = reinterpret_cast<const float*>(sm_f) + row * P;
             float lg = 0.f;
             float rg = 0.f;
 #pragma unroll
@@ -155,7 +155,7 @@ __device__ __forceinline__ void grid_pair_body(const GridPairArgs& g) {
     if (chan_live) {
 #pragma unroll
         for (int k = 0; k < SL; ++k) {
-            out[base + static_cast<long>(k) * g.c_wide] = acc[k];
+            g.out[base + static_cast<long>(k) * g.c_wide] = acc[k];
         }
     }
 }
@@ -168,7 +168,7 @@ grid_pair_kernel_48(const GridPairArgs g) {
 }
 
 //: The launch function the torch entry point below calls: the grid covers every
-//: (node, channel block) pair, four logical warps per block.
+//: (node, channel block) pair, four warps per block.
 inline void launch(const GridPairArgs& g, hipStream_t stream = 0) {
     const long warps =
         static_cast<long>(g.n_node) * ((g.c_wide + kWarp - 1) / kWarp);

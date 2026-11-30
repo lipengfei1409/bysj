@@ -221,6 +221,17 @@ class SourceContractTests(unittest.TestCase):
         self.assertNotIn("<<<", kernel)
         self.assertNotIn("__shfl", kernel)
 
+    def test_struct_fields_are_accessed_through_the_args(self):
+        # The device body takes `const GridPairArgs& g`; a bare `left`/`right`/
+        # `out` compiles into "use of undeclared identifier" on the DCU (the
+        # first build caught exactly that), so the qualified form is pinned.
+        kernel = self.KERNEL.read_text()
+        self.assertIn("g.left[at]", kernel)
+        self.assertIn("g.right[at]", kernel)
+        self.assertIn("g.out[base", kernel)
+        self.assertNotIn("? left[", kernel)
+        self.assertNotIn("? right[", kernel)
+
     def test_only_the_production_slot_count_is_instantiated(self):
         kernel = self.KERNEL.read_text()
         self.assertIn("grid_pair_body<48>(g)", kernel)
