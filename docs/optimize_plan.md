@@ -132,13 +132,21 @@ n 是节点，不是边。`message_node_grid_product` 的调用点 `so2.py:1817`
 已经是 `(N, D, C_wide)`；FFN 的两处也在节点张量上。trace 里 to_grid einsum 的 batch 维是 3000，
 旧版把 n 写成 181838 条边，按 trace 改正。
 
-三处调用同一个表达式，共用一个接缝入口 `pair_grid`：
+三处调用同一个表达式，共用一个接缝入口 `pair_grid`。left、right 从哪里来：三个实例的张量都源自
+同一条节点特征流：嵌入给出 `(N,16,1,64)` 的 packed SO(3) 系数（D=16 是 `(lmax+1)²`，l=0 到 3；
+K=3 个 Wigner-D 帧），经三个 block 的 conv 与 FFN 逐级精化，最后由 output_ffn 交出 l=0 给
+fitting。每个实例的 left/right 是这条流上不同位置的两次取样：
 
-| 实例 | 调用点 | 进接缝的操作数 |
-| --- | --- | --- |
-| `message_node_grid_product`（GridProduct）×3 | `so2.py:1817` | FrameExpand 后的 `(N,16,1,K·64)`，帧宽 192 |
-| `ffns[0].act`（GridBranch）×3 | FFN 激活 | `so3_linear_1` 出 `(N,16,1,1152)`，self 拆半后各过一次通道投影，帧宽 `K·192` |
-| `output_ffn.act`（GridMLP）×1 | `forward_scalar` | 本 checkpoint 的推理走解析 scalar 路径，不出网格 |
+| 实例 | left | right | 乘积的语义 |
+| --- | --- | --- | --- |
+| `message_node_grid_product` ×3 | 注意力归约后的节点消息：`forward_attention` 输出 `out`（(N,16,1,64)）→ FrameExpand → (N,16,1,192) | 本 block 的残差流节点特征 `x`（pre_focus_mix 之后，(N,16,1,64)）→ FrameExpand | 邻居聚合的消息 × 节点自身：无参二次耦合，`out = out + product` |
+| `ffns[0].act`（GridBranch）×3 | `so3_linear_1` 把 C=64 升到 2·K·192=1152，chunk 的前半 (N,16,1,576) → left_proj（per-degree 192→192） | 同一条的后半 → right_proj | 自分支二次非线性：同一向量的两个可学分支在网格上相乘，替代 gated activation |
+| `output_ffn.act`（GridMLP）×1 | `so3_linear_1` 前半 (…,576) → 自拼接 (…,1152) → left_proj（per-frame 384→384） | 后半 → right_proj | 可学二次特征：两条 MLP 支路在网格上做多项式积；本 checkpoint 推理只取 l=0，走解析 scalar 路径 |
+
+为什么乘在网格上：left/right 是 SO(3) 系数域张量，两个系数场的乘积在球面上是逐点乘
+（O(G·P·C)），在系数域则是一次 CG 耦合。把两边投到 152 个网格点、逐点乘、投回来，就是用 O(G)
+的换基替代 CG 求积。这是这段存在的原因，也是 T、F 能做成常数矩阵的原因。FFN 子块内部没有
+残差（`ffn.py:279` 是 `so3_linear_2(act(so3_linear_1(x)))`），残差在 block 的 unit 级加回。
 
 GridBranch 在 `n_branches == 1` 时也走 `pair_grid`（`grid_net.py:492` 的判定，本 checkpoint 的
 router einsum 轴就是 1），GridMLP 在自身两个通道投影之后走。接缝写一处，六个全量实例全部命中。
@@ -214,7 +222,7 @@ wave 宽度：上游按 warp32 写（`kWarp = 32`、`__shfl_xor_sync`），DCU �
 lane 三组 48 个系数，前向没有任何 shuffle，正确性与 wave 宽度无关。channel block 允许超出
 c_wide（接缝只承诺 32 的倍数），超出的 lane 不读不算不写。backward 的 GROUP=2 把每 lane 系数
 砍到 24，唯一的规约步长是 32，在 wave64 里就是一条普通的全波 shuffle。`__syncthreads()` 按
-128 线程改成 256 线程、一个 block 四个 warp——正好占满一个 CU 的四个 SIMD——一份 24 KB LDS；
+128 线程改成 256 线程、一个 block 四个 warp，正好占满一个 CU 的四个 SIMD，一份 24 KB LDS；
 LDS 允许 2 块/CU，第二块把四个 SIMD 再填一遍。
 
 ### 3.4 片上账
@@ -289,7 +297,19 @@ forward 到接缝 5 天，加 backward 7 天。一周做 forward 加接缝是可
 二阶（力损失的曲率）是另一套 kernel，本周不做，训练图先用稠密组合兜底。
 数值按 IEEE fp32、g 递增顺序累加，与上游 CUDA 版一致，主机契约测试按同一顺序对齐。
 
-### 3.8 三种调用位置的加速空间
+### 3.8 三种 grid_op 的不同点与各位置的加速空间
+
+三个 grid_op 的实现差异（决定它们各自的优化点）：
+
+| | GridProduct | GridBranch | GridMLP |
+| --- | --- | --- | --- |
+| 参数 | 无 | left_proj / right_proj / router / out_proj | left_proj / right_proj / out_proj（self 模式输入是 2C） |
+| 进接缝前 | 无投影，FrameExpand 备料 | 各过一次 per-degree C_h→Nb·C_h | 自拼接后各过一次 2C→2C 的 MLP |
+| 进接缝宽度 | 64 | 192 | 384 |
+| router | 无 | softmax，Nb=1 恒为 1，融合路径直接跳过 | 无 |
+| 出接缝后 | FrameContract + scalar 门 | out_proj + scalar 门 | out_proj + scalar 门（或解析 scalar） |
+| 本 checkpoint 路径 | pair_grid 融合 | pair_grid 融合 | 解析 scalar，不碰网格 |
+| 优化点 | 接缝已做；residual 进 epilogue；两次 FrameExpand 并 batch | 接缝已做；三个 per-degree 投影接 blockdiag_gemm | 不绑接缝；per-degree 384×384 MLP 接 blockdiag |
 
 接缝只替掉「投到网格 → 逐点乘 → 投回」这一段，三个位置的差别在接缝外面还包着什么。每实例
 计算量按 N=3000 生产尺寸算：接缝是 `6·G·P` 每 (n,c)，通道投影是 `2·N·D·K·C_in·C_out`。
@@ -305,7 +325,7 @@ forward 到接缝 5 天，加 backward 7 天。一周做 forward 加接缝是可
 1. message node：接缝是主要收益，接缝外只剩小钱；residual 折进 epilogue 和合并两次
    FrameExpand 都排后。
 2. GridBranch：接缝之外，投影占它一半的计算。blockdiag_gemm 按存储原样吃 per-degree 权重，
-   FFN 的三个投影就是它的形状——这是 C7b 在 FFN 侧的第一次真实用武之地。
+   FFN 的三个投影就是它的形状，也是 C7b 在 FFN 侧的第一次真实用武之地。
 3. GridMLP：维持 `op_type == "mlp"` 不绑。绑了接缝，`forward_scalar` 会从解析 scalar 路径切到
    全量 grid 路径，计算翻倍还添网格流量；它要加速，动的是通道 MLP。
 
