@@ -76,12 +76,13 @@ mask 税长条形 ~12%。推论两条：一是 **Triton 矩阵路径（31 TF）�
 
 数值门同日闭合（stage 9，冠军配置、真实形状）：对 `torch.mm` **逐位一致**（ieee
 与 default 双零误差——default 也是真 fp32，本后端无 tf32 降低路径，`input_precision`
-是无操作旋钮）；champion ieee 31.06 TF 复现。census 的结构性观察：**冠军内核没有
-ds_read**——朴素 128×128 配置是 SMEM 派（16 条 b128 LDS 读 + 192 v_mma，23.6 TF），
-冠军是直供派（48 v_mma + 12 条 global x4 + 7 barrier，31.06 TF）。「fragment 直读
-global」这条在 §4 对手核机制判负的路线，Triton 编译器在 64×64 / 每 lane 16 累加器
-的占用结构下走通了且更快；手核结论不因此改判（判负依据是我们核的形态与复用账），
-但这条数据点把「SMEM 访问质量职责」论点动摇了，megakernel 线的 LDS 认知价值上调。
+是无操作旋钮）；champion ieee 31.06 TF 复现。TTGIR/amdgcn 逆向（12-01）**修正一处
+早先过度声称**：census 无 ds_read_b* ≠ 无 SMEM——TTGIR 明确 `local_alloc` 64×32
+（A）与 32×64（B）的 SMEM 流水缓冲，且 **A stage 用 XOR swizzle**
+（`swizzled_shared<{vec=2, perPhase=1, maxPhase=16}>`，B 为 maxPhase=1 不
+swizzle）。Triton 对 bank conflict 的解法是 **swizzle 不是 padding**，正对上
+§5.2 #5 的猜想；ds_read 的具体指令形态待全量 grep（census token 漏了 ds_read2
+等变体）。结构对照与 slot 内层蓝图见 §5.4。
 
 | 配置 | 比值 | TFLOP/s | regs | 结论 |
 | --- | ---: | ---: | ---: | --- |
@@ -225,6 +226,25 @@ SIMD 64 KB，4 波/SIMD 在 90 regs 下成立（23 KB ≤ 64 KB）。
 
 fragment 直读 global（见 4）；bf16/tf32（契约外）；3000 行族之外的占用调优；
 K=384 的 split-K（块数已够）。
+
+### 5.4 Triton champion 结构逆向（TTGIR/amdgcn，2026-12-01）
+
+`--dump-ir` 的 champion dump 反推出的结构，是 megakernel/DMK GEMM slot 内层的
+写法蓝图（对照对象：本核默认实例）：
+
+| 维度 | 本核 128×64_w8 | Triton champion 64×64 | 判读 |
+| --- | --- | --- | --- |
+| warp 网格 | 1×8（每波 16×64 条带，4 累加器） | **2×2（warpsPerCTA=[2,2]，每波 32×32，4 累加器）** | A 行/B 列在 warp 对间共享，每波操作数流量减半；本核 128x128 实例的 COL_GROUPS=2 已有此形态，默认实例没有 |
+| SMEM 布局 | 行 padding（PAD=4） | **XOR swizzle**（vec=2, perPhase=1, maxPhase=16，A；B 不 swizzle） | 工业解法是 swizzle；本核受限于 du_load_matrix_sync 只收裸 ldm，§5.2 #5 的厂家 swizzle 变体 grep 升为必查项 |
+| k 深度 | KT=16 | BK=32 | 同量级 |
+| 流水 | SMEM 双缓冲 + regs 预取 | num_stages=2 浅双缓冲，7 barrier | 同思想 |
+| 装载 | du_load_matrix_sync（DTK 固定映射） | per-lane dwordx4（sizePerThread=[1,4]：A 取 4 连续 k、B 取 4 连续 n） | 全并合 16B；路线 A（直写 fragment 寄存器）需按 amdgcn 地址式重排 |
+| 指令 | du_mma_sync（m16n16k8 fp32） | v_mmac_16x16x8_f32，A/B 各 2 vgpr、4 vgpr 累加器 | 同指令族；k8 片的 DUFragmentBase 应为 `<float, 2>` |
+
+逆向产物三件：swizzle 参数（可手排）、2×2 warp 网格、per-lane dwordx4 装载模式。
+路线 A 的可行性系于 `du_mma.h:116` DUFragmentBase 的成员可见性（struct 默认
+public）与 k8 特化的寄存器数；四项待办：ds_read 全量 grep、DUFragmentBase 成员、
+du_mma.h swizzle 变体、amdgcn 装载地址计算窗口。
 
 ## 6. 与 rocBLAS 的差距定位方法
 
