@@ -254,11 +254,16 @@ grid_op（三个 op 的用法见 3.1），`_pair_grid` 的推理分支调 `self.
 `BaseGridNet.__init__`（`grid_net.py:716-731`，条件是 `cuda_infer_level() >= 1`、`op_available()`、
 slots 命中、fp32 projector）；pt_expt 侧等价入口是 `_bind_grid_pair`。
 
-我们的接法：在这个绑定块后面加一个 DCU 分支，条件同四条，算子来自本仓库的 shim
-（`python/kernels/grid_pair.py` 包 `_C` 的绑定）。v1 的绑定条件里排除 `op_type == "mlp"`：
-`forward_scalar`（`grid_net.py:841`）在 `_grid_pair_fn` 非空时会切到全量 grid 路径，而
-output_ffn.act 在本 checkpoint 走的是解析 scalar 路径（trace 里它没有出网格 einsum），先不惊动它，
-两个分支量完再决定放开。
+我们的接法：不改 deepmd 源码。`model/fused_deepmd.deepmd_patch` 在加载后的模型上找 SO3GridNet
+实例（duck-type：有 `_pair_grid`、`_grid_pair_fn`、projector buffer 与 `op_type`），把
+`_grid_pair_fn` 设成 `kernels.grid_pair` 的 shim；stock `_pair_grid` 保留它自己的全部门槛与
+reshape，绑定的 callable 在 shim 拒绝时落回稠密 einsum 组合，绑上之后不可能变成崩溃。每个实例的
+绑定条件：`op_type != "mlp"`（`forward_scalar` 在 `_grid_pair_fn` 非空时会切到全量 grid 路径，
+output_ffn.act 在本 checkpoint 走解析 scalar 路径，先不惊动它）、P=48、fp32 projector；
+`uninstall` 把 `_grid_pair_fn` 恢复成 None。
+
+口径修正：`SUPPORTED_SLOTS` 在上游是 `{9,12,27,48,75,108,147}` 七个值
+（`DPA4_GRID_FOR_EACH_P`）；v1 只编 48，shim 的 `SUPPORTED_SLOTS` 就是 `{48}`。
 
 ### 3.7 开发步骤与工期
 
@@ -268,7 +273,7 @@ output_ffn.act 在本 checkpoint 走的是解析 scalar 路径（trace 里它没
 | 2 | `python/reference/grid_pair.py` 参考实现 + `tests/python` 主机契约测试（对 einsum 稠密组合） | 0.5 |
 | 3 | `kernels/grid_pair/grid_pair.cpp` forward：warp 管一个 (node, channel 块)，LDS 24 KB 分 3 趟走 grid | 2 |
 | 4 | binding（`grid_pair_bind`）+ DCU 精度测试，对 torch 稠密组合 rtol 1e-5，g 递增累加 | 1 |
-| 5 | 接缝：`_grid_pair_fn` 加 DCU 分支，六个实例命中，`--fused on/off` A/B | 1 |
+| 5 | 接缝：`fused_deepmd` 绑 `_grid_pair_fn`，六个实例命中，`--fused grid_pair` A/B | 1 |
 | 6 | backward：`g_left`、`g_right` 与上游梯度共享同一次 walk，GROUP=2 | 2 |
 
 forward 到接缝 5 天，加 backward 7 天。一周做 forward 加接缝是可行的，前提是第 4 天就在 DCU 上
@@ -414,7 +419,7 @@ grid_net 一共 7 个 `SO3GridNet` 实例：3 个 block 各一个 `GridProduct` 
 | 加权与 dst 归约（`so2.py:2049`） | `segment_sum` | 已接，11.4 ms / 0.9% |
 | 残差与缩放（`so2.py:2653`） | `edge_combine` | 算子完成，候选接缝 |
 | block 级 `post_so2_norm`（`norm.py:244`） | `edge_combine` | 算子完成，候选接缝 |
-| grid pair（`_pair_grid` 接缝） | `grid_pair` | 要写，设计与排期在第 3 节 |
+| grid pair（`_pair_grid` 接缝） | `grid_pair` | forward 与 seam 已落，`fused_deepmd` 绑定；待 DCU 精度与 A/B |
 | 力与维里装配（`transform_output.py:450`） | `force_assembly` | 已接，5.53× |
 | 初嵌入散射（`embedding.py:327`） | `gie_zonal_scatter` | 算子完成，无 dispatcher |
 | `GridBranch` 的 router、`GridMLP` 的三层通道线性 | 无 | 未做 |

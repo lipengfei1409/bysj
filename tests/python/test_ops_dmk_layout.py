@@ -245,6 +245,7 @@ class KernelLinkageTests(unittest.TestCase):
     #: file -> the named namespace its kernel is declared in
     KERNELS = {
         "kernels/gemm/gemm.cpp": "namespace gemm {",
+        "kernels/grid_pair/grid_pair.cpp": "namespace grid_pair {",
         "include/dmk/megakernel.h": "namespace dmk::mk {",
     }
 

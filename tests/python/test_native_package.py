@@ -36,6 +36,8 @@ class NativePackageTests(unittest.TestCase):
                 "force_assembly",
                 "gie_available",
                 "gie_zonal_scatter",
+                "grid_pair",
+                "grid_pair_available",
                 "group_by_source",
         "monomial_runs",
         "monomial_runs_available",

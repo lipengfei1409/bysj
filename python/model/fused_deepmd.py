@@ -24,6 +24,15 @@ own kernels (:func:`deepmd...edge_cache.cached_edge_csr`); the softmax seam only
 receives ``dst``, so this module keeps the same view in a small LRU keyed by the
 ``dst`` storage, and reuses DeepMD's cache for the envelope path.
 
+``SO3GridNet._pair_grid``
+    The stock seam attribute ``_grid_pair_fn`` (``sezm_nn/grid_net.py``) stays
+    ``None`` unless DeepMD's own CUDA build binds it. This adapter sets it on
+    every SO3GridNet except the GridMLP ones to the fused
+    :func:`kernels.grid_pair.grid_pair` shim; the stock ``_pair_grid`` keeps its
+    own gates and reshapes, and a call the shim rejects falls back to the dense
+    einsum composition. GridMLP stays out because ``forward_scalar`` would
+    switch it from the analytic scalar product to the full grid path.
+
 Everything else -- the gradient of the energy, the fused rotate-back
 aggregation and the flash-attention path -- stays on DeepMD's own implementation;
 see ``docs/operators.md`` for what is left and why.
@@ -39,6 +48,7 @@ Usage::
 """
 from __future__ import annotations
 
+import importlib
 import warnings
 from dataclasses import dataclass, field
 from types import MethodType
@@ -46,6 +56,8 @@ from typing import Any, Iterable
 
 import torch
 import torch.nn.functional as F
+
+from reference.grid_pair import grid_pair as _dense_grid_pair
 
 _CSR_CAPACITY = 4
 # Tests drive the seams with CPU tensors and a stand-in operator bundle; the
@@ -68,11 +80,15 @@ class FusedStats:
     aggregate_fallbacks: int = 0
     pack_hits: int = 0
     pack_fallbacks: int = 0
+    grid_pair_hits: int = 0
+    grid_pair_fallbacks: int = 0
     bound_softmax: bool = False
     bound_envelope: bool = False
     bound_force: bool = False
     bound_aggregate: bool = False
     bound_pack: bool = False
+    bound_grid_pair: bool = False
+    grid_pair_targets: int = 0
     blocks: int = 0
     last_error: str | None = None
     errors: dict[str, str] = field(default_factory=dict)
@@ -89,11 +105,15 @@ class FusedStats:
             "aggregate_fallbacks": self.aggregate_fallbacks,
             "pack_hits": self.pack_hits,
             "pack_fallbacks": self.pack_fallbacks,
+            "grid_pair_hits": self.grid_pair_hits,
+            "grid_pair_fallbacks": self.grid_pair_fallbacks,
             "bound_softmax": self.bound_softmax,
             "bound_envelope": self.bound_envelope,
             "bound_force": self.bound_force,
             "bound_aggregate": self.bound_aggregate,
             "bound_pack": self.bound_pack,
+            "bound_grid_pair": self.bound_grid_pair,
+            "grid_pair_targets": self.grid_pair_targets,
             "blocks": self.blocks,
             "last_error": self.last_error,
             "errors": dict(self.errors),
@@ -103,8 +123,10 @@ class FusedStats:
 # ``--fused on`` binds the seams that measured positive on the DCU; the rest
 # stay available one by one (``--fused pack``). force: the model hands the seam a
 # float64 g, which the float32 kernel cannot take. pack: the dense copies and the
-# torch backward outweigh the fused forward on the DPA4 shapes.
-ALL_SEAMS = ("softmax", "envelope", "force", "aggregate", "pack")
+# torch backward outweigh the fused forward on the DPA4 shapes. grid_pair rides in
+# ALL_SEAMS so ``--fused on`` / ``--fused grid_pair`` reach it, but it stays out of
+# RECOMMENDED_SEAMS until the DCU numbers are in.
+ALL_SEAMS = ("softmax", "envelope", "force", "aggregate", "pack", "grid_pair")
 RECOMMENDED_SEAMS = ("softmax", "aggregate")
 
 
@@ -149,6 +171,112 @@ def _load_ops() -> Any:
     if not segment_ops.segment_available():
         return None
     return segment_ops
+
+
+def _load_grid_pair() -> Any:
+    """The ``kernels.grid_pair`` shim module, or ``None`` without the build.
+
+    ``importlib`` rather than ``import kernels.grid_pair as m``: the package's
+    ``__init__`` re-exports a function of the same name, which shadows the
+    submodule attribute on the package.
+    """
+    try:
+        module = importlib.import_module("kernels.grid_pair")
+    except ImportError:
+        return None
+    return module if module.grid_pair_available() else None
+
+
+def _grid_pair_targets(root: Any) -> list[Any]:
+    """SO3GridNet instances that carry the fused pair seam.
+
+    ``_grid_pair_fn`` is the stock seam attribute ``BaseGridNet.__init__`` binds
+    DeepMD's own CUDA operator to; a module is a target when it has that
+    attribute plus the projector buffers and an op type.  GridMLP instances stay
+    out: ``forward_scalar`` would switch them from the analytic scalar product to
+    the full grid path, a measured decision rather than a default.
+    """
+    if root is None:
+        return []
+    return [
+        module
+        for module in root.modules()
+        if callable(getattr(module, "_pair_grid", None))
+        and hasattr(module, "_grid_pair_fn")
+        and hasattr(getattr(module, "projector", None), "to_grid_mat")
+        and hasattr(module, "_from_grid_t")
+        and isinstance(getattr(module, "op_type", None), str)
+        and getattr(module, "op_type") != "mlp"
+    ]
+
+
+def _bind_grid_pair(root: Any, stats: FusedStats, fn: Any, verbose: bool) -> FusedStats:
+    """Set ``_grid_pair_fn`` on the SO3GridNet instances of a loaded model.
+
+    ``fn`` is the fused shim (or a test double).  The stock ``_pair_grid`` keeps
+    every gate and the reshapes; the bound callable adds a dense-einsum fallback
+    for any call the shim rejects, so a bound seam can never turn into a crash.
+    """
+    global _GRID_PAIR
+    shim = fn
+    if shim is None:
+        module_ = _load_grid_pair()
+        if module_ is None:
+            if verbose:
+                print(
+                    "[deepmd_patch] grid_pair: extension unavailable -> seam skipped",
+                    flush=True,
+                )
+            return stats
+        shim = module_.grid_pair
+    slots = frozenset({48})
+    try:
+        from kernels.grid_pair import SUPPORTED_SLOTS as slots
+    except ImportError:
+        pass
+    bound = 0
+    skipped = 0
+    targets = _grid_pair_targets(root)
+    stats.grid_pair_targets = len(targets)
+    for target in targets:
+        projector = target.projector
+        if (
+            int(projector.to_grid_mat.shape[1]) not in slots
+            or projector.to_grid_mat.dtype is not torch.float32
+            or getattr(target, "_grid_pair_fn", None) is not None
+        ):
+            skipped += 1
+            continue
+
+        def bound_grid_pair(left, right, to_grid, from_grid,
+                            _shim=shim, _stats=stats):
+            if _GRID_PAIR is None:  # uninstalled between calls
+                return _dense_grid_pair(left, right, to_grid, from_grid)
+            try:
+                out = _shim(left, right, to_grid, from_grid)
+            except Exception as error:
+                message = f"{type(error).__name__}: {error}"
+                _stats.errors.setdefault("grid_pair", message)
+                _stats.last_error = f"grid_pair: {message}"
+                out = None
+            if out is not None:
+                _stats.grid_pair_hits += 1
+                return out
+            _stats.grid_pair_fallbacks += 1
+            return _dense_grid_pair(left, right, to_grid, from_grid)
+
+        _SAVED[f"grid-pair:{id(target)}._grid_pair_fn"] = (target, target._grid_pair_fn)
+        target._grid_pair_fn = bound_grid_pair
+        bound += 1
+    stats.bound_grid_pair = bool(bound)
+    _GRID_PAIR = {"bound": bound} if bound else None
+    if verbose:
+        print(
+            f"[deepmd_patch] grid_pair: bound {bound} SO3GridNet instance(s), "
+            f"skipped {skipped} (mlp / slot count / dtype)",
+            flush=True,
+        )
+    return stats
 
 
 class _CsrView:
@@ -585,6 +713,7 @@ class _Session:
 
 _SESSION: _Session | None = None
 _SAVED: dict[str, Any] = {}
+_GRID_PAIR: dict[str, Any] | None = None
 
 
 def _force_targets():
@@ -723,6 +852,7 @@ def describe_module(module: Any, *, max_depth: int = 2, max_rows: int = 40) -> l
 def deepmd_patch(module: Any, *, ops: Any = None, softmax: bool = True,
                  envelope: bool = True, force: bool = True,
                  aggregate: bool = True, pack: bool = True, slot_ops: Any = None,
+                 grid_pair: bool = True, grid_pair_fn: Any = None,
                  blocks: Iterable[Any] | None = None,
                  namespaces: Iterable[Any] | None = None,
                  force_targets: Any = None,
@@ -764,6 +894,9 @@ def deepmd_patch(module: Any, *, ops: Any = None, softmax: bool = True,
     if ops is None:
         if verbose:
             print("[deepmd_patch] no fused extension on this host -> nothing replaced", flush=True)
+        if grid_pair:
+            # the pair seam binds on its own; it does not need the segment operators
+            return _bind_grid_pair(root, stats, grid_pair_fn, verbose)
         return stats
 
     namespace_list: list[Any] = []
@@ -926,11 +1059,15 @@ def deepmd_patch(module: Any, *, ops: Any = None, softmax: bool = True,
                 flush=True,
             )
 
+    if grid_pair:
+        _bind_grid_pair(root, stats, grid_pair_fn, verbose)
+
     if verbose:
         print(
             f"[deepmd_patch] installed: softmax={stats.bound_softmax} "
             f"envelope={stats.bound_envelope} force={stats.bound_force} "
             f"aggregate={stats.bound_aggregate} pack={stats.bound_pack} "
+            f"grid_pair={stats.bound_grid_pair} "
             f"blocks={stats.blocks}",
             flush=True,
         )
@@ -940,6 +1077,8 @@ def deepmd_patch(module: Any, *, ops: Any = None, softmax: bool = True,
 def uninstall(module: Any = None) -> None:
     """Restore every rebound name; safe to call when nothing is installed."""
     global _SESSION
+    global _GRID_PAIR
+    _GRID_PAIR = None
     for key, (owner, original) in list(_SAVED.items()):
         if key.startswith("block:"):
             # Drop the instance attribute so the class method shows through

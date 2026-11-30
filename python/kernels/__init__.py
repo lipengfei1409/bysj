@@ -7,6 +7,7 @@ from .blockdiag import (
 )
 from .combine import edge_combine, edge_combine_available
 from .gie import gie_available, gie_zonal_scatter, zonal_scatter
+from .grid_pair import grid_pair, grid_pair_available
 from .monomial import (
     monomial_runs,
     monomial_runs_available,
@@ -33,6 +34,8 @@ __all__ = [
     "force_assembly",
     "gie_available",
     "gie_zonal_scatter",
+    "grid_pair",
+    "grid_pair_available",
     "group_by_source",
     "monomial_runs",
     "monomial_runs_available",

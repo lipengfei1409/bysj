@@ -4,7 +4,7 @@
 #
 #   make        -> compile every kernel's .cpp into its .o
 #   make clean  -> clean every kernel directory
-KERNELS := gemm rmsnorm gie segment_sum segment_softmax force_assembly \
+KERNELS := gemm grid_pair rmsnorm gie segment_sum segment_softmax force_assembly \
            edge_combine slot_ops monomial blockdiag so2_conv
 
 all:

@@ -53,8 +53,8 @@ class RMSNormBuildConfigurationTests(unittest.TestCase):
             sorted(sources[1:]),
             sorted(f"kernels/{name}/{name}.cpp" for name in (
                 "blockdiag", "edge_combine", "force_assembly", "gemm", "gie",
-                "monomial", "rmsnorm", "segment_softmax", "segment_sum",
-                "slot_ops", "so2_conv")),
+                "grid_pair", "monomial", "rmsnorm", "segment_softmax",
+                "segment_sum", "slot_ops", "so2_conv")),
         )
         self.assertEqual(extension["define_macros"], [])
         # Only `build_ext`: the residue cleanup lives in tools/clean_build.py,
