@@ -512,11 +512,10 @@ strip。这一节只排 kernel 侧的改法；计时的口径（三引擎与 roc
 | 资源 | 数值 | 怎么来的 |
 | --- | --- | --- |
 | LDS | 20.25 KB/block | `(2·128·12 + 2·8·68 + 16·64)·4`，pad=4、C 用 16 行 strip |
-| 寄存器 | 估 60 到 80/lane | 累加器 4 fragment × 2 份 × 4 float/lane = 32，A/B fragment 10，staging 2 个 float4 = 8；真值用 `DPA4_DEBUG_GEMM=1` 读 `numRegs` |
+| 寄存器 | 实测 57/lane | 构成与估计一致：累加器 4 fragment × 2 份 × 4 float/lane = 32，A/B fragment 10，staging 2 个 float4 = 8，其余是地址与循环 |
 | 计算强度 | 21.3 flop/B | 每 k8 块从 HBM 拿 6 KB（A 4 KB + B 2 KB），做 131072 flop |
 
-对照点：rocBLAS 在这张卡上 2048³ 实测 13.9 TFLOP/s。本核到现在没有记录过自己的数，
-所以第 0 步是测量，不是改代码。
+对照点：rocBLAS 在这张卡上 2048³ 实测 13.7 TFLOP/s。本核的基线与判读在 9.4 节。
 
 ### 9.2 形状分两条线
 
@@ -531,26 +530,38 @@ VM 侧的 `64×64×32` 一族一个 block 装下、一半 wave 在算越界的�
 
 | # | 改法 | 动什么 | 预期 | 代价与风险 |
 | --- | --- | --- | --- | --- |
-| 1 | `kKT` 8 → 16 / 32（做成模板旋钮） | 屏障数 ÷2 或 ÷4；A 行装载 32 B → 64/128 B，一个事务吃整行 | 长消 barrier 与分批开销 | LDS 涨到 32.5 / 57.0 KB，可能从 3 块/CU 掉到 1 块；寄存器 staging 只多 4 到 8 个 |
+| 1 | `kKT` 8 → 16 / 32（做成模板旋钮） | 屏障数 ÷2 或 ÷4；A 行装载 32 B → 64/128 B，一个事务吃整行 | 长消 barrier 与分批开销 | 先删 `stage_c`（改法 4）再上 KT=16：LDS 28.5 KB，仍 2 块/CU；KT=32 是 53 KB，1 块/CU，默认不取；寄存器 staging 只多 4 到 8 个 |
 | 2 | `NT` 64 → 128（宏 tile） | 每 k8 的 HBM 从 6 KB 变 8 KB、flop 翻倍，AI 21.3 → 32.0 flop/B；每 mma 的 LDS 读 640 → 576 B | 算力约束形状的直接收益 | 累加器寄存器 32 → 64，估 110 到 130 regs，occupancy 可能掉到 1 block/CU；必须实测 |
 | 3 | `c` 允许 nullptr | 纯乘路径跳过 `c` 的 HBM 读（`fill_fragment(0)` 代替 `du_load_matrix_sync`） | K 小的形状直接省 `M·N·4` 字节读；算力约束的大形状不动时间 | 一行分支，无风险 |
 | 4 | per-wave 边界策略 | 行方向落在界内且 stride 对齐的 wave 直接 `store_matrix` 落 HBM；整片越界的 wave 跳过 mma 与 stage | M=64 一类形状省一半 mma；顺手修掉 edge tile fragment 读越界（现在靠 allocator 兜底，是隐患） | epilogue 分支重写，精度测试里的 5 个 partial 形状就是回归集 |
 | 5 | L2 raster（block 分组重排） | `blockIdx` 重排成 4×4 组，一组共享 A 面板与 B 面板 | `TCC_HIT` 低时有效；`144000×384×384` 的 grid 是 6×1125，A 面板重读 6 次、B 片重读 1125 次，目前靠 L2 兜 | 十行索引算术；计数器说不缺就不用做 |
 | 6 | DTK 的 swizzle 取片变体 | 若 `grep -i swizzle /opt/dtk/include/du_mma.h` 有，替换 pad 方案 | 省下 pad 的几百字节，bank 偏移由 padding 变成 XOR | pad 已经把冲突修掉，这条只在做了 1、2 之后 LDS 重新吃紧时考虑 |
 
-### 9.4 顺序与判读
+### 9.4 基线（2026-11-30 实测）与顺序
 
-1. `DPA4_DEBUG_GEMM=1` 读 `regs` 与 `static_lds`，`tools/compare_gemm.py` 跑
-   512³、1024³、2048³、2048×512×2048、144000×384×384 五个形状，拿到第一组比值。
-2. 改法 3（c 可选）与改法 4（per-wave 边界）先落，它们不动主循环，精度回归集就是
-   `test_dense_gemm.py` 的 5 个 partial 形状。
-3. 改法 1、2 各做成编译期旋钮（`DPA4_DENSE_KT`、`DPA4_DENSE_NT`），一次只动一个，
-   每次重跑第 1 步的五个形状；哪一档赢了记进本节。
-4. 计数器判读沿用 `dmk-profiling.md` 的表，dense 特有两条：`SQ_WAVES` 不足 8 说明
-   occupancy 掉了（对照改法 1、2 的 LDS/寄存器代价）；`SQ_INSTS_MFMA×4096/duration`
-   对不上实测 TFLOP/s 说明矩阵单元在等数据（改法 1 的方向）。
-5. 目标线：dense ≥ 0.6× rocBLAS（2048³ 上 ≥8.3 TFLOP/s）。到了就停，不追 0.9×；
-   模型侧真正的大头仍然是第 6 节的接缝，不在通用 SGEMM 上。
+`tools/compare_gemm.py`，20 次平均；`DPA4_DEBUG_GEMM=1` 读出 regs=57、static_lds=20736 B、512 线程：
+
+| 形状 | rocBLAS | dense | 比值 | 说明 |
+| --- | --- | --- | --- | --- |
+| 512³ | 4.19 TF | 1.55 TF | 0.369× | grid=(4,4)，16 块装不满机器，不为它动手 |
+| 1024³ | 8.35 | 4.47 | 0.536× | |
+| 2048³ | 13.70 | 8.81 | 0.643× | 已过 0.6 的线，约束改成不回退 |
+| 2048×512×2048 | 11.61 | 4.94 | 0.425× | grid=(8,16)=128 块，机器没装满 |
+| 144000×384×384 | 15.28 | 7.56 | 0.495× | 模型侧主力形状；rocBLAS 在这族跑得比它自己的 2048³ 还快，我们的差距也最大 |
+
+regs=57 把 occupancy 算实了：每 wave 57×64×4 B = 14.6 KB，CU 寄存器堆按 gfx908 类的 256 KB
+算容 16 wave = 2 块（LDS 允许 3 块，寄存器先卡住）。目标移到模型形状：`144000×384×384`
+从 0.495× 提到 ≥0.6×（≥9.2 TFLOP/s），2048³ 不回退。512³ 与 2048×512×2048 的差距主要是
+block 数装不满机器，dense kernel 不为它们动手。
+
+顺序（按这组数重排）：
+
+1. 改法 4：per-wave 边界 + 删 `stage_c`（满 tile 用不到它，edge tile 改为界内 wave 直接
+   `store_matrix`），LDS 20.25 → 16.25 KB，partial 回归过，重跑五形状。
+2. 改法 1 的 KT=16：LDS 28.5 KB、regs 约 61，都还容 2 块/CU，K=384 的屏障从 48 降到 24。
+3. 改法 2 的 NT=128：regs 约 110，寄存器只容 1 块/CU，AI +50% 换 occupancy 减半，
+   只看 144000×384×384 与 2048³ 两个数。
+4. 计数器只在比值反直觉时上；终测把五形状比值记回本表。
 
 ### 9.5 工期
 
