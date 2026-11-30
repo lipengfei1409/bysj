@@ -22,15 +22,19 @@
 // The arithmetic is the same one the extension builds:
 //
 //   block tile   128x64 (10.7 MAC/byte)
-//   k tile       8     (DUMMA m16n16k8; float32 has no k16 fragment)
+//   k tile       DPA4_DENSE_KT (default 16) values staged per buffer; the fragment is
+//                m16n16k8, the widest float32 one
 //   wave         16 rows of the tile: one 16-row half by four 16-wide column groups,
 //                four accumulators per wave, eight waves covering the 128 rows
 //   staging      two float4 buffers of A and B, filled one k-block ahead through float4
 //                registers, so the global reads overlap the mma instead of preceding it
 //   addend       `c` is loaded straight from HBM into the accumulator (du_load_matrix_sync
 //                with mem_row_major), so the mma's own `d_frag = a*b + c_frag` folds it in
-//   epilogue     `d = acc`, straight to HBM for an in-bounds tile and through a one-strip
-//                C buffer for an edge tile
+//   epilogue     `d = acc`, straight to HBM for an in-bounds tile; an edge tile goes
+//                through a 16-row strip that reuses the first A stage buffer, so the
+//                epilogue adds no shared memory of its own
+//   dead waves   a wave whose 16 rows all sit past `m` skips the c load, the fragment
+//                loads and the mma; it still stages and hits every barrier
 //
 // Edges are handled by predicate: the stage zero-fills what is out of bounds and the
 // epilogue skips it, so M, N and K may be anything.
@@ -45,12 +49,12 @@ namespace native = ::du::dumma;
 //: profiler: each one changes exactly one decision, and the others stay put.
 //:
 //:   DPA4_DENSE_PAD      row padding in floats (0 disables: the conflict hypothesis)
-//:   DPA4_DENSE_CCHUNK   0 = whole-tile epilogue buffer instead of one 16-row strip
+//:   DPA4_DENSE_KT       k values staged per buffer, default 16 (a multiple of 8)
 #ifndef DPA4_DENSE_PAD
 #define DPA4_DENSE_PAD 4
 #endif
-#ifndef DPA4_DENSE_CCHUNK
-#define DPA4_DENSE_CCHUNK 1
+#ifndef DPA4_DENSE_KT
+#define DPA4_DENSE_KT 16
 #endif
 constexpr int kPad = DPA4_DENSE_PAD;
 constexpr int kKT = 8;      //: m16n16k8: the widest float32 fragment
@@ -126,10 +130,9 @@ struct Tile {
 
     static constexpr int stage_a = MT * stride_a;
     static constexpr int stage_b = kt * stride_b;
-    //: The epilogue strip is 16 rows by default, so even a 128-row tile keeps its blocks
-    //: per CU; `DPA4_DENSE_CCHUNK=0` takes the whole tile instead (the experiment).
-    static constexpr int chunk_rows = DPA4_DENSE_CCHUNK ? 16 : MT;
-    static constexpr int stage_c = chunk_rows * NT;
+    //: The epilogue strip is 16 rows and reuses the A stage buffer, so it costs no
+    //: shared memory of its own.
+    static constexpr int strip = 16 * NT;
 
     //: Staging is float4: register counts are in float4 units.
     static constexpr int slots_a = MT * kt;
@@ -139,7 +142,7 @@ struct Tile {
     static constexpr int regs4_a = (vecs_a + kThreads - 1) / kThreads;
     static constexpr int regs4_b = (vecs_b + kThreads - 1) / kThreads;
 
-    static constexpr int lds_bytes = (2 * stage_a + 2 * stage_b + stage_c) * 4;
+    static constexpr int lds_bytes = (2 * stage_a + 2 * stage_b) * 4;
 
     static_assert(kWaves * rows_per_wave == MT, "the waves must cover the tile rows");
     static_assert(rows_per_wave % 16 == 0, "a wave owns whole 16-row fragments");
@@ -156,6 +159,7 @@ struct Tile {
                   "a stage must fill the float4 buffer evenly");
     static_assert(regs4_a * kThreads >= vecs_a, "the register split must cover the stage");
     static_assert(regs4_b * kThreads >= vecs_b, "the register split must cover the stage");
+    static_assert(stage_a >= strip, "the epilogue strip reuses the A stage buffer");
 };
 
 //: Read a k-block into registers (`store == false`) or write it into the padded stage
@@ -218,7 +222,7 @@ __device__ __forceinline__ void stage_block(bool store, const DenseGemm& g, size
 template <class G>
 __device__ __forceinline__ void write_chunk(const DenseGemm& g, const float* stage,
                                             size_t m0, size_t n0) {
-    for (int slot = static_cast<int>(threadIdx.x); slot < G::stage_c;
+    for (int slot = static_cast<int>(threadIdx.x); slot < G::strip;
          slot += kThreads) {
         const int row = slot / G::nt;
         const int col = slot % G::nt;
@@ -241,12 +245,15 @@ __device__ __forceinline__ void dense_body(const DenseGemm& g) {
     // registers while the mma of k runs.
     __shared__ float4 stage_a_buffer[2][G::stage_a / 4];
     __shared__ float4 stage_b_buffer[2][G::stage_b / 4];
-    __shared__ float stage_c_buffer[G::stage_c];
 
     const int wave = static_cast<int>(threadIdx.x / kWaveSize);
     const size_t m0 = static_cast<size_t>(blockIdx.y) * G::mt;
     const size_t n0 = static_cast<size_t>(blockIdx.x) * G::nt;
     const size_t k_total = g.k;
+    const size_t wave_row0 = m0 + static_cast<size_t>(wave) * G::rows_per_wave;
+    //: A wave whose 16 rows all sit past `m` produces nothing: it skips the c load and
+    //: the wave-local work below, but still stages and hits every barrier.
+    const bool wave_live = wave_row0 < g.m;
     //: The whole tile inside the matrix bounds with a 16 B-aligned result stride: the
     //: result store goes straight from the accumulator to HBM.  An edge or misaligned
     //: tile stores through the bounds-checked strip instead.
@@ -269,16 +276,18 @@ __device__ __forceinline__ void dense_body(const DenseGemm& g) {
 
     // Load the addend straight from HBM into the accumulator: `du_load_matrix_sync` with
     // an explicit layout, the documented `d = a*b + c` pattern.  An edge tile's fragment
-    // load reads a little past the matrix, but the store skips those positions.
+    // load reads a little past the matrix, but the store skips those positions.  A wave
+    // entirely past `m` skips the load: its result is never stored.
     const size_t c_stride = g.c_stride;
+    if (wave_live) {
 #pragma unroll
-    for (int half = 0; half < G::row_halves; ++half) {
+        for (int half = 0; half < G::row_halves; ++half) {
 #pragma unroll
-        for (int group = 0; group < G::groups; ++group)
-            ld_matrix(c_frag[half * G::groups + group],
-                      g.c + (m0 + wave * G::rows_per_wave + half * 16) * c_stride + n0 +
-                          group * 16,
-                      static_cast<unsigned>(c_stride), native::mem_row_major);
+            for (int group = 0; group < G::groups; ++group)
+                ld_matrix(c_frag[half * G::groups + group],
+                          g.c + (wave_row0 + half * 16) * c_stride + n0 + group * 16,
+                          static_cast<unsigned>(c_stride), native::mem_row_major);
+        }
     }
 
     // Prologue: fill buffer 0, then the loop's single barrier is all that is needed.
@@ -294,38 +303,45 @@ __device__ __forceinline__ void dense_body(const DenseGemm& g) {
     for (size_t k0 = 0, buffer = 0; k0 < k_total; k0 += G::kt, buffer ^= 1) {
         const size_t next = k0 + G::kt;
         // Issue the next block's global reads now: their latency overlaps the mma below
-        // instead of being paid at the top of the next iteration.
+        // instead of being paid at the top of the next iteration.  Every wave joins the
+        // staging, even a dead one: the stage walk hands out slots by threadIdx, so a
+        // skipped wave would leave live rows unstaged.
         if (next < k_total)
             stage_block<G>(false, g, m0, n0, next, nullptr, nullptr, regs_a, regs_b,
                            a_aligned, b_aligned);
 
         float* a_stage = reinterpret_cast<float*>(stage_a_buffer[buffer]);
         float* b_stage = reinterpret_cast<float*>(stage_b_buffer[buffer]);
+        // Dead waves skip the wave-local work (fragment loads, mma); the barrier below
+        // stays unconditional.
+        if (wave_live) {
 #pragma unroll
-        for (int step = 0; step < G::steps; ++step) {
+            for (int step = 0; step < G::steps; ++step) {
 #pragma unroll
-            for (int half = 0; half < G::row_halves; ++half) {
-                ld_matrix(a_fragment[half],
-                          a_stage + (wave * G::rows_per_wave + half * 16) * G::stride_a +
-                              step * kKT,
-                          static_cast<unsigned>(G::stride_a));
-            }
-#pragma unroll
-            for (int group = 0; group < G::groups; ++group) {
-                ld_matrix(b_fragment[group],
-                          b_stage + step * kKT * G::stride_b + group * 16,
-                          static_cast<unsigned>(G::stride_b));
-            }
-#pragma unroll
-            for (int half = 0; half < G::row_halves; ++half) {
+                for (int half = 0; half < G::row_halves; ++half) {
+                    ld_matrix(a_fragment[half],
+                              a_stage +
+                                  (wave * G::rows_per_wave + half * 16) * G::stride_a +
+                                  step * kKT,
+                              static_cast<unsigned>(G::stride_a));
+                }
 #pragma unroll
                 for (int group = 0; group < G::groups; ++group) {
-                    const int index = half * G::groups + group;
-                    mma(d_frag[index], a_fragment[half], b_fragment[group],
-                        c_frag[index]);
-                    Accumulator previous = c_frag[index];
-                    c_frag[index] = d_frag[index];
-                    d_frag[index] = previous;
+                    ld_matrix(b_fragment[group],
+                              b_stage + step * kKT * G::stride_b + group * 16,
+                              static_cast<unsigned>(G::stride_b));
+                }
+#pragma unroll
+                for (int half = 0; half < G::row_halves; ++half) {
+#pragma unroll
+                    for (int group = 0; group < G::groups; ++group) {
+                        const int index = half * G::groups + group;
+                        mma(d_frag[index], a_fragment[half], b_fragment[group],
+                            c_frag[index]);
+                        Accumulator previous = c_frag[index];
+                        c_frag[index] = d_frag[index];
+                        d_frag[index] = previous;
+                    }
                 }
             }
         }
@@ -340,8 +356,10 @@ __device__ __forceinline__ void dense_body(const DenseGemm& g) {
         __syncthreads();
     }
 
-    // Epilogue: `d = acc`, straight to HBM for an aligned in-bounds tile, and through the
-    // bounds-checked strip for an edge tile.
+    // Epilogue: `d = acc`, straight to HBM for an aligned in-bounds tile, and through a
+    // 16-row strip for an edge tile.  The strip reuses the first A stage buffer: both
+    // stages are dead by now and `stage_a >= 16 * NT` covers the strip, so the epilogue
+    // adds no shared memory of its own.
     const size_t d_stride = g.d_stride;
     if (direct) {
 #pragma unroll
@@ -354,38 +372,22 @@ __device__ __forceinline__ void dense_body(const DenseGemm& g) {
                              static_cast<unsigned>(d_stride), native::mem_row_major);
         }
     } else {
-#if DPA4_DENSE_CCHUNK
+        float* strip = reinterpret_cast<float*>(stage_a_buffer[0]);
         constexpr int kPieces = kWaves * G::row_halves;
         for (int piece = 0; piece < kPieces; ++piece) {
             const int owner = piece / G::row_halves;
             const int half = piece % G::row_halves;
-            if (wave == owner) {
+            if (wave == owner && wave_live) {
 #pragma unroll
                 for (int group = 0; group < G::groups; ++group)
-                    store_matrix(stage_c_buffer + group * 16,
+                    store_matrix(strip + group * 16,
                                  c_frag[half * G::groups + group],
                                  static_cast<unsigned>(G::nt), native::mem_row_major);
             }
             __syncthreads();
-            write_chunk<G>(g, stage_c_buffer, m0 + static_cast<size_t>(piece) * 16, n0);
+            write_chunk<G>(g, strip, m0 + static_cast<size_t>(piece) * 16, n0);
             __syncthreads();
         }
-#else
-#pragma unroll
-        for (int half = 0; half < G::row_halves; ++half) {
-#pragma unroll
-            for (int group = 0; group < G::groups; ++group) {
-                const int index = half * G::groups + group;
-                store_matrix(stage_c_buffer +
-                                 (wave * G::rows_per_wave + half * 16) * G::nt +
-                                 group * 16,
-                             c_frag[index], static_cast<unsigned>(G::nt),
-                             native::mem_row_major);
-            }
-        }
-        __syncthreads();
-        write_chunk<G>(g, stage_c_buffer, m0, n0);
-#endif
     }
 }
 
@@ -393,7 +395,7 @@ __device__ __forceinline__ void dense_body(const DenseGemm& g) {
 //: this directory's Makefile or by `setup.py` -- so the symbol is defined exactly once.
 __global__ void __launch_bounds__(kThreads)
 dense_kernel_128x64(const DenseGemm g) {
-    dense_body<Tile<128, 64, 8>>(g);
+    dense_body<Tile<128, 64, DPA4_DENSE_KT>>(g);
 }
 
 //: The launch function the torch entry point below calls: the tile is fixed at
@@ -403,7 +405,7 @@ dense_kernel_128x64(const DenseGemm g) {
 inline void launch(const DenseGemm& g, hipStream_t stream = 0) {
     constexpr int MT = 128;
     constexpr int NT = 64;
-    constexpr int KT = 8;
+    constexpr int KT = DPA4_DENSE_KT;
     const dim3 grid(static_cast<unsigned>((g.n + NT - 1) / NT),
                     static_cast<unsigned>((g.m + MT - 1) / MT));
     if (std::getenv("DPA4_DEBUG_GEMM") != nullptr) {

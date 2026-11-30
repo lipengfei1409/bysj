@@ -249,12 +249,13 @@ class BuildLogTests(unittest.TestCase):
         source = (ROOT / "setup.py").read_text()
         self.assertIn("DENSE_KNOBS", source)
         self.assertIn('("PAD", os.environ.get("DPA4_DENSE_PAD"))', source)
-        self.assertIn('("KSTAGE", os.environ.get("DPA4_DENSE_KSTAGE"))', source)
-        self.assertIn('("CCHUNK", os.environ.get("DPA4_DENSE_CCHUNK"))', source)
+        self.assertIn('("KT", os.environ.get("DPA4_DENSE_KT"))', source)
         dense = (ROOT / "kernels" / "gemm" / "gemm.cpp").read_text()
         self.assertIn("#ifndef DPA4_DENSE_PAD", dense)
         self.assertIn("#define DPA4_DENSE_PAD 4", dense)
         self.assertIn("constexpr int kPad = DPA4_DENSE_PAD", dense)
+        self.assertIn("#ifndef DPA4_DENSE_KT", dense)
+        self.assertIn("#define DPA4_DENSE_KT 16", dense)
 
     def test_the_runner_can_add_the_device_suites(self) -> None:
         # One command for "everything that can run here": the device suites skip

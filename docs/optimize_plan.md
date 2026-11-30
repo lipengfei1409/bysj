@@ -563,6 +563,11 @@ block 数装不满机器，dense kernel 不为它们动手。
    只看 144000×384×384 与 2048³ 两个数。
 4. 计数器只在比值反直觉时上；终测把五形状比值记回本表。
 
+改法 4 与 KT 旋钮已落进 `gemm.cpp`：`stage_c` 删掉，edge tile 的 strip 复用第一块 A stage
+（LDS 20.25 → 16.25 KB @KT=8）；整段越界的 wave 跳过 c 加载、fragment 装载与 mma，仍参与
+staging 与屏障。`DPA4_DENSE_KT` 默认 16，`DPA4_DENSE_KT=8` 经 setup.py 的旋钮转发可回退
+A/B。KT=16 的 LDS 是 28.5 KB，按 57 regs 的账仍是 2 块/CU。待重跑五形状记录。
+
 ### 9.5 工期
 
 | 步 | 产物 | 天数 |

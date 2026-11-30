@@ -210,7 +210,7 @@ class TileShapeTests(unittest.TestCase):
                      "static constexpr int stride_a = kt + kPad;",
                      "static constexpr int kt = KK;",
                      "static constexpr int stride_b = NT + kPad;",
-                     "static constexpr int chunk_rows = DPA4_DENSE_CCHUNK ? 16 : MT;"):
+                     "static constexpr int strip = 16 * NT;"):
             self.assertIn(line, kernel)
 
     def test_all_fragments_are_loaded_before_any_mma(self) -> None:
@@ -224,12 +224,13 @@ class TileShapeTests(unittest.TestCase):
         self.assertLess(loop.index("b_fragment[group]"), first_mma)
         self.assertNotIn("ld_matrix", loop[first_mma:])
 
-    def test_the_epilogue_defaults_to_one_strip_of_rows(self) -> None:
-        # A whole-tile C buffer at 128 rows is 32 KiB, which costs a block per CU; one
-        # 16-row strip keeps even the 128x64 tile at more blocks per CU.
+    def test_the_epilogue_strip_reuses_the_a_stage(self) -> None:
+        # A dedicated C buffer costs every block its shared memory; the first A stage is
+        # dead by epilogue time and 128 x (KT+4) floats always cover the 16 x NT strip.
         kernel = GEMM_KERNEL.read_text()
-        self.assertIn("static constexpr int chunk_rows = DPA4_DENSE_CCHUNK ? 16 : MT;",
-                      kernel)
+        self.assertIn("reinterpret_cast<float*>(stage_a_buffer[0])", kernel)
+        self.assertNotIn("stage_c_buffer", kernel)
+        self.assertNotIn("DPA4_DENSE_CCHUNK", kernel)
 
 
 class KernelLinkageTests(unittest.TestCase):
@@ -278,7 +279,7 @@ class KernelLinkageTests(unittest.TestCase):
                       kernel)
         self.assertNotIn("dense_kernel_64x64", kernel)
         # the one definition lives in the header (self-contained), over the templated body
-        self.assertIn("dense_body<Tile<128, 64, 8>>(g)", kernel)
+        self.assertIn("dense_body<Tile<128, 64, DPA4_DENSE_KT>>(g)", kernel)
         # the adapter calls the shared launch, so the kernel is launched in one place
         adapter = GEMM_ADAPTER.read_text()
         self.assertIn("gemm::launch(g, at::cuda::getCurrentCUDAStream())", adapter)
