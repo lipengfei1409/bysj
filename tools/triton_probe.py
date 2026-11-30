@@ -9,7 +9,10 @@ Stages, each independent, each with a printed verdict:
   4  fp32 tl.dot correctness vs torch.mm
   5  fp16 tl.dot correctness (mfma-friendly dtype)
   6  ISA inspection: does the generated amdgcn contain mfma
-  7  tl.dot GEMM vs rocBLAS timing (the rocBLAS-parity question)
+  7  tl.dot GEMM vs rocBLAS timing (the rocBLAS-parity question); --sweep
+     walks the standard tile/warp/stage configs, masks on and off
+  8  VALU FFMA roofline: the physical ceiling of a no-mfma tl.dot --
+     gemm/roof says whether tuning can still buy anything
 
 Exit code 0 when stages 1-4 pass.  Stage 7 needs a shape; pass
 --gemm-shape MxNxK (default 2048x2048x2048).
@@ -17,6 +20,7 @@ Exit code 0 when stages 1-4 pass.  Stage 7 needs a shape; pass
 Usage:
     python3 tools/triton_probe.py
     python3 tools/triton_probe.py --gemm-shape 144000x384x384 --iterations 10
+    python3 tools/triton_probe.py --sweep                  # config table + roof
 """
 
 from __future__ import annotations
@@ -45,6 +49,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--gemm-shape", default="2048x2048x2048",
                         help="MxNxK for the timing stage (the rocBLAS-parity question)")
     parser.add_argument("--iterations", type=int, default=10)
+    parser.add_argument("--sweep", action="store_true",
+                        help="walk tile/warp/stage configs in the timing stage")
     args = parser.parse_args(argv)
 
     # ---- stage 1: import & versions -----------------------------------------
@@ -112,7 +118,7 @@ def main(argv: list[str] | None = None) -> int:
     def _dot_kernel(a_ptr, b_ptr, c_ptr, M, N, K,
                     sam, sak, sbk, sbn, scm, scn,
                     BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
-                    USE_IEEE: tl.constexpr):
+                    USE_IEEE: tl.constexpr, EVEN: tl.constexpr):
         pid_m = tl.program_id(0)
         pid_n = tl.program_id(1)
         rm = pid_m * BM + tl.arange(0, BM)
@@ -120,16 +126,24 @@ def main(argv: list[str] | None = None) -> int:
         rk = tl.arange(0, BK)
         acc = tl.zeros((BM, BN), dtype=tl.float32)
         for k in range(0, K, BK):
-            a = tl.load(a_ptr + rm[:, None] * sam + (k + rk)[None, :] * sak,
-                        mask=(rm[:, None] < M) & ((k + rk)[None, :] < K), other=0.0)
-            b = tl.load(b_ptr + (k + rk)[:, None] * sbk + rn[None, :] * sbn,
-                        mask=((k + rk)[:, None] < K) & (rn[None, :] < N), other=0.0)
+            if EVEN:
+                # a whole-shape run pays no boundary-mask VALU at all
+                a = tl.load(a_ptr + rm[:, None] * sam + (k + rk)[None, :] * sak)
+                b = tl.load(b_ptr + (k + rk)[:, None] * sbk + rn[None, :] * sbn)
+            else:
+                a = tl.load(a_ptr + rm[:, None] * sam + (k + rk)[None, :] * sak,
+                            mask=(rm[:, None] < M) & ((k + rk)[None, :] < K), other=0.0)
+                b = tl.load(b_ptr + (k + rk)[:, None] * sbk + rn[None, :] * sbn,
+                            mask=((k + rk)[:, None] < K) & (rn[None, :] < N), other=0.0)
             if USE_IEEE:
                 acc += tl.dot(a, b, input_precision="ieee")
             else:
                 acc += tl.dot(a, b)
-        tl.store(c_ptr + rm[:, None] * scm + rn[None, :] * scn, acc,
-                 mask=(rm[:, None] < M) & (rn[None, :] < N))
+        if EVEN:
+            tl.store(c_ptr + rm[:, None] * scm + rn[None, :] * scn, acc)
+        else:
+            tl.store(c_ptr + rm[:, None] * scm + rn[None, :] * scn, acc,
+                     mask=(rm[:, None] < M) & (rn[None, :] < N))
 
     def run_dot(m, n, k, dtype, use_ieee, iters=1):
         torch.manual_seed(0)
@@ -142,7 +156,7 @@ def main(argv: list[str] | None = None) -> int:
             _dot_kernel[grid](a, b, c, m, n, k,
                               a.stride(0), a.stride(1), b.stride(0), b.stride(1),
                               c.stride(0), c.stride(1),
-                              BM=bm, BN=bn, BK=bk, USE_IEEE=use_ieee)
+                              BM=bm, BN=bn, BK=bk, USE_IEEE=use_ieee, EVEN=False)
         torch.cuda.synchronize()
         return a, b, c
 
@@ -195,6 +209,7 @@ def main(argv: list[str] | None = None) -> int:
         verdict("6 isa", False, f"{type(error).__name__}: {error}")
 
     # ---- stage 7: tl.dot GEMM vs rocBLAS ------------------------------------
+    gemm_tf = None
     try:
         parts = args.gemm_shape.lower().replace(",", "x").split("x")
         m, n, k = (int(part) for part in parts)
@@ -216,23 +231,30 @@ def main(argv: list[str] | None = None) -> int:
         rocblas_ms = start.elapsed_time(end) / args.iterations
 
         c = torch.empty(m, n, device="cuda")
-        bm, bn, bk = (128, 128, 32)
-        grid = ((m + bm - 1) // bm, (n + bn - 1) // bn)
-        for _ in range(3):
-            _dot_kernel[grid](a, b, c, m, n, k,
-                              a.stride(0), a.stride(1), b.stride(0), b.stride(1),
-                              c.stride(0), c.stride(1),
-                              BM=bm, BN=bn, BK=bk, USE_IEEE=False)
-        torch.cuda.synchronize()
-        start.record()
-        for _ in range(args.iterations):
-            _dot_kernel[grid](a, b, c, m, n, k,
-                              a.stride(0), a.stride(1), b.stride(0), b.stride(1),
-                              c.stride(0), c.stride(1),
-                              BM=bm, BN=bn, BK=bk, USE_IEEE=False)
-        end.record()
-        end.synchronize()
-        triton_ms = start.elapsed_time(end) / args.iterations
+
+        def time_dot(bm, bn, bk, warps, stages, even):
+            grid = ((m + bm - 1) // bm, (n + bn - 1) // bn)
+            kwargs = dict(BM=bm, BN=bn, BK=bk, USE_IEEE=False, EVEN=even,
+                          num_warps=warps, num_stages=stages)
+
+            def launch():
+                _dot_kernel[grid](a, b, c, m, n, k,
+                                  a.stride(0), a.stride(1), b.stride(0), b.stride(1),
+                                  c.stride(0), c.stride(1), **kwargs)
+
+            for _ in range(3):
+                launch()
+            torch.cuda.synchronize()
+            start.record()
+            for _ in range(args.iterations):
+                launch()
+            end.record()
+            end.synchronize()
+            return start.elapsed_time(end) / args.iterations
+
+        # the recorded baseline: boundary masks on, default warps and stages
+        triton_ms = time_dot(128, 128, 32, 4, 3, False)
+        gemm_tf = flops / (triton_ms * 1e9)
 
         print(f"\n[7 timing] {m}x{n}x{k}, {args.iterations} iterations")
         print(f"  rocBLAS {rocblas_ms:9.3f} ms  {flops / (rocblas_ms * 1e9):8.2f} TFLOP/s")
@@ -241,8 +263,86 @@ def main(argv: list[str] | None = None) -> int:
         verdict("7 timing", True,
                 f"triton {flops / (triton_ms * 1e9):.2f} TF vs rocBLAS "
                 f"{flops / (rocblas_ms * 1e9):.2f} TF")
+
+        if args.sweep:
+            # (BM, BN, BK, num_warps, num_stages, even) -- the levers the naive
+            # baseline never touched: register pressure (64 accumulators per
+            # lane at 128x128/w4), the boundary-mask VALU tax, BK width, and
+            # the software-pipeline depth.
+            configs = [
+                (128, 128, 32, 4, 3, False),   # the recorded baseline, masks on
+                (128, 128, 32, 4, 3, True),
+                (128, 128, 32, 8, 3, True),
+                (128, 128, 64, 8, 3, True),
+                (128, 128, 32, 8, 4, True),
+                (128, 256, 64, 8, 3, True),
+                (128, 64, 64, 4, 4, True),
+                (64, 128, 64, 8, 3, True),
+                (64, 128, 64, 4, 4, True),
+                (64, 64, 64, 4, 4, True),
+                (64, 64, 32, 4, 3, True),
+                (64, 256, 64, 8, 4, True),
+            ]
+            rows = []
+            print(f"\n[7 sweep] {m}x{n}x{k}")
+            for bm, bn, bk, warps, stages, even in configs:
+                if even and not (m % bm == 0 and n % bn == 0 and k % bk == 0):
+                    print(f"  {bm}x{bn}x{bk} w{warps} s{stages} even: skipped, shape not divisible")
+                    continue
+                try:
+                    ms = time_dot(bm, bn, bk, warps, stages, even)
+                except Exception as error:
+                    print(f"  {bm}x{bn}x{bk} w{warps} s{stages} "
+                          f"{'even' if even else 'mask'} failed: {type(error).__name__}")
+                    continue
+                rows.append((flops / (ms * 1e9), ms, bm, bn, bk, warps, stages, even))
+            for tf, ms, bm, bn, bk, warps, stages, even in sorted(rows, reverse=True):
+                print(f"  {bm:3d}x{bn:3d}x{bk:2d} w{warps} s{stages} "
+                      f"{'even' if even else 'mask'}: {ms:8.3f} ms  {tf:7.2f} TF")
+            if rows:
+                best = max(rows)
+                print(f"  best {best[2]}x{best[3]}x{best[4]} w{best[5]} s{best[6]}: "
+                      f"{best[0]:.2f} TF ({best[0] / (flops / (rocblas_ms * 1e9)):.3f}x rocBLAS; "
+                      f"baseline was {gemm_tf:.2f} TF)")
     except Exception as error:
         verdict("7 timing", False, f"{type(error).__name__}: {error}")
+
+    # ---- stage 8: VALU FFMA roofline (the no-mfma ceiling) ------------------
+    # 16 independent FMA chains per lane (BLOCK 4096 / 256 lanes), one masked
+    # load and store around a 15000-iteration loop-carried chain: what the
+    # vector units sustain is what an FMA-lowered tl.dot can never exceed.
+    roof_tf = None
+    try:
+        @triton.jit
+        def _fma_roof(x_ptr, out_ptr, n, iters, BLOCK: tl.constexpr):
+            pid = tl.program_id(0)
+            offs = pid * BLOCK + tl.arange(0, BLOCK)
+            x = tl.load(x_ptr + offs, mask=offs < n, other=0.0)
+            acc = x + 0.5
+            for _ in range(0, iters):
+                acc = acc * 1.0000001 + x
+            tl.store(out_ptr + offs, acc, mask=offs < n)
+
+        n_elem = 64 * 1024 * 1024
+        x = torch.rand(n_elem, device="cuda")
+        out = torch.empty_like(x)
+        roof_iters = 15000
+        grid = ((n_elem + 4096 - 1) // 4096,)
+        r_start = torch.cuda.Event(enable_timing=True)
+        r_end = torch.cuda.Event(enable_timing=True)
+        for _ in range(2):
+            _fma_roof[grid](x, out, n_elem, roof_iters, BLOCK=4096, num_warps=4)
+        torch.cuda.synchronize()
+        r_start.record()
+        for _ in range(3):
+            _fma_roof[grid](x, out, n_elem, roof_iters, BLOCK=4096, num_warps=4)
+        r_end.record()
+        r_end.synchronize()
+        roof_ms = r_start.elapsed_time(r_end) / 3
+        roof_tf = 2 * n_elem * roof_iters / (roof_ms * 1e9)
+        verdict("8 roof", True, f"VALU FFMA roof {roof_tf:.2f} TF")
+    except Exception as error:
+        verdict("8 roof", False, f"{type(error).__name__}: {error}")
 
     print("\nverdict:")
     for stage, status in _VERDICTS:
@@ -250,6 +350,9 @@ def main(argv: list[str] | None = None) -> int:
     core_ok = all(status == "pass" for stage, status in _VERDICTS[:4])
     print(f"\ntriton usable for tl.dot on this DCU: {'yes' if fp32_ok or fp16_ok else 'no'}"
           f" (fp32 {fp32_ok}, fp16 {fp16_ok}, mfma lowering {mfma_count > 0})")
+    if gemm_tf is not None and roof_tf is not None:
+        print(f"triton gemm {gemm_tf:.2f} TF vs VALU roof {roof_tf:.2f} TF "
+              f"({100.0 * gemm_tf / roof_tf:.0f}% of the no-mfma ceiling)")
     return 0 if core_ok else 1
 
 
