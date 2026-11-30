@@ -8,9 +8,18 @@ Stages, each independent, each with a printed verdict:
   3  smoke kernel: compile + run + numerics (vector add)
   4  fp32 tl.dot correctness vs torch.mm
   5  fp16 tl.dot correctness (mfma-friendly dtype)
-  6  ISA inspection: does the generated amdgcn contain mfma
+  6  ISA inspection of the correctness kernels: does the generated amdgcn
+     contain matrix instructions -- counted as BOTH 'mfma' and 'v_mma',
+     because gfx928 spells the instruction family v_mma_* and counting
+     only 'mfma' reports zero even when matrix units are in use
+  6b the same scan rerun after the timing kernels compiled: stage 6 runs
+     before stage 7, so the timing path (EVEN variant, default precision)
+     was never inspected -- its lowering can differ from the small
+     correctness kernels
   7  tl.dot GEMM vs rocBLAS timing (the rocBLAS-parity question); --sweep
-     walks the standard tile/warp/stage configs, masks on and off
+     walks the standard tile/warp/stage configs, masks on and off, then
+     re-times the winner under input_precision="ieee" -- the fp32-strict
+     path, since the default timing may ride tf32 matrix ops
   8  VALU FFMA chain rate: what a pure FMA-chain kernel sustains -- a
      lower bound on the no-mfma ceiling, and a self-check: if the gemm
      outruns it, the chain kernel (not the machine) is the bottleneck
@@ -191,19 +200,31 @@ def main(argv: list[str] | None = None) -> int:
         verdict("5 fp16 dot", False, f"{type(error).__name__}: {error}")
 
     # ---- stage 6: ISA inspection --------------------------------------------
-    mfma_count = 0
-    ds_count = 0
-    try:
-        files = glob.glob(os.path.join(_CACHE_DIR, "**", "*.amdgcn"), recursive=True)
+    def scan_cache():
+        files = sorted(glob.glob(os.path.join(_CACHE_DIR, "**", "*.amdgcn"),
+                                 recursive=True))
+        mfma = 0
+        v_mma = 0
+        ds_read = 0
         for path in files:
             text = open(path, errors="replace").read()
-            mfma_count += text.count("mfma")
-            ds_count += text.count("ds_read")
+            mfma += text.count("mfma")
+            v_mma += text.count("v_mma")
+            ds_read += text.count("ds_read")
+        return files, mfma, v_mma, ds_read
+
+    mfma_count = 0
+    v_mma_count = 0
+    ds_count = 0
+    try:
+        files, mfma_count, v_mma_count, ds_count = scan_cache()
         if files:
+            matrix = mfma_count > 0 or v_mma_count > 0
             verdict("6 isa", True,
-                    f"{len(files)} amdgcn dumps: mfma x{mfma_count}, ds_read x{ds_count}"
-                    + ("  -> dot lowers to matrix instructions" if mfma_count
-                       else "  -> no mfma found (dot lowers to FMA/VALU)"))
+                    f"{len(files)} amdgcn dumps: mfma x{mfma_count}, v_mma x{v_mma_count}, "
+                    f"ds_read x{ds_count}"
+                    + ("  -> dot lowers to matrix instructions" if matrix
+                       else "  -> no matrix instruction found (dot lowers to FMA/VALU)"))
         else:
             verdict("6 isa", False, "no .amdgcn dumps in the triton cache")
     except Exception as error:
@@ -233,9 +254,9 @@ def main(argv: list[str] | None = None) -> int:
 
         c = torch.empty(m, n, device="cuda")
 
-        def time_dot(bm, bn, bk, warps, stages, even):
+        def time_dot(bm, bn, bk, warps, stages, even, use_ieee=False):
             grid = ((m + bm - 1) // bm, (n + bn - 1) // bn)
-            kwargs = dict(BM=bm, BN=bn, BK=bk, USE_IEEE=False, EVEN=even,
+            kwargs = dict(BM=bm, BN=bn, BK=bk, USE_IEEE=use_ieee, EVEN=even,
                           num_warps=warps, num_stages=stages)
 
             def launch():
@@ -314,8 +335,40 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"  best {best[2]}x{best[3]}x{best[4]} w{best[5]} s{best[6]}: "
                       f"{best[0]:.2f} TF ({best[0] / (flops / (rocblas_ms * 1e9)):.3f}x rocBLAS; "
                       f"baseline was {gemm_tf:.2f} TF)")
+
+        # The default timing path may ride tf32 matrix ops (input_precision
+        # unset); DPA4's contract is strict fp32, which is the ieee variant.
+        # Re-time the best-known config under ieee: whatever it delivers is
+        # the number a contract-legal Triton GEMM would actually get.
+        best_cfg = (128, 128, 32, 4, 3, False)
+        if args.sweep and rows:
+            best = max(rows)
+            best_cfg = (best[2], best[3], best[4], best[5], best[6], best[7])
+        try:
+            ieee_ms = time_dot(*best_cfg, use_ieee=True)
+            print(f"  best config under ieee (fp32-strict): {ieee_ms:8.3f} ms  "
+                  f"{flops / (ieee_ms * 1e9):7.2f} TF")
+        except Exception as error:
+            print(f"  ieee retime failed: {type(error).__name__}: {error}")
     except Exception as error:
         verdict("7 timing", False, f"{type(error).__name__}: {error}")
+
+    # ---- stage 6b: rescan after the timing kernels compiled ------------------
+    # Stage 6 ran before stage 7 ever compiled a timing kernel, so its dumps
+    # are the small correctness kernels only.  The timing path (EVEN variant,
+    # default input_precision) can lower differently -- this rescan is what
+    # the kernels that produced the TF numbers actually contain.
+    try:
+        files, mfma_count, v_mma_count, ds_count = scan_cache()
+        matrix = mfma_count > 0 or v_mma_count > 0
+        verdict("6b isa-timing", bool(files),
+                f"{len(files)} dumps after timing: mfma x{mfma_count}, v_mma x{v_mma_count}, "
+                f"ds_read x{ds_count}"
+                + ("" if not files
+                   else ("  -> matrix instructions present in the timing path" if matrix
+                         else "  -> timing path also FMA/VALU")))
+    except Exception as error:
+        verdict("6b isa-timing", False, f"{type(error).__name__}: {error}")
 
     # ---- stage 8: VALU FFMA roofline (the no-mfma ceiling) ------------------
     # 32 independent FMA chains per lane (BLOCK 8192 / 256 lanes), one masked
@@ -363,7 +416,9 @@ def main(argv: list[str] | None = None) -> int:
         print(f"  {stage:12s} {status}")
     core_ok = all(status == "pass" for stage, status in _VERDICTS[:4])
     print(f"\ntriton usable for tl.dot on this DCU: {'yes' if fp32_ok or fp16_ok else 'no'}"
-          f" (fp32 {fp32_ok}, fp16 {fp16_ok}, mfma lowering {mfma_count > 0})")
+          f" (fp32 {fp32_ok}, fp16 {fp16_ok}, matrix-instr lowering "
+          f"{mfma_count > 0 or v_mma_count > 0}"
+          f" [post-timing scan: mfma x{mfma_count}, v_mma x{v_mma_count}])")
     if gemm_tf is not None and roof_tf is not None:
         if gemm_tf > roof_tf:
             # the gemm itself sustains more than the chain kernel: the chain

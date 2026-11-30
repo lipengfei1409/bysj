@@ -63,6 +63,7 @@ _KERNEL_RE = re.compile(r"dense_kernel_\w+|grid_pair_kernel_\w+")
 # purpose: the total is the traffic, the widths are the access quality.
 _BUCKETS = [
     ("mfma", "mfma"),
+    ("v_mma", "v mma"),
     ("ds_read", "lds read"),
     ("ds_read_b128", "rd b128"),
     ("ds_read_b64", "rd b64"),
