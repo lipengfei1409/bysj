@@ -13,15 +13,18 @@ three numbers to check.
 Stages:
   1  locate the toolchain (hipcc / clang++, llvm-objdump, llvm-nm under
      /opt/dtk* /opt/rocm* or PATH)
-  2  get a device object for the chosen source, preferring the exact
-     artifact the last build produced:
-       a. unbundle the gfx928 entry out of a built .o -- the bundle IDs
+  2  get the device code as text or objects, in this order of preference:
+       a. compile straight to amdgcn assembly (-S): plain .s text with the
+          kernel labels and instructions verbatim -- no objdump, no nm, no
+          bundle unwrapping.  This is the route that works on a box whose
+          GNU binutils cannot read amdgcn ELF objects (exactly what sank
+          the object route: GNU objdump/nm found no symbols at all)
+       b. unbundle the gfx928 entry out of a built .o -- the bundle IDs
           are read straight out of the artifact header, so the -targets
           string is whatever that build actually used, not a guess
-       b. hipcc --cuda-device-only -c (the kernel sources keep torch out
-          of the device pass, so this needs neither torch nor cusparse.h)
-       c. clang++ --cuda-device-only --cuda-gpu-arch=gfx928 -c
-  3  disassemble with llvm-objdump, slice per kernel symbol
+       c. hipcc --cuda-device-only -c / clang++ --cuda-device-only -c
+          followed by llvm-objdump
+  3  slice per kernel symbol
   4  instruction-mix stats per kernel
 
 Usage:
@@ -168,6 +171,65 @@ def unbundle_one(bundler: str, artifact: str, workdir: str, targets: str,
     return None
 
 
+def build_device_asm(source: str, out_asm: str, toolchain: dict[str, str]) -> str | None:
+    """Compile straight to amdgcn assembly text (-S).
+
+    The .s text carries the kernel labels and instructions verbatim, so this
+    route needs neither objdump nor nm nor bundle unwrapping -- the portable
+    fallback when the box has no llvm-objdump and its GNU binutils cannot
+    read amdgcn ELF objects."""
+    includes = ([f"-I{_ROOT}/include"]
+                + [f"-I{d}/include" for d in _TOOL_DIRS
+                   if os.path.isdir(f"{d}/include")])
+    base = ["-O3", "-std=c++17"] + includes
+    attempts = []
+    if toolchain.get("hipcc"):
+        attempts.append([toolchain["hipcc"], "--cuda-device-only", "-x", "hip",
+                         "--offload-arch=gfx928", "-S", source, "-o", out_asm] + base)
+    if toolchain.get("clangpp"):
+        attempts.append([toolchain["clangpp"], "--cuda-device-only", "-S",
+                         "--cuda-gpu-arch=gfx928", "-x", "hip", source,
+                         "-o", out_asm, "-D__HIP_PLATFORM_AMD__"] + base)
+
+    for command in attempts:
+        print(f"  compiling to assembly via {os.path.basename(command[0])} (quick)...",
+              flush=True)
+        result = subprocess.run(command, capture_output=True, text=True)
+        if result.returncode == 0 and os.path.exists(out_asm) and os.path.getsize(out_asm):
+            return command[0]
+        lines = [line.strip() for line in (result.stderr or result.stdout).splitlines()
+                 if "error" in line.lower()]
+        print(f"  ({os.path.basename(command[0])} -S failed: "
+              f"{' | '.join(lines[-3:]) or 'no output'})", flush=True)
+    return None
+
+
+def asm_symbols(text: str) -> list[str]:
+    """Kernel symbols out of a .s text: the .globl declarations."""
+    names = re.findall(r"(?:\.globl|\.global|\.weak)\s+([_a-zA-Z][\w.]*)", text)
+    return sorted({name for name in names if _KERNEL_RE.search(name)})
+
+
+def slice_asm(text: str, symbol: str) -> str:
+    """The .s region from the kernel's column-0 label to the next one.
+
+    In a clang .s every directive and instruction is tab-indented and only
+    labels sit at column 0, so the function body runs from its label to the
+    next column-0 line."""
+    match = re.search(rf"^{re.escape(symbol)}:", text, re.M)
+    if not match:
+        return ""
+    tail = text[match.start():]
+    first_break = tail.find("\n")
+    if first_break < 0:
+        return tail
+    # search only AFTER the label's own line: `^` also matches position 0,
+    # which would otherwise match the label's second character
+    nxt = re.search(r"^\S", tail[first_break:], re.M)
+    end = first_break + (nxt.start() if nxt else len(tail) - first_break)
+    return tail[:end]
+
+
 def unbundle_artifact(toolchain: dict[str, str], workdir: str,
                       artifacts: list[str] | None = None,
                       source: str | None = None) -> str | None:
@@ -263,28 +325,51 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     with tempfile.TemporaryDirectory(prefix="gemm-isa-") as workdir:
-        dev_obj = unbundle_artifact(toolchain, workdir, source=source)
-        via = "clang-offload-bundler"
-        if dev_obj is None:
-            candidate = os.path.join(workdir, "device.o")
-            compiler = build_device_object(source, candidate, toolchain)
-            if compiler is None:
-                print("device-only compilation failed on every strategy")
-                return 2
-            via = compiler
-            #: A device-only compile can itself come out as a bundle; unwrap
-            #: that with the same ID discovery before disassembling.
-            dev_obj = unbundle_artifact(toolchain, workdir,
-                                        artifacts=[candidate]) or candidate
-        print(f"device object: {dev_obj} (via {os.path.basename(via)})")
+        text = ""
+        symbols: list[str] = []
+        slicer = slice_disassembly
 
-        result = subprocess.run([toolchain["objdump"], "-d", dev_obj],
-                                capture_output=True, text=True)
-        text = result.stdout
-        symbols = kernel_symbols(dev_obj, toolchain["nm"]) or \
-            sorted(set(re.findall(r"<(\S*(?:dense_kernel|grid_pair_kernel)\S*)>:", text)))
+        # Route 1: straight to amdgcn assembly.  No objdump, no nm, no
+        # unbundling -- this is the route that works on a box whose GNU
+        # binutils cannot read amdgcn ELF objects.
+        asm_path = os.path.join(workdir, "device.s")
+        asm_compiler = build_device_asm(source, asm_path, toolchain)
+        if asm_compiler:
+            text = open(asm_path, errors="replace").read()
+            symbols = asm_symbols(text)
+            if symbols:
+                slicer = slice_asm
+                print(f"device assembly via {os.path.basename(asm_compiler)}: "
+                      f"{len(symbols)} kernel label(s)")
+
         if not symbols:
-            print("no kernel symbols found in the object")
+            # Route 2: object route -- unbundle a built artifact or compile
+            # -c, then disassemble with llvm-objdump.
+            dev_obj = unbundle_artifact(toolchain, workdir, source=source)
+            via = "clang-offload-bundler"
+            if dev_obj is None:
+                candidate = os.path.join(workdir, "device.o")
+                compiler = build_device_object(source, candidate, toolchain)
+                if compiler is None:
+                    print("device-only compilation failed on every strategy")
+                    return 2
+                via = compiler
+                #: A device-only compile can itself come out as a bundle; unwrap
+                #: that with the same ID discovery before disassembling.
+                dev_obj = unbundle_artifact(toolchain, workdir,
+                                            artifacts=[candidate]) or candidate
+            print(f"device object: {dev_obj} (via {os.path.basename(via)})")
+            if "llvm" not in toolchain["objdump"]:
+                print("note: only the system GNU objdump was found; it cannot "
+                      "disassemble amdgcn -- route 1 (-S) is the one that works here")
+            result = subprocess.run([toolchain["objdump"], "-d", dev_obj],
+                                    capture_output=True, text=True)
+            text = result.stdout
+            symbols = kernel_symbols(dev_obj, toolchain["nm"]) or \
+                sorted(set(re.findall(r"<(\S*(?:dense_kernel|grid_pair_kernel)\S*)>:", text)))
+
+        if not symbols:
+            print("no kernel symbols found on any route")
             return 2
 
         dump_handle = open(args.dump, "w") if args.dump else None
@@ -293,7 +378,7 @@ def main(argv: list[str] | None = None) -> int:
             " ".join(f"{label:>12s}" for _, label in _BUCKETS)
         print(header)
         for symbol in symbols:
-            region = slice_disassembly(text, symbol)
+            region = slicer(text, symbol)
             if not region:
                 continue
             numbers = stats(region)
@@ -307,7 +392,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"\nfull disassembly: {args.dump}")
 
         spilled = [symbol for symbol in symbols
-                   if "scratch" in slice_disassembly(text, symbol).lower()]
+                   if "scratch" in slicer(text, symbol).lower()]
         if spilled:
             print(f"\nSCRATCH (register spill) in: {', '.join(spilled)}")
         else:
