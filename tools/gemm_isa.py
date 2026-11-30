@@ -3,17 +3,24 @@
 
 Answers the inner-loop questions without a profiler: how many mfma the
 compiler emitted, how many synchronous LDS reads (ds_read) each burst
-carries, how many barriers, and whether anything spilled to scratch.
-The measured theory under test: the wave stalls ~10 sync loads per
-staged block against 8-16 mma, so the ds_read/mfma ratio and a scratch
-count are the two numbers to check.
+carries -- and at what vector width (b128 / b64 / b32), the number the
+A-stage layout decision waits on -- how many barriers, and whether
+anything spilled to scratch.  The measured theory under test: the wave
+stalls ~10 sync loads per staged block against 8-16 mma, so the
+ds_read/mfma ratio, the ds_read width mix and a scratch count are the
+three numbers to check.
 
 Stages:
   1  locate the toolchain (hipcc / clang++, llvm-objdump, llvm-nm under
      /opt/dtk* /opt/rocm* or PATH)
-  2  produce a device-only object for the chosen source:
-       a. hipcc --cuda-device-only -c
-       b. clang++ --cuda-device-only --cuda-gpu-arch=gfx928 -c
+  2  get a device object for the chosen source, preferring the exact
+     artifact the last build produced:
+       a. unbundle the gfx928 entry out of a built .o -- the bundle IDs
+          are read straight out of the artifact header, so the -targets
+          string is whatever that build actually used, not a guess
+       b. hipcc --cuda-device-only -c (the kernel sources keep torch out
+          of the device pass, so this needs neither torch nor cusparse.h)
+       c. clang++ --cuda-device-only --cuda-gpu-arch=gfx928 -c
   3  disassemble with llvm-objdump, slice per kernel symbol
   4  instruction-mix stats per kernel
 
@@ -51,12 +58,21 @@ _TOOL_DIRS = [
 
 _KERNEL_RE = re.compile(r"dense_kernel_\w+|grid_pair_kernel_\w+")
 
-# instruction buckets by mnemonic substring, in report order
+# instruction buckets by mnemonic substring, in report order.  The width
+# rows (rd/wr b128/b64/b32) are substrings of the totals, reported on
+# purpose: the total is the traffic, the widths are the access quality.
 _BUCKETS = [
     ("mfma", "mfma"),
     ("ds_read", "lds read"),
+    ("ds_read_b128", "rd b128"),
+    ("ds_read_b64", "rd b64"),
+    ("ds_read_b32", "rd b32"),
     ("ds_write", "lds write"),
-    ("global_load", "global load"),
+    ("ds_write_b128", "wr b128"),
+    ("ds_write_b64", "wr b64"),
+    ("ds_write_b32", "wr b32"),
+    ("global_load", "global ld"),
+    ("global_load_dwordx4", "gl x4"),
     ("buffer_load", "buffer load"),
     ("s_barrier", "barrier"),
     ("scratch", "scratch (spill!)"),
@@ -76,47 +92,14 @@ def find_tool(names: list[str]) -> str | None:
     return None
 
 
-def python_include_flags() -> list[str]:
-    code = ("import sysconfig; v = sysconfig.get_paths(); "
-            "print(' '.join('-I' + p for p in (v['include'], v['platinclude'])))")
-    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
-    return out.stdout.split()
-
-
-def torch_include_flags() -> list[str]:
-    code = ("import torch.utils.cpp_extension as c; "
-            "ps = (c.include_paths('cuda') if getattr(c, 'IS_HIP_EXTENSION', False) "
-            "else c.include_paths()); "
-            "print(' '.join('-I' + p for p in ps))")
-    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
-    return out.stdout.split()
-
-
-def cusparse_include_dirs() -> list[str]:
-    """torch's CUDAContextLight.h includes <cusparse.h>; the header lives in
-    a DTK subdirectory that include_paths('cuda') does not carry."""
-    found = []
-    for pattern in ("/opt/dtk*/include", "/opt/rocm*/include"):
-        for directory in sorted(glob.glob(pattern)):
-            if os.path.exists(os.path.join(directory, "cusparse.h")):
-                found.append(f"-I{directory}")
-    return found[:1]
-
-
-def hip_compat_dir() -> list[str]:
-    script = os.path.join(_ROOT, "tools", "hip_compat.py")
-    if not os.path.exists(script):
-        return []
-    out = subprocess.run([sys.executable, script], capture_output=True, text=True)
-    directory = out.stdout.strip()
-    return [f"-I{directory}"] if directory else []
-
-
 def build_device_object(source: str, out_obj: str, toolchain: dict[str, str]) -> str | None:
-    """Compile a device-only object; try hipcc first, then bare clang++."""
+    """Compile a device-only object; try hipcc first, then bare clang++.
+
+    The kernel sources gate their host-only includes behind
+    __HIP_DEVICE_COMPILE__, so the device pass needs neither torch nor
+    python -- only this tree's headers and the DTK include carrying
+    du_mma.h."""
     includes = ([f"-I{_ROOT}/include"]
-                + python_include_flags() + torch_include_flags()
-                + hip_compat_dir() + cusparse_include_dirs()
                 + [f"-I{d}/include" for d in _TOOL_DIRS
                    if os.path.isdir(f"{d}/include")])
     base = ["-O3", "-std=c++17"] + includes
@@ -132,7 +115,7 @@ def build_device_object(source: str, out_obj: str, toolchain: dict[str, str]) ->
 
     for command in attempts:
         print(f"  compiling device-only via {os.path.basename(command[0])} "
-              f"(torch headers make this slow)...", flush=True)
+              f"(torch is out of the device pass; this is quick)...", flush=True)
         result = subprocess.run(command, capture_output=True, text=True)
         if result.returncode == 0 and os.path.exists(out_obj):
             return command[0]
@@ -143,37 +126,86 @@ def build_device_object(source: str, out_obj: str, toolchain: dict[str, str]) ->
     return None
 
 
-def unbundle_artifact(toolchain: dict[str, str], workdir: str) -> str | None:
-    """Extract a gfx928 device object from an existing build artifact.
+def bundle_ids(artifact: str) -> list[str]:
+    """Entry IDs straight out of a clang-offload-bundle archive header.
+
+    The bundle keeps each entry's ID (``host-x86_64-unknown-linux``,
+    ``hipv4-amdgcn-amd-amdhsa--gfx928``, ...) as plain ASCII after the
+    magic and the binary length fields, so a printable-run scan of the
+    first kilobyte recovers the IDs that artifact was *actually built
+    with* -- which is the only -targets value the unbundler accepts.
+    Guessing them is what failed before: 'hipv4-gfx928' is not a parseable
+    target, the real one carries the full triple."""
+    try:
+        with open(artifact, "rb") as handle:
+            head = handle.read(1024)
+    except OSError:
+        return []
+    ids = []
+    for raw in re.findall(rb"[ -~]{8,}", head):
+        text = raw.decode("ascii", "ignore")
+        if "gfx" in text or "amdgcn" in text or text.startswith("host-"):
+            ids.append(text)
+    return ids
+
+
+def unbundle_one(bundler: str, artifact: str, workdir: str, targets: str,
+                 bundle_type: str) -> str | None:
+    """One extraction attempt; prints its own failure line."""
+    out = os.path.join(workdir, "unbundled.o")
+    result = subprocess.run([bundler, f"-type={bundle_type}",
+                             f"-inputs={artifact}", f"-outputs={out}",
+                             f"-targets={targets}"],
+                            capture_output=True, text=True)
+    if result.returncode == 0 and os.path.exists(out) and os.path.getsize(out) > 0:
+        print(f"  unbundled {os.path.basename(artifact)} "
+              f"({targets}, -type={bundle_type})", flush=True)
+        return out
+    detail = (result.stderr or result.stdout).strip().splitlines()
+    print(f"  ({os.path.basename(artifact)} {targets}/{bundle_type} failed: "
+          f"{detail[-1] if detail else 'no output'})", flush=True)
+    return None
+
+
+def unbundle_artifact(toolchain: dict[str, str], workdir: str,
+                      artifacts: list[str] | None = None,
+                      source: str | None = None) -> str | None:
+    """Extract a gfx928 device object out of an existing build artifact.
 
     Preferred over a fresh compile: it analyses exactly what the last
-    build produced, and it is fast."""
+    build produced, and it is fast.  The -targets string comes from the
+    artifact's own header (bundle_ids); the two literal guesses only run
+    when the header scan found nothing.  With `source` given, an artifact
+    that predates it draws a warning: that disassembly is of the old
+    code."""
     bundler = toolchain.get("bundler")
     if not bundler:
         return None
-    artifacts = sorted(glob.glob(os.path.join(_ROOT, "build", "temp*",
-                                              "kernels", "gemm", "*.o")))
-    artifacts += sorted(glob.glob(os.path.join(_ROOT, "kernels", "gemm", "*.o")))
-    artifacts += sorted(glob.glob(os.path.join(_ROOT, "python", "kernels", "_C*.so")))
+    if artifacts is None:
+        artifacts = sorted(glob.glob(os.path.join(_ROOT, "build", "temp*",
+                                                  "kernels", "gemm", "*.o")))
+        artifacts += sorted(glob.glob(os.path.join(_ROOT, "kernels", "gemm", "*.o")))
     print(f"  unbundler trying {len(artifacts)} artifact(s): "
           f"{', '.join(os.path.basename(a) for a in artifacts) or 'none found'}",
           flush=True)
+    guesses = ("hipv4-amdgcn-amd-amdhsa--gfx928", "hip-amdgcn-amd-amdhsa--gfx928")
     for artifact in artifacts:
-        for targets in ("hipv4-gfx928", "hipgfx928"):
-            for bundle_type in ("io", "o"):
-                out = os.path.join(workdir, "unbundled.o")
-                result = subprocess.run([bundler, f"-type={bundle_type}",
-                                         f"-inputs={artifact}",
-                                         f"-outputs={out}",
-                                         f"-targets={targets}"],
-                                        capture_output=True, text=True)
-                if result.returncode == 0 and os.path.exists(out) and os.path.getsize(out) > 0:
-                    print(f"  unbundled {os.path.basename(artifact)} "
-                          f"({targets}, -type={bundle_type})", flush=True)
+        ids = [i for i in bundle_ids(artifact) if "gfx" in i]
+        tries = ids + [g for g in guesses if g not in ids]
+        for targets in tries:
+            for bundle_type in ("o", "io"):
+                out = unbundle_one(bundler, artifact, workdir, targets, bundle_type)
+                if out:
+                    if source:
+                        try:
+                            if os.path.getmtime(artifact) < os.path.getmtime(source):
+                                print(f"  note: {os.path.basename(artifact)} predates "
+                                      f"{os.path.basename(source)}; this is a disassembly "
+                                      f"of the OLD code -- rebuild first for the new one",
+                                      flush=True)
+                        except OSError:
+                            pass
                     return out
-                detail = (result.stderr or result.stdout).strip().splitlines()
-                print(f"  ({targets}/{bundle_type} failed: "
-                      f"{detail[-1] if detail else 'no output'})", flush=True)
     return None
 
 
@@ -230,15 +262,20 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     with tempfile.TemporaryDirectory(prefix="gemm-isa-") as workdir:
-        dev_obj = unbundle_artifact(toolchain, workdir)
-        compiler = "clang-offload-bundler"
+        dev_obj = unbundle_artifact(toolchain, workdir, source=source)
+        via = "clang-offload-bundler"
         if dev_obj is None:
-            dev_obj = os.path.join(workdir, "device.o")
-            compiler = build_device_object(source, dev_obj, toolchain)
-        if dev_obj is None:
-            print("device-only compilation failed on every strategy")
-            return 2
-        print(f"device object: {dev_obj} (via {os.path.basename(compiler)})")
+            candidate = os.path.join(workdir, "device.o")
+            compiler = build_device_object(source, candidate, toolchain)
+            if compiler is None:
+                print("device-only compilation failed on every strategy")
+                return 2
+            via = compiler
+            #: A device-only compile can itself come out as a bundle; unwrap
+            #: that with the same ID discovery before disassembling.
+            dev_obj = unbundle_artifact(toolchain, workdir,
+                                        artifacts=[candidate]) or candidate
+        print(f"device object: {dev_obj} (via {os.path.basename(via)})")
 
         result = subprocess.run([toolchain["objdump"], "-d", dev_obj],
                                 capture_output=True, text=True)
@@ -259,7 +296,7 @@ def main(argv: list[str] | None = None) -> int:
             if not region:
                 continue
             numbers = stats(region)
-            short = symbol.replace("_ZN5gemm", "").replace("_ZN10grid_pair", "")[:40]
+            short = symbol.replace("_ZN4gemm", "").replace("_ZN9grid_pair", "")[:40]
             print(f"  {short:40s} {numbers['instructions']:7d} "
                   + " ".join(f"{numbers[token]:12d}" for token, _ in _BUCKETS))
             if dump_handle:

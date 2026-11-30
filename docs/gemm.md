@@ -18,7 +18,8 @@ fragment（DUMMA）。四个实例同时编译，运行时按环境变量选择�
 | `128x128_w8` | 128×128 | 8 | 4×2 二维 | 8 | 0.75 | 28.7 KB（含独立 strip） |
 
 - 装载比 = 每条 mma 摊到的同步 LDS fragment 装载次数 = (rh+g)/(rh·g)。
-- 旋钮：`DPA4_DENSE_KT`（编译期，默认 16）、`DPA4_DENSE_WAVES`（运行时，64 tile 用）、
+- 旋钮：`DPA4_DENSE_KT`（编译期，默认 16）、`DPA4_DENSE_APAD`（编译期，A 侧行 padding，
+  默认 = PAD=4）、`DPA4_DENSE_WAVES`（运行时，64 tile 用）、
   `DPA4_DENSE_TILE`（运行时，64 默认 / 128）。
 - 已落地的结构性改动：`stage_c` 删除（strip 复用 A stage 或独立缓冲）、per-wave
   edge 策略（整段越界的波跳过装载与 mma）、fragment 寄存器双缓冲（配对流水线，
@@ -83,8 +84,10 @@ Gflops（hipprof 口径）2034、**ALU% 62.99**、LDS ops 14850000、**bank conf
 64 位地址算术（每条 global/LDS 访问的 long 乘加）是主要嫌疑，DPA4 全部 dense
 形状的元素数都小于 2^31（最大 55.3M），索引算术可换 int32；二是 bank conflict
 15.67% 实锤，且 16B 对齐（stride 必须是 4 的倍数）使 A stage 的 16 行最多只能
-得到 8 个不同 bank 起点，2-way 冲突是结构性的，缓解要看 du_mma 是否支持
-col_major 的 A fragment（`grep -n "col_major" /opt/dtk/include/du_mma.h`）；
+得到 8 个不同 bank 起点，2-way 冲突是结构性的，缓解有两条候选路：
+du_mma 的 col_major A fragment（`grep -n "col_major" /opt/dtk/include/du_mma.h`，
+已见 k4 特化，k8 待核）与本轮落地的 A 侧 stride 18（`DPA4_DENSE_APAD=2`，
+行起点 16 个 bank 全不同，行仍 8B 对齐，staging 写退化为两个 float2）；
 三是 L2 hit 78% 低于预期 90%，次要。DUMMA 手册表 3.1 另给出一个吞吐杠杆：
 gfx928 支持 **tf32 m16n16k8**（精度契约外，需精度评估后另立决策）。注意
 hipprof 的开销：node-mix 小形状在采样下慢 10 倍（0.15 → 1.5 ms），小形状的
@@ -147,6 +150,7 @@ SIMD 64 KB，4 波/SIMD 在 90 regs 下成立（23 KB ≤ 64 KB）。
 
 | 点 | 机制 | 预期 |
 | --- | --- | --- |
+| A 侧 stride 18（`DPA4_DENSE_APAD=2`，编译期） | 行起点 16 个 bank 全不同（gcd(18,32)=2）vs 现在的 8 个；A 行仍 8B 对齐，du_load 的 b64 装载不破；代价是 A staging 写从 1×float4 变 2×float2 | bank conflict 15.67% 显著回落；比值赢则留、平则弃（精度门 14 项兜底） |
 | 128×128 tile（`DPA4_DENSE_TILE=128`，KT=8） | stage AI 21.3 → 32.8 flop/B；8 波 4×2 二维网格（CUTLASS 默认 WarpShape 32×64 的直译）；SMEM 28.7 KB → 2 块/CU 不变 | 主形状 0.495× → 0.6 到 0.7×，若利用率持平 |
 | WAVES=4（`DPA4_DENSE_WAVES=4`） | 装载比 1.25 → 0.75，占用 16 → 8 波/CU | 两端已测，中间点补全曲线 |
 
@@ -197,7 +201,15 @@ hipprof --pmc 的逐 kernel 指标（手册表 2.1/2.2）与判读：
 
 `--kernel-name dense_kernel` 滤掉 rocBLAS 等无关核；`--pmc-type 3` 出 CSV。
 静态侧的指令混合（mfma/ds_read/scratch 计数）用 `tools/gemm_isa.py`，与这里的
-动态数字互补：静态回答发了什么指令，动态回答实际等在哪。
+动态数字互补：静态回答发了什么指令，动态回答实际等在哪。2026-11-30 修通三处：
+其一，unbundler 的 `-targets` 不再猜（`hipv4-gfx928` 这类短串被 bundler 判
+unknown target triple），改为从产物头部直接读出真实 bundle ID（如
+`hipv4-amdgcn-amd-amdhsa--gfx928`）再解包；其二，gemm.cpp / grid_pair.cpp 把
+host-only 头（torch 全家 + cusparse.h 依赖）挡在 `__HIP_DEVICE_COMPILE__` 外，
+device-only 编译不再需要 torch 头树；其三，统计表加宽度列——ds_read / ds_write
+的 b128/b64/b32 分桶与 global x4，正是 A 装载质量要看的数字。顺带修了编译
+全失败时 `basename(None)` 的崩溃。unbundle 出的产物比源码旧时会警告（分析
+的是旧代码）。
 
 ## 7. 复现
 

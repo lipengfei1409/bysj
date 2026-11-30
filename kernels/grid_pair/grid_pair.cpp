@@ -34,11 +34,14 @@
 #include <cstddef>
 #include <cstdint>
 
+//: Host-only headers, out of the device pass, same as gemm.cpp.
+#ifndef __HIP_DEVICE_COMPILE__
 #include "ops.h"
 #include "checks.h"
 
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
+#endif
 
 namespace grid_pair {
 

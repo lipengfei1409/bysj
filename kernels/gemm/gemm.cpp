@@ -9,12 +9,18 @@
 #include <cstdio>
 #include <cstdlib>
 
+//: Host-only headers, kept out of the device pass: the device compilation of
+//: this file needs none of them, and torch out of that pass is what lets
+//: `tools/gemm_isa.py` compile it without torch's include forest (whose
+//: cusparse.h lives wherever the DTK install put it).
+#ifndef __HIP_DEVICE_COMPILE__
 #include "ops.h"
 #include "checks.h"
 #include "ops/tensor.h"
 
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
+#endif
 
 // A standalone dense GEMM `d = a @ b + c` for the DCU (gfx928): it needs neither
 // torch nor the ops headers, only DUMMA and HIP.
@@ -54,6 +60,13 @@ namespace native = ::du::dumma;
 //: profiler: each one changes exactly one decision, and the others stay put.
 //:
 //:   DPA4_DENSE_PAD      row padding in floats (0 disables: the conflict hypothesis)
+//:   DPA4_DENSE_APAD     A-stage row padding, default = DPA4_DENSE_PAD.  Any 16 B
+//:                       aligned A stride structurally leaves the 16 fragment rows
+//:                       only 8 distinct bank starts (stride is a multiple of 4
+//:                       floats, so the residue gcd with 32 banks is >= 4); an
+//:                       even non-multiple-of-4 stride (2: stride kt+2) keeps 8 B
+//:                       rows and spreads 16 distinct starts, at the price of the
+//:                       8 B (float2-pair) staging write
 //:   DPA4_DENSE_KT       k values staged per buffer, default 16 (a multiple of 8)
 //:   DPA4_DENSE_WAVES    runtime env: 8 (default) or 2 warps per block; 2 hands each
 //:                       wave four times the accumulators (a 64x64 output block per
@@ -61,10 +74,14 @@ namespace native = ::du::dumma;
 #ifndef DPA4_DENSE_PAD
 #define DPA4_DENSE_PAD 4
 #endif
+#ifndef DPA4_DENSE_APAD
+#define DPA4_DENSE_APAD DPA4_DENSE_PAD
+#endif
 #ifndef DPA4_DENSE_KT
 #define DPA4_DENSE_KT 16
 #endif
 constexpr int kPad = DPA4_DENSE_PAD;
+constexpr int kAPad = DPA4_DENSE_APAD;
 constexpr int kKT = 8;      //: m16n16k8: the widest float32 fragment
 constexpr int kWaveSize = 64;
 
@@ -136,7 +153,7 @@ struct Tile {
     static constexpr int groups = cpw / 16;        //: B fragments per wave
     static constexpr int fragments = row_halves * groups;
 
-    static constexpr int stride_a = kt + kPad;
+    static constexpr int stride_a = kt + kAPad;
     static constexpr int stride_b = NT + kPad;
 
     static constexpr int stage_a = MT * stride_a;
@@ -162,8 +179,10 @@ struct Tile {
     static_assert(rows_per_wave % 16 == 0, "a wave owns whole 16-row fragments");
     static_assert(cpw % 16 == 0, "a wave owns whole 16-wide column groups");
     static_assert(NT % 16 == 0, "the tile width must be whole 16-wide groups");
-    static_assert(stride_a * 4 % 16 == 0 && stride_b * 4 % 16 == 0,
-                  "a padded row must stay 16 B aligned for the fragment loader");
+    static_assert(stride_a * 4 % 8 == 0,
+                  "an A row must stay 8 B aligned for the fragment loader");
+    static_assert(stride_b * 4 % 16 == 0,
+                  "a padded B row must stay 16 B aligned for the fragment loader");
     static_assert(kt % kKT == 0, "the k stage must be whole k8 fragments");
     static_assert(stage_b == kt * stride_b, "B rows are k values");
     static_assert(slots_a == MT * kt, "A stage is MT rows of kt columns");
@@ -212,8 +231,18 @@ __device__ __forceinline__ void stage_block(bool store, const DenseGemm& g, size
             const bool row_ok = absolute_row < row_limit;
             const bool col_ok = absolute_col + kVec <= col_limit;
             if (store) {
-                reinterpret_cast<float4*>(dst)[static_cast<size_t>(row) * stride4 + col4] =
-                    regs[chunk];
+                if (stride % 4 == 0) {
+                    reinterpret_cast<float4*>(dst)[static_cast<size_t>(row) * stride4 + col4] =
+                        regs[chunk];
+                } else {
+                    //: An odd-width stride (DPA4_DENSE_APAD=2) keeps only 8 B row
+                    //: alignment, so each staged float4 lands as two 8 B writes.
+                    float2* halves = reinterpret_cast<float2*>(
+                        dst + static_cast<size_t>(row) * stride +
+                        static_cast<size_t>(col4) * kVec);
+                    halves[0] = make_float2(regs[chunk].x, regs[chunk].y);
+                    halves[1] = make_float2(regs[chunk].z, regs[chunk].w);
+                }
             } else if (row_ok && col_ok && aligned) {
                 regs[chunk] = *reinterpret_cast<const float4*>(
                     src + absolute_row * src_stride + absolute_col);
@@ -616,9 +645,10 @@ inline void launch(const DenseGemm& g, hipStream_t stream = 0) {
                                                     : reinterpret_cast<const void*>(&dense_kernel_128x64_w2)));
         if (hipFuncGetAttributes(&attributes, kernel) == hipSuccess) {
             std::printf(
-                "dense gemm: tile=%dx%dx%d waves=%d regs=%d static_lds=%zu B "
+                "dense gemm: tile=%dx%dx%d waves=%d pad=%d/%d regs=%d static_lds=%zu B "
                 "threads=%d grid=(%u,%u)\n",
-                MT, tile, tile == 128 ? 8 : DPA4_DENSE_KT, waves, attributes.numRegs,
+                MT, tile, tile == 128 ? 8 : DPA4_DENSE_KT, waves, kAPad, kPad,
+                attributes.numRegs,
                 static_cast<size_t>(attributes.sharedSizeBytes),
                 waves * kWaveSize, grid.x, grid.y);
             std::fflush(stdout);

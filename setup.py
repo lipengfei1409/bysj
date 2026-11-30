@@ -145,13 +145,15 @@ CSCALAR_ARGS = ["-DDPA4_GEMM_SCALAR"] if BUILD_SCALAR else []
 # Passing the flag here makes the target explicit instead of advisory.
 ARCH_FLAGS = [f"--offload-arch={arch}" for arch in TARGETS] if TARGETS else []
 
-# `kernels/gemm/gemm.cpp` exposes two build-time switches so one machine can isolate
-# what the dense kernel spends its time on without a profiler: row padding and the
+# `kernels/gemm/gemm.cpp` exposes build-time switches so one machine can isolate
+# what the dense kernel spends its time on without a profiler: row padding (both
+# stages, plus an A-stage-only override for the bank-conflict experiment) and the
 # k-tile depth.  They ride in as -D flags with the header's own defaults.
 DENSE_KNOBS = [
     f"-DDPA4_DENSE_{name}={value}"
     for name, value in (
         ("PAD", os.environ.get("DPA4_DENSE_PAD")),
+        ("APAD", os.environ.get("DPA4_DENSE_APAD")),
         ("KT", os.environ.get("DPA4_DENSE_KT")),
     )
     if value
