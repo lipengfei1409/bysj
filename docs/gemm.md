@@ -51,6 +51,12 @@ fragment（DUMMA）。四个实例同时编译，运行时按环境变量选择�
 hipprof 的内层命令报 `ModuleNotFoundError: dmk`（未装），且旧版 hipprof.py 把陈年 pmc 文件
 当本轮数据打表——两个都已在 §6 修正；本轮贴出的 conf 9.28% 那张表是旧文件产物，弃用。
 
+同日 Triton sweep 参照（2048³，本盒）：最佳 64×64×32 w4 s3 even **26.40 TF = 0.864×
+rocBLAS**，SIMT 每波 16 累加器/lane 的构型。两点定论：一是 K500 的向量单元离 rocBLAS 的
+矩阵路径只差 ~14%（远好于 CDNA1 的 2:1），机器算力在；二是 **sweep 后的 Triton SIMT 核
+（26.4 TF）约为本 DUMMA 核（12.89 TF）的 2 倍**——差距不在机器在核内：mfma 利用率 ~50% +
+LDS 装载等待正是这条线的账，APAD/转置两实验的优先级由这个参照背书。
+
 | 配置 | 比值 | TFLOP/s | regs | 结论 |
 | --- | ---: | ---: | ---: | --- |
 | (KT=8, WAVES=8) 交错版基线 | 0.643× | 8.81 | 57 | 记录基线 |
@@ -161,7 +167,7 @@ SIMD 64 KB，4 波/SIMD 在 90 regs 下成立（23 KB ≤ 64 KB）。
 | fragment 直读 global | 丢掉 SMEM 的访问质量职责（合并 + 延迟解耦），换 1× 复用的微小收益 | 机制判负，未实测 |
 | KT=32 | LDS 53 KB → 1 块/CU，占用减半 | 未实测，先判负（KT=16 已证明屏障不敏感） |
 | bf16 / tf32 | 换矩阵单元吞吐 | fp32 checkpoint 契约外，不做 |
-| Triton `tl.dot` 当稠密 GEMM 快路径 | DTK Triton 后端不把 `tl.dot` 降到 mfma（2026-11-30 探针：ISA dump mfma x0，98 条 ds_read 的 VALU FMA 内层），天花板是 SIMT | 2048³ triton 20.23 TF vs rocBLAS 30.56 TF（0.662×，本 pod），判负；矩阵单元路线维持 DUMMA 手写 |
+| Triton `tl.dot` 当稠密 GEMM 快路径 | DTK Triton 后端不把 `tl.dot` 降到 mfma（ISA dump mfma x0，VALU FMA 内层）。2026-11-30 sweep：基线 128×128 w4（每 lane 64 累加器）20.03 TF；**64×64×32 w4 s3 even 26.40 TF（0.864× rocBLAS）**；BK=64 全军 OutOfResources（流水 stages × 加宽 tile 超 LDS）；even 去 mask 只 +3% | 纯 GEMM 引擎仍不敌 rocBLAS 本体，判负维持；作为 SIMT/融合 codegen 底座升格为「可用，且离 rocBLAS 只差 14%」。另：roofline 核自测翻车（10.07 TF < gemm 20–26 TF，系 mul/add 拆链 + 链未饱和，已改 runtime 标量乘数），真向量上限 ≥ 26.4 TF |
 
 编译陷阱两记，防止复发：`__launch_bounds__` 与 `hipLaunchKernelGGL` 都按逗号切参，
 模板实参必须写成命名空间级常量；fragment 数组被运行期值索引会进 scratch（寄存器

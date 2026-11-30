@@ -123,6 +123,7 @@
 | 2026-11-23 | `edge_combine` 扩到 v2：项改为「系数 × 因子乘积」，因子新增 row-constant `(1,R,1)` / channel-constant `(1,1,C)`，rank>3 的 singleton 轴自动 squeeze `[E,16,1,1,64]→(E,16,64)`；autograd 按因子求导（同项其它因子 + 广播轴归约）。据此 C6 覆盖从 ~205 ms 提到 **270–340 ms / 488 ms**（`copy_` 104 / `cat` 23 / 激活 18 仍缺）|
 | 2026-11-23 | C6 落地为 `edge_combine`（`csrc/edge_combine.cpp` + `kernels.combine`）：`out = Σ_t coef_t·term_t`，每项可对 channel / row / 两者广播或为标量，一趟 pass 替代 `add`/`mul`/`copy_`/`fill_` 链；autograd 按广播轴求和；新增主机 5 项、DCU accuracy 与 latency 用例（181838 边 / 9 行 / C=64），并接入验证梯子的 acc/lat 两级；接缝待做 |
 | 2026-11-30 | A1 复测（新 pod，K500SM_AI）：`tools/triton_probe.py` 七级全过——triton 3.5.0 导入/驱动/冒烟/fp32 ieee dot/fp16 dot 数值全 PASS，但 ISA dump `mfma x0`：**DTK Triton 后端不把 `tl.dot` 降到 mfma**，走 VALU FMA。2048³ 计时：triton 20.23 TF vs rocBLAS 30.56 TF（0.662×）。判定：旧 A1 的 SIGSEGV 判负是旧环境特有，本盒 Triton **可用**；但作为稠密 GEMM 快路径**判负**（天花板是 SIMT），只当 elementwise/融合 codegen 的备选。另：本 pod rocBLAS 2048³ 30.56 TF 对旧盒记录 13.1–13.7 TF——**pod 换过，旧盒全部 TF/比值基线要在本盒重锚**（见 gemm.md §2） |
+| 2026-11-30 | Triton sweep（`triton_probe.py --sweep`，2048³）：基线 128×128 w4（每 lane 64 累加器）20.03 TF → **64×64×32 w4 s3 even 26.40 TF（0.864× rocBLAS，+32%）**；BK=64 全 OutOfResources（stages×tile 超 LDS）；mask 税仅 ~3%。判定修正：SIMT 路径离 rocBLAS 只差 14%，Triton 升格为「可用的 SIMT/融合 codegen 底座」；纯 GEMM 仍判负。同轮发现 roofline 核自测翻车（10.07 TF < gemm 实测）——乘数为字面常数时后端拆 mul/add、链未饱和，已改 runtime 标量 + 防反转自检；真向量上限 ≥ 26.4 TF。K500 实测：rocBLAS(矩阵) 30.55 vs best-SIMT 26.4 TF，比值 1.16:1，远平于 CDNA1 的 2:1 |
 
 ## 8. 边界说明
 

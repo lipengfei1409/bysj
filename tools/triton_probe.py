@@ -11,8 +11,9 @@ Stages, each independent, each with a printed verdict:
   6  ISA inspection: does the generated amdgcn contain mfma
   7  tl.dot GEMM vs rocBLAS timing (the rocBLAS-parity question); --sweep
      walks the standard tile/warp/stage configs, masks on and off
-  8  VALU FFMA roofline: the physical ceiling of a no-mfma tl.dot --
-     gemm/roof says whether tuning can still buy anything
+  8  VALU FFMA chain rate: what a pure FMA-chain kernel sustains -- a
+     lower bound on the no-mfma ceiling, and a self-check: if the gemm
+     outruns it, the chain kernel (not the machine) is the bottleneck
 
 Exit code 0 when stages 1-4 pass.  Stage 7 needs a shape; pass
 --gemm-shape MxNxK (default 2048x2048x2048).
@@ -282,6 +283,15 @@ def main(argv: list[str] | None = None) -> int:
                 (64, 64, 64, 4, 4, True),
                 (64, 64, 32, 4, 3, True),
                 (64, 256, 64, 8, 4, True),
+                # around the first sweep's winner (64x64x32 w4 s3, 26.40 TF):
+                # warp split, pipeline depth, narrow tiles, narrow K-step
+                (64, 64, 32, 8, 3, True),
+                (64, 64, 32, 4, 4, True),
+                (64, 64, 32, 4, 2, True),
+                (64, 64, 16, 4, 3, True),
+                (32, 64, 32, 4, 3, True),
+                (64, 32, 32, 4, 3, True),
+                (128, 64, 32, 4, 3, True),
             ]
             rows = []
             print(f"\n[7 sweep] {m}x{n}x{k}")
@@ -308,39 +318,43 @@ def main(argv: list[str] | None = None) -> int:
         verdict("7 timing", False, f"{type(error).__name__}: {error}")
 
     # ---- stage 8: VALU FFMA roofline (the no-mfma ceiling) ------------------
-    # 16 independent FMA chains per lane (BLOCK 4096 / 256 lanes), one masked
-    # load and store around a 15000-iteration loop-carried chain: what the
-    # vector units sustain is what an FMA-lowered tl.dot can never exceed.
+    # 32 independent FMA chains per lane (BLOCK 8192 / 256 lanes), one masked
+    # load and store around a loop-carried chain.  The multiplier comes from
+    # memory on purpose: a literal constant let the backend split the chain
+    # into mul+add and halve the measured rate.  If even this under-measures,
+    # the closing line says so instead of printing a bogus ceiling.
     roof_tf = None
     try:
         @triton.jit
-        def _fma_roof(x_ptr, out_ptr, n, iters, BLOCK: tl.constexpr):
+        def _fma_roof(x_ptr, c_ptr, out_ptr, n, iters, BLOCK: tl.constexpr):
             pid = tl.program_id(0)
             offs = pid * BLOCK + tl.arange(0, BLOCK)
             x = tl.load(x_ptr + offs, mask=offs < n, other=0.0)
+            c = tl.load(c_ptr)
             acc = x + 0.5
             for _ in range(0, iters):
-                acc = acc * 1.0000001 + x
+                acc = acc * c + x
             tl.store(out_ptr + offs, acc, mask=offs < n)
 
         n_elem = 64 * 1024 * 1024
         x = torch.rand(n_elem, device="cuda")
         out = torch.empty_like(x)
+        c = torch.full((), 1.0000001, device="cuda")
         roof_iters = 15000
-        grid = ((n_elem + 4096 - 1) // 4096,)
+        grid = ((n_elem + 8192 - 1) // 8192,)
         r_start = torch.cuda.Event(enable_timing=True)
         r_end = torch.cuda.Event(enable_timing=True)
         for _ in range(2):
-            _fma_roof[grid](x, out, n_elem, roof_iters, BLOCK=4096, num_warps=4)
+            _fma_roof[grid](x, c, out, n_elem, roof_iters, BLOCK=8192, num_warps=4)
         torch.cuda.synchronize()
         r_start.record()
         for _ in range(3):
-            _fma_roof[grid](x, out, n_elem, roof_iters, BLOCK=4096, num_warps=4)
+            _fma_roof[grid](x, c, out, n_elem, roof_iters, BLOCK=8192, num_warps=4)
         r_end.record()
         r_end.synchronize()
         roof_ms = r_start.elapsed_time(r_end) / 3
         roof_tf = 2 * n_elem * roof_iters / (roof_ms * 1e9)
-        verdict("8 roof", True, f"VALU FFMA roof {roof_tf:.2f} TF")
+        verdict("8 roof", True, f"VALU FFMA chain rate {roof_tf:.2f} TF")
     except Exception as error:
         verdict("8 roof", False, f"{type(error).__name__}: {error}")
 
@@ -351,8 +365,15 @@ def main(argv: list[str] | None = None) -> int:
     print(f"\ntriton usable for tl.dot on this DCU: {'yes' if fp32_ok or fp16_ok else 'no'}"
           f" (fp32 {fp32_ok}, fp16 {fp16_ok}, mfma lowering {mfma_count > 0})")
     if gemm_tf is not None and roof_tf is not None:
-        print(f"triton gemm {gemm_tf:.2f} TF vs VALU roof {roof_tf:.2f} TF "
-              f"({100.0 * gemm_tf / roof_tf:.0f}% of the no-mfma ceiling)")
+        if gemm_tf > roof_tf:
+            # the gemm itself sustains more than the chain kernel: the chain
+            # kernel is the flawed one, and the real ceiling is >= the gemm
+            print(f"note: the gemm ({gemm_tf:.2f} TF) outruns the chain rate "
+                  f"({roof_tf:.2f} TF) -- the roof kernel under-measures; the real "
+                  f"no-mfma ceiling is at least {max(gemm_tf, roof_tf):.2f} TF")
+        else:
+            print(f"triton gemm {gemm_tf:.2f} TF vs VALU chain rate {roof_tf:.2f} TF "
+                  f"({100.0 * gemm_tf / roof_tf:.0f}% of the no-mfma ceiling)")
     return 0 if core_ok else 1
 
 
