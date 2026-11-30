@@ -27,7 +27,13 @@ fragment（DUMMA）。四个实例同时编译，运行时按环境变量选择�
 
 ## 2. 实测矩阵（2026-11-30，DCU）
 
-2048×2048×2048（rocBLAS 13.1 到 13.7 TF）：
+> **2026-11-30 pod 变更警示**：本节与第 3 节的数字全部测自旧 pod
+> （`crdnotebook-211966…-12555`）；当前 pod 为 `crdnotebook-212740…-10583`、
+> 设备名 K500SM_AI，rocBLAS 2048³ 实测 30.56 TF，对旧盒记录的 13.1–13.7 TF
+> 是 2.3×——pod（或卡型）换过，**旧 pod 的 TF 绝对值与 hipprof 计数不可跨盒比**；
+> 比值结论同盒内自比仍可迁移。preset 四形状需在本盒重锚后再判 APAD 等新实验。
+
+2048×2048×2048（rocBLAS 13.1 到 13.7 TF，旧 pod）：
 
 | 配置 | 比值 | TFLOP/s | regs | 结论 |
 | --- | ---: | ---: | ---: | --- |
@@ -139,6 +145,7 @@ SIMD 64 KB，4 波/SIMD 在 90 regs 下成立（23 KB ≤ 64 KB）。
 | fragment 直读 global | 丢掉 SMEM 的访问质量职责（合并 + 延迟解耦），换 1× 复用的微小收益 | 机制判负，未实测 |
 | KT=32 | LDS 53 KB → 1 块/CU，占用减半 | 未实测，先判负（KT=16 已证明屏障不敏感） |
 | bf16 / tf32 | 换矩阵单元吞吐 | fp32 checkpoint 契约外，不做 |
+| Triton `tl.dot` 当稠密 GEMM 快路径 | DTK Triton 后端不把 `tl.dot` 降到 mfma（2026-11-30 探针：ISA dump mfma x0，98 条 ds_read 的 VALU FMA 内层），天花板是 SIMT | 2048³ triton 20.23 TF vs rocBLAS 30.56 TF（0.662×，本 pod），判负；矩阵单元路线维持 DUMMA 手写 |
 
 编译陷阱两记，防止复发：`__launch_bounds__` 与 `hipLaunchKernelGGL` 都按逗号切参，
 模板实参必须写成命名空间级常量；fragment 数组被运行期值索引会进 scratch（寄存器

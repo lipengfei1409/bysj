@@ -22,7 +22,7 @@
 
 | # | 优化项 | 解决的问题 | 方案 | 状态 | 收益 |
 | --- | --- | --- | --- | --- | --- |
-| A1 | Triton 可行性判定（D0） | 不确定是否该在 Triton 上调优 | 冒烟 + IR 分析：前端 LLVM 22 发 `getelementptr inbounds nuw`，gcvm（LLVM 17）解析失败并 SIGSEGV | ✅ 完成（判负） | 避免整周投入不可用路线 |
+| A1 | Triton 可行性判定（D0） | 不确定是否该在 Triton 上调优 | 冒烟 + IR 分析：前端 LLVM 22 发 `getelementptr inbounds nuw`，gcvm（LLVM 17）解析失败并 SIGSEGV | ✅ 完成（旧环境判负；2026-11-30 本盒复测：七级全过，`tl.dot` 不降 mfma，判负见 §7） | 避免整周投入不可用路线 |
 | A2 | trace 归因工具 | 不知道时间花在哪 | `analyze_trace.py`、`scan_fusion_patterns.py`（launch → aten op → 形状） | ✅ 完成 | 得出"64% 在反向、74.9% edge-major" |
 | A3 | A/B 对比工具 | 融合后没有可信的端到端判据 | profile CLI `--fused` + `compare_fused_runs.py`（设备时间 / launch 数 / 逐 kernel 增量） | ✅ 完成 | 使"接缝是否生效"可观测 |
 | A4 | 融合接缝框架 | 算子写好但 DeepMD 不调用 | `deepmd_patch()`：绑 DeepMD 自己的接缝，逐调用前置检查 + 回退 + 命中计数 | ✅ 完成 | 端到端接入的载体 |
@@ -122,6 +122,7 @@
 | 2026-11-23 | 新增算子级端到端测试 `tests/csrc/e2e/test_edge_combine_e2e.py`（DCU，默认 181838 边）：前向链 `x + x*gate + residual` 对 eager、反向梯度对 eager、融合输出接下游 reduction 后梯度穿透、非连续因子（slice）仍能回传梯度；`verify_fused.py` 新增 `ope2e` 级，`--stage all` 会跑 |
 | 2026-11-23 | `edge_combine` 扩到 v2：项改为「系数 × 因子乘积」，因子新增 row-constant `(1,R,1)` / channel-constant `(1,1,C)`，rank>3 的 singleton 轴自动 squeeze `[E,16,1,1,64]→(E,16,64)`；autograd 按因子求导（同项其它因子 + 广播轴归约）。据此 C6 覆盖从 ~205 ms 提到 **270–340 ms / 488 ms**（`copy_` 104 / `cat` 23 / 激活 18 仍缺）|
 | 2026-11-23 | C6 落地为 `edge_combine`（`csrc/edge_combine.cpp` + `kernels.combine`）：`out = Σ_t coef_t·term_t`，每项可对 channel / row / 两者广播或为标量，一趟 pass 替代 `add`/`mul`/`copy_`/`fill_` 链；autograd 按广播轴求和；新增主机 5 项、DCU accuracy 与 latency 用例（181838 边 / 9 行 / C=64），并接入验证梯子的 acc/lat 两级；接缝待做 |
+| 2026-11-30 | A1 复测（新 pod，K500SM_AI）：`tools/triton_probe.py` 七级全过——triton 3.5.0 导入/驱动/冒烟/fp32 ieee dot/fp16 dot 数值全 PASS，但 ISA dump `mfma x0`：**DTK Triton 后端不把 `tl.dot` 降到 mfma**，走 VALU FMA。2048³ 计时：triton 20.23 TF vs rocBLAS 30.56 TF（0.662×）。判定：旧 A1 的 SIGSEGV 判负是旧环境特有，本盒 Triton **可用**；但作为稠密 GEMM 快路径**判负**（天花板是 SIMT），只当 elementwise/融合 codegen 的备选。另：本 pod rocBLAS 2048³ 30.56 TF 对旧盒记录 13.1–13.7 TF——**pod 换过，旧盒全部 TF/比值基线要在本盒重锚**（见 gemm.md §2） |
 
 ## 8. 边界说明
 
