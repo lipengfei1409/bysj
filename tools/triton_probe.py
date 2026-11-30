@@ -32,6 +32,9 @@ Usage:
     python3 tools/triton_probe.py
     python3 tools/triton_probe.py --gemm-shape 144000x384x384 --iterations 10
     python3 tools/triton_probe.py --sweep                  # config table + roof
+    python3 tools/triton_probe.py --sweep --dump-ir /tmp/tri
+           # ^ plus the champion/baseline IR stack: ttir, ttgir, llir, amdgcn,
+           #   with an ISA census (v_mma / v_fma / ds_read widths) per kernel
 """
 
 from __future__ import annotations
@@ -62,6 +65,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--iterations", type=int, default=10)
     parser.add_argument("--sweep", action="store_true",
                         help="walk tile/warp/stage configs in the timing stage")
+    parser.add_argument("--dump-ir", metavar="DIR",
+                        help="write the champion/baseline kernels' full IR stack "
+                             "(ttir/ttgir/llir/amdgcn) to DIR, plus an amdgcn "
+                             "instruction census per file")
     args = parser.parse_args(argv)
 
     # ---- stage 1: import & versions -----------------------------------------
@@ -376,6 +383,56 @@ def main(argv: list[str] | None = None) -> int:
                   f"{flops / (ieee_ms * 1e9):7.2f} TF")
         except Exception as error:
             print(f"  ieee retime failed: {type(error).__name__}: {error}")
+
+        # The generated code, per config: a launch returns the compiled kernel,
+        # whose .asm dict carries the whole lowering stack -- ttir (tile level),
+        # ttgir (GPU scheduling, where the layout/swizzle decisions live), llir,
+        # and amdgcn (the final ISA the DCU executes).  The census line answers
+        # "matrix or VALU" for each dumped kernel directly from the ISA text.
+        if args.dump_ir:
+            os.makedirs(args.dump_ir, exist_ok=True)
+            dumps = [("baseline", (128, 128, 32, 4, 3, False, 1), False),
+                     ("champion", best_cfg, False),
+                     ("champion_ieee", best_cfg, True)]
+            written = []
+            for tag, cfg, use_ieee in dumps:
+                bm, bn, bk, warps, stages, even, group_m = cfg
+                grid = (((m + bm - 1) // bm) * ((n + bn - 1) // bn),)
+                compiled = _dot_kernel[grid](
+                    a, b, c, m, n, k,
+                    a.stride(0), a.stride(1), b.stride(0), b.stride(1),
+                    c.stride(0), c.stride(1),
+                    BM=bm, BN=bn, BK=bk, USE_IEEE=use_ieee, EVEN=even,
+                    GROUP_M=group_m, num_warps=warps, num_stages=stages)
+                asm = getattr(compiled, "asm", None)
+                if not isinstance(asm, dict):
+                    continue
+                for stage, text in asm.items():
+                    if not isinstance(text, str):
+                        continue
+                    path = os.path.join(args.dump_ir, f"{tag}.{stage}")
+                    with open(path, "w") as handle:
+                        handle.write(text)
+                    written.append(path)
+                code = asm.get("amdgcn", "")
+                if isinstance(code, str) and code:
+                    tokens = ("v_mma", "mfma", "v_fma", "ds_read_b64",
+                              "ds_read_b32", "ds_read_b128",
+                              "global_load_dwordx4", "global_load_dwordx2",
+                              "s_barrier", "scratch")
+                    census = " ".join(f"{t}={code.count(t)}"
+                                      for t in tokens if code.count(t))
+                    print(f"  {tag} (ieee={use_ieee}) amdgcn census: "
+                          f"{census or 'no matched tokens'}")
+            if written:
+                print(f"  IR dumps: {len(written)} file(s) in {args.dump_ir}")
+            else:
+                stale = sorted(glob.glob(os.path.join(_CACHE_DIR, "**", "*.amdgcn"),
+                                         recursive=True))
+                print(f"  the compiled-kernel API gave no asm; the triton cache "
+                      f"holds {len(stale)} amdgcn file(s):")
+                for path in stale[:8]:
+                    print(f"    {path}")
     except Exception as error:
         verdict("7 timing", False, f"{type(error).__name__}: {error}")
 
