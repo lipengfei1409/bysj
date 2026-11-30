@@ -140,17 +140,35 @@ K=384 的 split-K（块数已够）。
 
 ## 6. 与 rocBLAS 的差距定位方法
 
-计数器先于改动（本轮两个判负都是无计数器推的学费）。rocprofv3 不在 PATH，
-先 `ls /opt/dtk/bin | grep -i prof` 找真名：
+计数器先于改动（本轮两个判负都是无计数器推的学费）。DTK 26.04 的计数器工具是
+**hipprof**（`hipprof --pmc <launch command>`，DTK 26.04 hipprof 使用手册 2.4 节），
+`tools/hipprof.py` 包装了它：运行启动命令、找并解析 `pmc_results_<PID>.txt`、
+按核聚合后打印调优所需的全部数字。
 
 ```bash
-<profiler> --pmc SQ_WAVES,SQ_INSTS_MFMA,SQ_INSTS_LDS,SQ_LDS_BANK_CONFLICT,GRBM_GUI_ACTIVE \
-  -f csv -o /tmp/dense_pmc -- \
-  env PYTHONPATH=python python3 -m dmk.scripts.bench_gemm dense --shape 144000x384x384 --iterations 5
+python3 tools/hipprof.py -- python3 tools/compare_gemm.py --preset dpa4 --iterations 5
+python3 tools/hipprof.py --pmc --kernel-name dense_kernel -- \
+  python3 -m dmk.scripts.bench_gemm dense --shape 144000x384x384 --iterations 5
+python3 tools/hipprof.py --pmc --json /tmp/dense_pmc.json -- \
+  python3 tools/compare_gemm.py --shape 144000x384x384 --iterations 5
 ```
 
-判读：`SQ_INSTS_MFMA×4096/duration` 对 MFMA 峰的百分比 = 剩余空间；`SQ_INSTS_LDS`
-与 `SQ_LDS_BANK_CONFLICT` 判装载质量；`SQ_WAVES` 对 16 判占用是否真给满。
+hipprof --pmc 的逐 kernel 指标（手册表 2.1/2.2）与判读：
+
+| 指标 | 判读 |
+| --- | --- |
+| kernel time (s) | 分母；与 compare_gemm 的 ms 对照 |
+| performance (Gflops) | **逐 kernel 实测吞吐**，对 rocBLAS 的比值就是剩余差距 |
+| processed ALU instructions (%) | VALU 负载；高而 Gflops 低 → 内层走了标量路径 |
+| shared memory operation | LDS 操作量，对照装载链设计值 |
+| shared memory bank conflict (%) | 大于 1% → padding 方案失效 |
+| L2 cache hit rate (%) | 144000×384×384 应在 90% 上下（B 片 588 KB 常驻） |
+| vgpr count / scratch size | 静态寄存器与溢出；scratch > 0 即溢出，解释静默变慢 |
+| --pmc-read / --pmc-write | 追加 L2 读/写请求数与字节（B 片直读实验的 L2 账用） |
+
+`--kernel-name dense_kernel` 滤掉 rocBLAS 等无关核；`--pmc-type 3` 出 CSV。
+静态侧的指令混合（mfma/ds_read/scratch 计数）用 `tools/gemm_isa.py`，与这里的
+动态数字互补：静态回答发了什么指令，动态回答实际等在哪。
 
 ## 7. 复现
 
