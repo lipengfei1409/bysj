@@ -65,6 +65,15 @@ mask 税长条形 ~12%。推论两条：一是 **Triton 矩阵路径（31 TF）�
 收敛到融合形态（§5.2 #2 epilogue 吸收）与 megakernel/DMK 线，APAD/转置实验降级
 为 megakernel 线的 LDS 结构诊断。
 
+数值门同日闭合（stage 9，冠军配置、真实形状）：对 `torch.mm` **逐位一致**（ieee
+与 default 双零误差——default 也是真 fp32，本后端无 tf32 降低路径，`input_precision`
+是无操作旋钮）；champion ieee 31.06 TF 复现。census 的结构性观察：**冠军内核没有
+ds_read**——朴素 128×128 配置是 SMEM 派（16 条 b128 LDS 读 + 192 v_mma，23.6 TF），
+冠军是直供派（48 v_mma + 12 条 global x4 + 7 barrier，31.06 TF）。「fragment 直读
+global」这条在 §4 对手核机制判负的路线，Triton 编译器在 64×64 / 每 lane 16 累加器
+的占用结构下走通了且更快；手核结论不因此改判（判负依据是我们核的形态与复用账），
+但这条数据点把「SMEM 访问质量职责」论点动摇了，megakernel 线的 LDS 认知价值上调。
+
 | 配置 | 比值 | TFLOP/s | regs | 结论 |
 | --- | ---: | ---: | ---: | --- |
 | (KT=8, WAVES=8) 交错版基线 | 0.643× | 8.81 | 57 | 记录基线 |
