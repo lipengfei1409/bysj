@@ -147,7 +147,9 @@ hipprof 实测（2026-11-30，`tools/hipprof.py`，144000×384×384、10 次迭�
 Gflops（hipprof 口径）2034、**ALU% 62.99**、LDS ops 14850000、**bank conflict
 15.67%**、L2 hit 78.37%、vgpr 90、scratch 0。三条判读：一是 ALU 62.99% 偏高，
 64 位地址算术（每条 global/LDS 访问的 long 乘加）是主要嫌疑，DPA4 全部 dense
-形状的元素数都小于 2^31（最大 55.3M），索引算术可换 int32；二是 bank conflict
+形状的元素数都小于 2^31（最大 55.3M），索引算术可换 int32——**2026-12-01 已落地**
+（DenseGemm/stage_block/write_chunk/dense_body 全 int32，入口显式 2^31 范围门）；
+二是 bank conflict
 15.67% 实锤，且 16B 对齐（stride 必须是 4 的倍数）使 A stage 的 16 行最多只能
 得到 8 个不同 bank 起点，2-way 冲突是结构性的，缓解有两条候选路：
 du_mma 的 col_major A fragment（`grep -n "col_major" /opt/dtk/include/du_mma.h`，
