@@ -33,11 +33,11 @@ fp32 lane at compile time, so this probe gates on 1-3 plus either lane).
 Stage 7 needs a shape; pass --gemm-shape MxNxK (default 2048x2048x2048).
 
 Usage:
-    python3 tools/compare_tilelang_gemm.py
-    python3 tools/compare_tilelang_gemm.py --gemm-shape 144000x384x384 --iterations 10
-    python3 tools/compare_tilelang_gemm.py --sweep
-    python3 tools/compare_tilelang_gemm.py --dtypes fp16
-    python3 tools/compare_tilelang_gemm.py --dump-source /tmp/tl
+    python3 tools/tilelang_probe.py
+    python3 tools/tilelang_probe.py --gemm-shape 144000x384x384 --iterations 10
+    python3 tools/tilelang_probe.py --sweep
+    python3 tools/tilelang_probe.py --dtypes fp16
+    python3 tools/tilelang_probe.py --dump-source /tmp/tl
 
 Pod notes (2026-12, gfx936 / DTK tilelang 0.1.9+das185): the fp32 lane
 dies at compile time in the fork's GEMM_MLS arch whitelist (gfx938/
