@@ -526,20 +526,20 @@ __device__ __forceinline__ void gemm(const DenseGemm& g) {
     }
 }
 
-// The kernel: gemm's tile parameters folded into one launch_wrapper.
+// The kernel: gemm's tile parameters folded into one launch.
 template <int BlockM, int BlockN, int BlockK, int Stages, int Waves, int ColGroups>
 __global__ void __launch_bounds__(Waves * kWaveSize)
-launch_wrapper(const DenseGemm g) {
+launch(const DenseGemm g) {
     gemm<BlockM, BlockN, BlockK, Stages, Waves, ColGroups>(g);
 }
 
-// The host-side launcher: instantiates launch_wrapper with the same
+// The per-config wrapper: instantiates the launch kernel with the same
 // parameters; grid, debug print and launch all read the derivation.
 template <int BlockM, int BlockN, int BlockK, int Stages, int Waves, int ColGroups>
-inline void launch_one(const DenseGemm& g, hipStream_t stream) {
+inline void launch_wrapper(const DenseGemm& g, hipStream_t stream) {
     using G = Tile<BlockM, BlockN, BlockK, Stages, Waves, ColGroups>;
     static constexpr auto kernel =
-        &launch_wrapper<BlockM, BlockN, BlockK, Stages, Waves, ColGroups>;
+        &launch<BlockM, BlockN, BlockK, Stages, Waves, ColGroups>;
     const dim3 grid(static_cast<unsigned>((g.n + G::block_n - 1) / G::block_n),
                     static_cast<unsigned>((g.m + G::block_m - 1) / G::block_m));
 #ifdef DEBUG
@@ -577,10 +577,10 @@ inline const std::map<TileId, TileEntry>& tile_map() {
     static const std::map<TileId, TileEntry> map = {
         {TileId::W8,
          {[](int k) { return k >= 384; },
-          &launch_one<128, 64, DPA4_DENSE_KT, 2, 8, 1>}},
+          &launch_wrapper<128, 64, DPA4_DENSE_KT, 2, 8, 1>}},
         {TileId::W4,
          {[](int k) { return k < 384; },
-          &launch_one<128, 64, DPA4_DENSE_KT, 2, 4, 1>}},
+          &launch_wrapper<128, 64, DPA4_DENSE_KT, 2, 4, 1>}},
     };
     return map;
 }
