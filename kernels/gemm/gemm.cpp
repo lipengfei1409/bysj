@@ -573,22 +573,19 @@ struct TileEntry {
     void (*launch)(const DenseGemm& g, hipStream_t stream);
 };
 
-inline const std::map<TileId, TileEntry>& tile_map() {
-    static const std::map<TileId, TileEntry> map = {
-        {TileId::W8,
-         {[](int k) { return k >= 384; },
-          &launch_wrapper<128, 64, DPA4_DENSE_KT, 2, 8, 1>}},
-        {TileId::W4,
-         {[](int k) { return k < 384; },
-          &launch_wrapper<128, 64, DPA4_DENSE_KT, 2, 4, 1>}},
-    };
-    return map;
-}
+const std::map<TileId, TileEntry> tile_map = {
+    {TileId::W8,
+     {[](int k) { return k >= 384; },
+      &launch_wrapper<128, 64, DPA4_DENSE_KT, 2, 8, 1>}},
+    {TileId::W4,
+     {[](int k) { return k < 384; },
+      &launch_wrapper<128, 64, DPA4_DENSE_KT, 2, 4, 1>}},
+};
 
 // The launch function the torch entry point below calls; the debug print is
 // compile time (-DDEBUG).
 inline void launch(const DenseGemm& g, hipStream_t stream = 0) {
-    for (const auto& [id, entry] : tile_map()) {
+    for (const auto& [id, entry] : tile_map) {
         if (entry.accepts(g.k)) {
             entry.launch(g, stream);
             return;
@@ -599,35 +596,6 @@ inline void launch(const DenseGemm& g, hipStream_t stream = 0) {
 }  // namespace gemm
 
 #ifndef __HIP_DEVICE_COMPILE__
-namespace {
-gemm::DenseGemm kernel_view(Tensor a, Tensor b, Tensor c, Tensor d) {
-  ops::tensor::Tensor<const float, 2, ops::tensor::MemorySpace::HBM> ta;
-  ops::tensor::Tensor<const float, 2, ops::tensor::MemorySpace::HBM> tb;
-  ops::tensor::Tensor<const float, 2, ops::tensor::MemorySpace::HBM> tc;
-  ops::tensor::Tensor<float, 2, ops::tensor::MemorySpace::HBM> td;
-  ops::tensor::from_torch(a, ta);
-  ops::tensor::from_torch(b, tb);
-  ops::tensor::from_torch(c, tc);
-  ops::tensor::from_torch(d, td);
-  //: The kernel indexes in int32 (the ALU gap item); the narrowing is
-  //: guarded here so a shape beyond the range fails loudly instead of
-  //: corrupting.  The linear extents of every DPA4 dense shape sit far
-  //: below 2^31 (largest 55.3M elements).
-  constexpr int64_t kIndexLimit = 1LL << 31;
-  TORCH_CHECK(ta.shape.dims[0] * ta.layout.strides[0] < kIndexLimit &&
-                  tb.shape.dims[0] * tb.layout.strides[0] < kIndexLimit &&
-                  td.shape.dims[0] * td.layout.strides[0] < kIndexLimit,
-              "dense GEMM shape exceeds the int32 index range of the fast path");
-  return gemm::DenseGemm{ta.data,           static_cast<int>(ta.layout.strides[0]),
-                         tb.data,           static_cast<int>(tb.layout.strides[0]),
-                         tc.data,           static_cast<int>(tc.layout.strides[0]),
-                         td.data,           static_cast<int>(td.layout.strides[0]),
-                         static_cast<int>(ta.shape.dims[0]),
-                         static_cast<int>(tb.shape.dims[1]),
-                         static_cast<int>(ta.shape.dims[1])};
-}
-}  // namespace
-
 Tensor gemm_dense_hip(Tensor a, Tensor b, Tensor c, Tensor d) {
   f32(a);
   f32(b);
@@ -643,8 +611,30 @@ Tensor gemm_dense_hip(Tensor a, Tensor b, Tensor c, Tensor d) {
   TORCH_CHECK(d.size(0) == m && d.size(1) == n, "expected D (M,N) to match A and B");
   same_device(a, {b, c, d});
 
+  ops::tensor::Tensor<const float, 2, ops::tensor::MemorySpace::HBM> ta;
+  ops::tensor::Tensor<const float, 2, ops::tensor::MemorySpace::HBM> tb;
+  ops::tensor::Tensor<const float, 2, ops::tensor::MemorySpace::HBM> tc;
+  ops::tensor::Tensor<float, 2, ops::tensor::MemorySpace::HBM> td;
+  ops::tensor::from_torch(a, ta);
+  ops::tensor::from_torch(b, tb);
+  ops::tensor::from_torch(c, tc);
+  ops::tensor::from_torch(d, td);
+  // int32 indexing: every DPA4 dense shape is far below 2^31 elements; the
+  // guard makes an out-of-range shape fail loudly instead of corrupting.
+  constexpr int64_t kIndexLimit = 1LL << 31;
+  TORCH_CHECK(ta.shape.dims[0] * ta.layout.strides[0] < kIndexLimit &&
+                  tb.shape.dims[0] * tb.layout.strides[0] < kIndexLimit &&
+                  td.shape.dims[0] * td.layout.strides[0] < kIndexLimit,
+              "dense GEMM shape exceeds the int32 index range of the fast path");
+
   const at::cuda::OptionalCUDAGuard guard(a.device());
-  const gemm::DenseGemm g = kernel_view(a, b, c, d);
+  const gemm::DenseGemm g{ta.data,           static_cast<int>(ta.layout.strides[0]),
+                          tb.data,           static_cast<int>(tb.layout.strides[0]),
+                          tc.data,           static_cast<int>(tc.layout.strides[0]),
+                          td.data,           static_cast<int>(td.layout.strides[0]),
+                          static_cast<int>(ta.shape.dims[0]),
+                          static_cast<int>(tb.shape.dims[1]),
+                          static_cast<int>(ta.shape.dims[1])};
   gemm::launch(g, at::cuda::getCurrentCUDAStream());
   launch_check();
   return d;

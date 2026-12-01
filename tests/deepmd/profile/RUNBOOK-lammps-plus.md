@@ -24,6 +24,16 @@
 
 ## 0. 变量与预检
 
+本 runbook 的**可执行版**是 `tools/run_profile_matrix.py`：同一矩阵、同一命令，断点续跑（已完成的场景自动跳过），逐场景写 `<OUT>/manifest.json`，跑完自动做 §7 的分析与打包。用法：
+
+```bash
+source /opt/dtk/env.sh
+python3 tools/run_profile_matrix.py            # 全矩阵；--dry-run 只打印计划
+python3 tools/run_profile_matrix.py --skip-air # 少跑 L5/L6 对照组
+```
+
+命令参数（`--model-dir/--out/--water3000/--lammps-exe/--mpi-exe/--gpu-ids/--replicate` 等）与下面的变量一一对应；手动逐节执行时仍按本文档走。
+
 ```bash
 source /opt/dtk/env.sh
 
