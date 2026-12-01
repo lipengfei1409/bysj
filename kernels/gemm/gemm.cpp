@@ -118,17 +118,22 @@ __device__ inline void store_matrix(T* dst, const Fragment& src, unsigned ld,
     native::du_store_matrix_sync(dst, src, ld, layout);
 }
 
-//: What a launch reads and writes: plain row-major HBM views.
+//: What a launch reads and writes: plain row-major HBM views.  All index
+//: arithmetic is int32: every DPA4 dense shape's linear extent is far below
+//: 2^31 (the largest is 55.3M elements), and 64-bit VALU address math was
+//: the top suspect behind the measured 63% ALU load -- the hipprof gap
+//: table's third row.  The torch entry point refuses anything that would
+//: overflow, so the narrowing cannot be silent.
 struct DenseGemm {
     const float* a;
-    size_t a_stride;  // (m, k), row stride
+    int a_stride;  // (m, k), row stride
     const float* b;
-    size_t b_stride;  // (k, n)
+    int b_stride;  // (k, n)
     const float* c;
-    size_t c_stride;  // (m, n) addend
+    int c_stride;  // (m, n) addend
     float* d;
-    size_t d_stride;  // (m, n) result
-    size_t m, n, k;
+    int d_stride;  // (m, n) result
+    int m, n, k;
 };
 
 //: Everything about one tile size, derived from (MT, NT, wave count) in one place.
@@ -207,15 +212,15 @@ struct Tile {
 //: and B.  The only scalar work left is an edge float4 that does not fit the tensor or
 //: the 16 B row alignment, which falls back element-wise.
 template <class G>
-__device__ __forceinline__ void stage_block(bool store, const DenseGemm& g, size_t m0,
-                                            size_t n0, size_t k0, float* a_stage,
+__device__ __forceinline__ void stage_block(bool store, const DenseGemm& g, int m0,
+                                            int n0, int k0, float* a_stage,
                                             float* b_stage,
                                             float4 (&regs_a)[G::regs4_a],
                                             float4 (&regs_b)[G::regs4_b],
                                             bool a_aligned, bool b_aligned) {
     auto walk = [&](int rows, int width, int stride, float* dst, const float* src,
-                    size_t src_stride, size_t first_row, size_t first_col,
-                    size_t row_limit, size_t col_limit, bool aligned, auto& regs) {
+                    int src_stride, int first_row, int first_col,
+                    int row_limit, int col_limit, bool aligned, auto& regs) {
         constexpr int kVec = 4;
         const int cols4 = width / kVec;       // float4 per row
         const int slots4 = rows * cols4;      // total float4
@@ -226,20 +231,19 @@ __device__ __forceinline__ void stage_block(bool store, const DenseGemm& g, size
             if (slot >= slots4) break;
             const int row = slot / cols4;
             const int col4 = slot % cols4;
-            const size_t absolute_row = first_row + static_cast<size_t>(row);
-            const size_t absolute_col = first_col + static_cast<size_t>(col4 * kVec);
+            const int absolute_row = first_row + row;
+            const int absolute_col = first_col + col4 * kVec;
             const bool row_ok = absolute_row < row_limit;
             const bool col_ok = absolute_col + kVec <= col_limit;
             if (store) {
                 if (stride % 4 == 0) {
-                    reinterpret_cast<float4*>(dst)[static_cast<size_t>(row) * stride4 + col4] =
+                    reinterpret_cast<float4*>(dst)[row * stride4 + col4] =
                         regs[chunk];
                 } else {
                     //: An odd-width stride (DPA4_DENSE_APAD=2) keeps only 8 B row
                     //: alignment, so each staged float4 lands as two 8 B writes.
                     float2* halves = reinterpret_cast<float2*>(
-                        dst + static_cast<size_t>(row) * stride +
-                        static_cast<size_t>(col4) * kVec);
+                        dst + row * stride + col4 * kVec);
                     halves[0] = make_float2(regs[chunk].x, regs[chunk].y);
                     halves[1] = make_float2(regs[chunk].z, regs[chunk].w);
                 }
@@ -250,7 +254,7 @@ __device__ __forceinline__ void stage_block(bool store, const DenseGemm& g, size
                 float f[kVec];
 #pragma unroll
                 for (int i = 0; i < kVec; ++i) {
-                    const size_t ac = absolute_col + static_cast<size_t>(i);
+                    const int ac = absolute_col + i;
                     f[i] = (row_ok && ac < col_limit)
                                ? src[absolute_row * src_stride + ac]
                                : 0.0f;
@@ -269,18 +273,18 @@ __device__ __forceinline__ void stage_block(bool store, const DenseGemm& g, size
 //: lives in the accumulator already, so there is no second read of `c` here.
 template <class G>
 __device__ __forceinline__ void write_chunk(const DenseGemm& g, const float* stage,
-                                            size_t m0, size_t col0) {
+                                            int m0, int col0) {
     // One owning wave's strip: 16 rows x G::cpw columns.  The owner stores its
     // fragments with row stride G::nt, so the read side matches that layout.
     for (int slot = static_cast<int>(threadIdx.x); slot < 16 * G::cpw;
          slot += G::threads) {
         const int row = slot / G::cpw;
         const int col = slot % G::cpw;
-        const size_t absolute_row = m0 + static_cast<size_t>(row);
-        const size_t absolute_col = col0 + static_cast<size_t>(col);
+        const int absolute_row = m0 + row;
+        const int absolute_col = col0 + col;
         if (absolute_row < g.m && absolute_col < g.n)
             g.d[absolute_row * g.d_stride + absolute_col] =
-                stage[slot / G::cpw * G::nt + slot % G::cpw];
+                stage[row * G::nt + col];
     }
 }
 
@@ -306,10 +310,10 @@ __device__ __forceinline__ void dense_body(const DenseGemm& g) {
     const int rg = wave / G::col_groups;
     const int cg = wave % G::col_groups;
     const int wave_col0 = cg * G::cpw;
-    const size_t m0 = static_cast<size_t>(blockIdx.y) * G::mt;
-    const size_t n0 = static_cast<size_t>(blockIdx.x) * G::nt;
-    const size_t k_total = g.k;
-    const size_t wave_row0 = m0 + static_cast<size_t>(rg) * G::rows_per_wave;
+    const int m0 = blockIdx.y * G::mt;
+    const int n0 = blockIdx.x * G::nt;
+    const int k_total = g.k;
+    const int wave_row0 = m0 + rg * G::rows_per_wave;
     //: A wave whose 16 rows all sit past `m` produces nothing: it skips the c load and
     //: the wave-local work below, but still stages and hits every barrier.
     const bool wave_live = wave_row0 < g.m;
@@ -340,7 +344,7 @@ __device__ __forceinline__ void dense_body(const DenseGemm& g) {
     // an explicit layout, the documented `d = a*b + c` pattern.  An edge tile's fragment
     // load reads a little past the matrix, but the store skips those positions.  A wave
     // entirely past `m` skips the load: its result is never stored.
-    const size_t c_stride = g.c_stride;
+    const int c_stride = g.c_stride;
     if (wave_live) {
 #pragma unroll
         for (int half = 0; half < G::row_halves; ++half) {
@@ -402,9 +406,9 @@ __device__ __forceinline__ void dense_body(const DenseGemm& g) {
     }
 
     for (int pair = 0; pair < n_pairs; ++pair) {
-        const size_t k0 = static_cast<size_t>(pair) * (2 * G::kt);
-        const size_t k1 = k0 + G::kt;
-        const size_t k2 = k1 + G::kt;
+        const int k0 = pair * (2 * G::kt);
+        const int k1 = k0 + G::kt;
+        const int k2 = k1 + G::kt;
         const bool has1 = k1 < k_total;
         const bool has2 = k2 < k_total;
         const bool has3 = k2 + G::kt < k_total;
@@ -539,7 +543,7 @@ __device__ __forceinline__ void dense_body(const DenseGemm& g) {
     // 16-row strip for an edge tile.  The strip borrows the dead A stage buffer when
     // that stage covers 16 x NT (128-row stages), and uses its own float4 array
     // otherwise (the 128x128 tile's stage is only 16 rows deep).
-    const size_t d_stride = g.d_stride;
+    const int d_stride = g.d_stride;
     if (direct) {
 #pragma unroll
         for (int half = 0; half < G::row_halves; ++half) {
@@ -567,7 +571,7 @@ __device__ __forceinline__ void dense_body(const DenseGemm& g) {
                                  static_cast<unsigned>(G::nt), native::mem_row_major);
             }
             __syncthreads();
-            write_chunk<G>(g, strip, m0 + static_cast<size_t>(piece) * 16,
+            write_chunk<G>(g, strip, m0 + piece * 16,
                            n0 + owner_cg * G::cpw);
             __syncthreads();
         }
@@ -699,11 +703,22 @@ gemm::DenseGemm kernel_view(Tensor a, Tensor b, Tensor c, Tensor d) {
   ops::tensor::from_torch(b, tb);
   ops::tensor::from_torch(c, tc);
   ops::tensor::from_torch(d, td);
-  return gemm::DenseGemm{ta.data,           ta.layout.strides[0],
-                         tb.data,           tb.layout.strides[0],
-                         tc.data,           tc.layout.strides[0],
-                         td.data,           td.layout.strides[0],
-                         ta.shape.dims[0],  tb.shape.dims[1], ta.shape.dims[1]};
+  //: The kernel indexes in int32 (the ALU gap item); the narrowing is
+  //: guarded here so a shape beyond the range fails loudly instead of
+  //: corrupting.  The linear extents of every DPA4 dense shape sit far
+  //: below 2^31 (largest 55.3M elements).
+  constexpr int64_t kIndexLimit = 1LL << 31;
+  TORCH_CHECK(ta.shape.dims[0] * ta.layout.strides[0] < kIndexLimit &&
+                  tb.shape.dims[0] * tb.layout.strides[0] < kIndexLimit &&
+                  td.shape.dims[0] * td.layout.strides[0] < kIndexLimit,
+              "dense GEMM shape exceeds the int32 index range of the fast path");
+  return gemm::DenseGemm{ta.data,           static_cast<int>(ta.layout.strides[0]),
+                         tb.data,           static_cast<int>(tb.layout.strides[0]),
+                         tc.data,           static_cast<int>(tc.layout.strides[0]),
+                         td.data,           static_cast<int>(td.layout.strides[0]),
+                         static_cast<int>(ta.shape.dims[0]),
+                         static_cast<int>(tb.shape.dims[1]),
+                         static_cast<int>(ta.shape.dims[1])};
 }
 }  // namespace
 
