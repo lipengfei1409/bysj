@@ -25,7 +25,7 @@
 // A standalone dense GEMM `d = a @ b + c` for the DCU: it needs neither torch
 // nor the ops headers, only DUMMA and HIP.  The design reads as five layers,
 // outermost first -- `Tile` below is the one place all five meet, and the
-// config registry + `select_config` are where a launch picks among them.
+// config registry is where a launch picks among them.
 //
 //   CU tile      what one BLOCK computes: a 128x64 (or 128x128) output tile,
 //                staged KT k-values at a time.  Sized so the two SMEM stage
@@ -605,8 +605,8 @@ __device__ __forceinline__ void dense_body(const DenseGemm& g) {
 //: The compiled configuration registry.  One row per instantiation -- the CU
 //: tile, the thread-tile grid, what one wave owns, the fragment load ratio
 //: (synchronous LDS fragment loads per mma), and the SMEM both stage pairs
-//: occupy.  All five compile; `select_config` picks per launch from the shape
-//: alone -- the A/B levers are compile-time (-D), not environment variables.
+//: occupy.  All five compile; the launch picks the first registry row whose
+//: rule accepts the shape.
 //:
 //:   kernel                  CU tile   wave grid   wave tile   ratio   SMEM
 //:   dense_kernel_128x64_w8   128x64    8x1 strip   16x64       1.25    28.5 KB
@@ -675,63 +675,99 @@ dense_kernel_128x128_w8(const DenseGemm g) {
 #ifndef DPA4_DENSE_TILE128
 #define DPA4_DENSE_TILE128 0
 #endif
+#ifndef DPA4_DENSE_W2
+#define DPA4_DENSE_W2 0
+#endif
 
-struct LaunchConfig {
-    int tile;       //: the CU tile's N extent: 64 or 128
-    int waves;      //: the thread-tile strip: 8, 4 or 2
-    int grid_mode;  //: 1 (strip) or 2 (2x2 grid), 8-wave 64-tile only
+//: The launch's only decision is WHICH configuration row accepts the shape;
+//: every parameter rides the row's type.  Each row pairs its Tile with the
+//: kernel that runs it and an acceptance rule -- a compile-time predicate over
+//: K.  The registry's order is priority: the first accepting row launches.
+template <class TileT, void (*KernelFn)(const DenseGemm), class Rule>
+struct Config {
+    using tile = TileT;
+    static constexpr bool accepts(int k) { return Rule::test(k); }
 };
 
-inline LaunchConfig select_config(const DenseGemm& g) {
-    LaunchConfig config{64, g.k >= 384 ? 8 : 4,
-                        DPA4_DENSE_GRID2 ? 2 : 1};
-    if (DPA4_DENSE_TILE128) {
-        config.tile = 128;
+//: Acceptance rules.  The K-depth split carries the preset calibration (see
+//: the table above); the flagged rules are the A/B levers (-D at build time).
+struct RuleDeepK {
+    static constexpr bool test(int k) { return k >= 384; }
+};
+struct RuleShallowK {
+    static constexpr bool test(int k) { return k < 384; }
+};
+struct RuleTile128 {
+    static constexpr bool test(int) { return DPA4_DENSE_TILE128 != 0; }
+};
+struct RuleW2 {
+    static constexpr bool test(int) { return DPA4_DENSE_W2 != 0; }
+};
+struct RuleGrid2 {
+    static constexpr bool test(int k) {
+        return k >= 384 && DPA4_DENSE_GRID2 != 0;
     }
-    return config;
+};
+
+//: One launch per accepting row: the grid arithmetic reads the row's Tile
+//: constants, the debug print reports them, and the kernel is the row's.
+template <class Cfg>
+inline void launch_one(const DenseGemm& g, hipStream_t stream) {
+    constexpr int tile_m = Cfg::tile::mt;
+    constexpr int tile_n = Cfg::tile::nt;
+    const dim3 grid(static_cast<unsigned>((g.n + tile_n - 1) / tile_n),
+                    static_cast<unsigned>((g.m + tile_m - 1) / tile_m));
+#ifdef DEBUG
+    {
+        hipFuncAttributes attributes{};
+        if (hipFuncGetAttributes(&attributes,
+                                  reinterpret_cast<const void*>(Cfg::kernel)) ==
+            hipSuccess) {
+            std::printf(
+                "dense gemm: tile=%dx%dx%d waves=%d grid=%dx2 pad=%d/%d regs=%d "
+                "static_lds=%zu B threads=%d grid=(%u,%u)\n",
+                tile_m, tile_n, Cfg::tile::kt, Cfg::tile::waves,
+                Cfg::tile::col_groups, kAPad, kPad, attributes.numRegs,
+                static_cast<size_t>(attributes.sharedSizeBytes),
+                Cfg::tile::threads, grid.x, grid.y);
+            std::fflush(stdout);
+        }
+    }
+#endif
+    hipLaunchKernelGGL(*Cfg::kernel, grid, Cfg::tile::threads, 0, stream, g);
 }
+
+//: The configuration registry, highest priority first.  W8 and W4 together
+//: cover every K, so the fold always launches exactly one kernel.
+template <class... Cfgs>
+struct Registry {
+    template <class Cfg>
+    static bool try_launch(const DenseGemm& g, hipStream_t stream) {
+        if (!Cfg::accepts(g.k)) {
+            return false;
+        }
+        launch_one<Cfg>(g, stream);
+        return true;
+    }
+    static void run(const DenseGemm& g, hipStream_t stream) {
+        // left-to-right fold: the first accepting row launches and the rest
+        // short-circuit
+        (try_launch<Cfgs>(g, stream) || ...);
+    }
+};
+
+using DenseConfigs = Registry<
+    Config<Cfg128, &dense_kernel_128x128_w8, RuleTile128>,
+    Config<CfgW2, &dense_kernel_128x64_w2, RuleW2>,
+    Config<CfgW8G2, &dense_kernel_128x64_w8g2, RuleGrid2>,
+    Config<CfgW8, &dense_kernel_128x64_w8, RuleDeepK>,
+    Config<CfgW4, &dense_kernel_128x64_w4, RuleShallowK>>;
 
 //: The launch function the torch entry point below calls.  `stream` defaults
 //: to the null stream; the entry point passes the ambient torch stream.  The
 //: debug print (config, registers, SMEM) is compile-time: build with -DDEBUG.
 inline void launch(const DenseGemm& g, hipStream_t stream = 0) {
-    const LaunchConfig config = select_config(g);
-    const int tile = config.tile;
-    const int waves = config.waves;
-    const dim3 grid(static_cast<unsigned>((g.n + tile - 1) / tile), static_cast<unsigned>((g.m + 127) / 128));
-#ifdef DEBUG
-    {
-        hipFuncAttributes attributes{};
-        const void* kernel =
-            tile == 128 ? reinterpret_cast<const void*>(&dense_kernel_128x128_w8)
-            : (waves == 8 ? (config.grid_mode == 2
-                                 ? reinterpret_cast<const void*>(&dense_kernel_128x64_w8g2)
-                                 : reinterpret_cast<const void*>(&dense_kernel_128x64_w8))
-            : (waves == 4 ? reinterpret_cast<const void*>(&dense_kernel_128x64_w4)
-                          : reinterpret_cast<const void*>(&dense_kernel_128x64_w2)));
-        if (hipFuncGetAttributes(&attributes, kernel) == hipSuccess) {
-            std::printf(
-                "dense gemm: tile=%dx%dx%d waves=%d grid=%dx2 pad=%d/%d regs=%d "
-                "static_lds=%zu B threads=%d grid=(%u,%u)\n",
-                128, tile, tile == 128 ? 8 : DPA4_DENSE_KT, waves, config.grid_mode,
-                kAPad, kPad, attributes.numRegs,
-                static_cast<size_t>(attributes.sharedSizeBytes),
-                config.waves * kWaveSize, grid.x, grid.y);
-            std::fflush(stdout);
-        }
-    }
-#endif
-    if (tile == 128) {
-        hipLaunchKernelGGL(dense_kernel_128x128_w8, grid, Cfg128::threads, 0, stream, g);
-    } else if (waves == 8 && config.grid_mode == 2) {
-        hipLaunchKernelGGL(dense_kernel_128x64_w8g2, grid, CfgW8G2::threads, 0, stream, g);
-    } else if (waves == 4) {
-        hipLaunchKernelGGL(dense_kernel_128x64_w4, grid, CfgW4::threads, 0, stream, g);
-    } else if (waves == 2) {
-        hipLaunchKernelGGL(dense_kernel_128x64_w2, grid, CfgW2::threads, 0, stream, g);
-    } else {
-        hipLaunchKernelGGL(dense_kernel_128x64_w8, grid, CfgW8::threads, 0, stream, g);
-    }
+    DenseConfigs::run(g, stream);
 }
 
 }  // namespace gemm
