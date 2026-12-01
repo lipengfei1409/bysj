@@ -101,7 +101,7 @@ def main(argv: list[str] | None = None) -> int:
     paths = [path for path in _candidates(args.code_objects) if path.is_file()]
     if not paths:
         print("no extracted code object found; run\n"
-              "  python3 -c \"from kernels.native import _extension; _extension('gemm_dense')\"\n"
+              "  python3 -c \"from kernels.native import _extension; _extension('gemm')\"\n"
               "or `hipprof --codeobj-analyze <so>` once, which writes *.out next to it",
               file=sys.stderr)
         return 1

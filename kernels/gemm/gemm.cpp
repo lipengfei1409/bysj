@@ -87,7 +87,7 @@ __device__ inline void store_matrix(T* dst, const Fragment& src, unsigned ld,
 // Row-major HBM views; int32 indexing (every DPA4 dense shape is < 2^31
 // elements, and 64-bit address math was the measured ALU hot spot).  The
 // entry point refuses anything that would overflow.
-struct DenseGemm {
+struct GemmParams {
     const float* a;
     int a_stride;  // (m, k), row stride
     const float* b;
@@ -101,21 +101,21 @@ struct DenseGemm {
 
 // du_load_matrix_sync only understands a leading dimension, so the staged tile
 // is plain row-major and the rows are padded (never swizzled).
-template <int BlockM, int BlockN, int BlockK, int Stages, int Waves, int ColGroups>
+template <int BLOCK_M, int BLOCK_N, int BLOCK_K, int STAGES, int WAVES, int ColGroups>
 struct Tile {
-    static constexpr int block_m = BlockM;
-    static constexpr int block_n = BlockN;
-    static constexpr int block_k = BlockK;
-    static constexpr int stages = Stages;
-    static constexpr int steps = BlockK / kKT;  // k8 fragments per stage
+    static constexpr int block_m = BLOCK_M;
+    static constexpr int block_n = BLOCK_N;
+    static constexpr int block_k = BLOCK_K;
+    static constexpr int stages = STAGES;
+    static constexpr int steps = BLOCK_K / kKT;  // k8 fragments per stage
     static_assert(stages == 2, "the pipeline is written for two buffers");
 
-    static constexpr int waves = Waves;
-    static constexpr int threads = Waves * kWaveSize;
+    static constexpr int waves = WAVES;
+    static constexpr int threads = WAVES * kWaveSize;
     static constexpr int col_groups = ColGroups;
-    static constexpr int cpw = BlockN / ColGroups;
-    static constexpr int row_groups = Waves / ColGroups;
-    static constexpr int rows_per_wave = BlockM / row_groups;
+    static constexpr int cpw = BLOCK_N / ColGroups;
+    static constexpr int row_groups = WAVES / ColGroups;
+    static constexpr int rows_per_wave = BLOCK_M / row_groups;
     static constexpr int row_halves = rows_per_wave / 16;
     static constexpr int groups = cpw / 16;
     static constexpr int fragments = row_halves * groups;
@@ -127,23 +127,23 @@ struct Tile {
     static constexpr int thread_k = block_k;
 
     static constexpr int stride_a = block_k + kAPad;
-    static constexpr int stride_b = BlockN + kPad;
-    static constexpr int stage_a = BlockM * stride_a;
+    static constexpr int stride_b = BLOCK_N + kPad;
+    static constexpr int stage_a = BLOCK_M * stride_a;
     static constexpr int stage_b = block_k * stride_b;
-    static constexpr int strip = 16 * BlockN;
+    static constexpr int strip = 16 * BLOCK_N;
     static constexpr bool strip_reuses_a = stage_a >= strip;
 
-    static constexpr int slots_a = BlockM * block_k;
-    static constexpr int slots_b = block_k * BlockN;
+    static constexpr int slots_a = BLOCK_M * block_k;
+    static constexpr int slots_b = block_k * BLOCK_N;
     static constexpr int vecs_a = slots_a / 4;
     static constexpr int vecs_b = slots_b / 4;
     static constexpr int regs4_a = (vecs_a + threads - 1) / threads;
     static constexpr int regs4_b = (vecs_b + threads - 1) / threads;
     static constexpr int lds_bytes = (stages * stage_a + stages * stage_b) * 4;
 
-    static_assert(Waves % ColGroups == 0, "the wave grid must tile the width");
-    static_assert(row_groups * rows_per_wave == BlockM, "waves must cover the rows");
-    static_assert(rows_per_wave % 16 == 0 && cpw % 16 == 0 && BlockN % 16 == 0,
+    static_assert(WAVES % ColGroups == 0, "the wave grid must tile the width");
+    static_assert(row_groups * rows_per_wave == BLOCK_M, "waves must cover the rows");
+    static_assert(rows_per_wave % 16 == 0 && cpw % 16 == 0 && BLOCK_N % 16 == 0,
                   "waves own whole 16x16 fragments");
     static_assert(stride_a * 4 % 8 == 0, "A rows stay 8 B aligned for the loader");
     static_assert(stride_b * 4 % 16 == 0, "B rows stay 16 B aligned for the loader");
@@ -167,7 +167,7 @@ struct Tile {
 //: and B.  The only scalar work left is an edge float4 that does not fit the tensor or
 //: the 16 B row alignment, which falls back element-wise.
 template <class G>
-__device__ __forceinline__ void stage_block(bool store, const DenseGemm& g, int m0,
+__device__ __forceinline__ void stage_block(bool store, const GemmParams& g, int m0,
                                             int n0, int k0, float* a_stage,
                                             float* b_stage,
                                             float4 (&regs_a)[G::regs4_a],
@@ -227,7 +227,7 @@ __device__ __forceinline__ void stage_block(bool store, const DenseGemm& g, int 
 //: Store the accumulator strip to HBM as `d = acc`, one thread per element.  The addend
 //: lives in the accumulator already, so there is no second read of `c` here.
 template <class G>
-__device__ __forceinline__ void write_chunk(const DenseGemm& g, const float* stage,
+__device__ __forceinline__ void write_chunk(const GemmParams& g, const float* stage,
                                             int m0, int col0) {
     // One owning wave's strip: 16 rows x G::cpw columns.  The owner stores its
     // fragments with row stride G::block_n, so the read side matches that layout.
@@ -245,9 +245,9 @@ __device__ __forceinline__ void write_chunk(const DenseGemm& g, const float* sta
 
 // All tile parameters are gemm's own template parameters; Tile derives the
 // rest (strides, fragment counts, stage sizes) from them.
-template <int BlockM, int BlockN, int BlockK, int Stages, int Waves, int ColGroups>
-__device__ __forceinline__ void gemm(const DenseGemm& g) {
-    using G = Tile<BlockM, BlockN, BlockK, Stages, Waves, ColGroups>;
+template <Tile tile>
+__device__ __forceinline__ void gemm(const GemmParams& g) {
+    using G = Tile<BLOCK_M, BLOCK_N, BLOCK_K, STAGES, WAVES, ColGroups>;
     // k stages: two buffers per operand, one barrier per staged block.
     // global -> regs (one block ahead) -> SMEM -> the other fragment set.
     __shared__ float4 stage_a_buffer[2][G::stage_a / 4];
@@ -527,26 +527,24 @@ __device__ __forceinline__ void gemm(const DenseGemm& g) {
 }
 
 // The kernel: gemm's tile parameters folded into one launch.
-template <int BlockM, int BlockN, int BlockK, int Stages, int Waves, int ColGroups>
-__global__ void __launch_bounds__(Waves * kWaveSize)
-launch(const DenseGemm g) {
-    gemm<BlockM, BlockN, BlockK, Stages, Waves, ColGroups>(g);
+template <int BLOCK_M, int BLOCK_N, int BLOCK_K, int STAGES, int WAVES, int ColGroups>
+__global__ void __launch_bounds__(WAVES * kWaveSize) launch(const GemmParams g) {
+    gemm<BLOCK_M, BLOCK_N, BLOCK_K, STAGES, WAVES, ColGroups>(g);
 }
 
 // The per-config wrapper: instantiates the launch kernel with the same
 // parameters; grid, debug print and launch all read the derivation.
-template <int BlockM, int BlockN, int BlockK, int Stages, int Waves, int ColGroups>
-inline void launch_wrapper(const DenseGemm& g, hipStream_t stream) {
-    using G = Tile<BlockM, BlockN, BlockK, Stages, Waves, ColGroups>;
-    static constexpr auto kernel =
-        &launch<BlockM, BlockN, BlockK, Stages, Waves, ColGroups>;
+template <int BLOCK_M, int BLOCK_N, int BLOCK_K, int STAGES, int WAVES, int ColGroups>
+void launch_wrapper(const GemmParams& g, hipStream_t stream) {
+    using G = Tile<BLOCK_M, BLOCK_N, BLOCK_K, STAGES, WAVES, ColGroups>;
+
+    static constexpr auto kernel = &launch<BLOCK_M, BLOCK_N, BLOCK_K, STAGES, WAVES, ColGroups>;
     const dim3 grid(static_cast<unsigned>((g.n + G::block_n - 1) / G::block_n),
                     static_cast<unsigned>((g.m + G::block_m - 1) / G::block_m));
 #ifdef DEBUG
     {
         hipFuncAttributes attributes{};
-        if (hipFuncGetAttributes(&attributes,
-                                  reinterpret_cast<const void*>(kernel)) ==
+        if (hipFuncGetAttributes(&attributes, reinterpret_cast<const void*>(kernel)) ==
             hipSuccess) {
             std::printf(
                 "dense gemm: block=%dx%dx%d stages=%d thread=%dx%dx%d waves=%d "
@@ -564,87 +562,83 @@ inline void launch_wrapper(const DenseGemm& g, hipStream_t stream) {
     hipLaunchKernelGGL(*kernel, grid, G::threads, 0, stream, g);
 }
 
-// The tile selection map: one row per compiled config, key order = priority.
-// The launch walks it and fires the first rule that accepts the shape.
-enum class TileId : int { W8 = 0, W4 = 1 };
-
-struct TileEntry {
-    bool (*accepts)(int k);
-    void (*launch)(const DenseGemm& g, hipStream_t stream);
-};
-
-const std::map<TileId, TileEntry> tile_map = {
-    {TileId::W8,
-     {[](int k) { return k >= 384; },
-      &launch_wrapper<128, 64, DPA4_DENSE_KT, 2, 8, 1>}},
-    {TileId::W4,
-     {[](int k) { return k < 384; },
-      &launch_wrapper<128, 64, DPA4_DENSE_KT, 2, 4, 1>}},
-};
-
-// The launch function the torch entry point below calls; the debug print is
-// compile time (-DDEBUG).
-inline void launch(const DenseGemm& g, hipStream_t stream = 0) {
-    for (const auto& [id, entry] : tile_map) {
-        if (entry.accepts(g.k)) {
-            entry.launch(g, stream);
-            return;
-        }
-    }
+// One named wrapper per compiled config: the tile argument selects one.
+inline void launch_wrapper_128x64_w8(const GemmParams& g, hipStream_t stream) {
+    launch_wrapper<128, 64, DPA4_DENSE_KT, 2, 8, 1>(g, stream);
+}
+inline void launch_wrapper_128x64_w4(const GemmParams& g, hipStream_t stream) {
+    launch_wrapper<128, 64, DPA4_DENSE_KT, 2, 4, 1>(g, stream);
 }
 
+// The default tile rule, calibrated on the preset matrices: deep K keeps 8
+// waves (occupancy repays them over the long k loop), shallow K prefers 4 at
+// the halved load ratio.
+inline void launch_default(const GemmParams& g, hipStream_t stream) {
+    if (g.k >= 384) {
+        launch_wrapper_128x64_w8(g, stream);
+    } else {
+        launch_wrapper_128x64_w4(g, stream);
+    }
+}
 }  // namespace gemm
 
 #ifndef __HIP_DEVICE_COMPILE__
-Tensor gemm_dense_hip(Tensor a, Tensor b, Tensor c, Tensor d) {
-  f32(a);
-  f32(b);
-  f32(c);
-  f32(d);
-  TORCH_CHECK(a.dim() == 2 && b.dim() == 2, "matrices must be 2-D");
-  TORCH_CHECK(a.size(1) == b.size(0), "expected A (M,K) and B (K,N); got K = ",
-              a.size(1), " and ", b.size(0));
-  const int64_t m = a.size(0);
-  const int64_t n = b.size(1);
-  TORCH_CHECK(m > 0 && n > 0 && a.size(1) > 0, "the dense GEMM operands are not consistent");
-  TORCH_CHECK(c.size(0) == m && c.size(1) == n, "expected C (M,N) to match A and B");
-  TORCH_CHECK(d.size(0) == m && d.size(1) == n, "expected D (M,N) to match A and B");
-  same_device(a, {b, c, d});
+Tensor gemm(Tensor a, Tensor b, Tensor c, Tensor d, const std::string& tile = "default") {
+    f32(a);
+    f32(b);
+    f32(c);
+    f32(d);
+    TORCH_CHECK(a.dim() == 2 && b.dim() == 2, "matrices must be 2-D");
+    TORCH_CHECK(a.size(1) == b.size(0), "expected A (M,K) and B (K,N); got K = ", a.size(1), " and ", b.size(0));
+    const int64_t m = a.size(0);
+    const int64_t n = b.size(1);
+    TORCH_CHECK(m > 0 && n > 0 && a.size(1) > 0, "the dense GEMM operands are not consistent");
+    TORCH_CHECK(c.size(0) == m && c.size(1) == n, "expected C (M,N) to match A and B");
+    TORCH_CHECK(d.size(0) == m && d.size(1) == n, "expected D (M,N) to match A and B");
+    same_device(a, {b, c, d});
 
-  ops::tensor::Tensor<const float, 2, ops::tensor::MemorySpace::HBM> ta;
-  ops::tensor::Tensor<const float, 2, ops::tensor::MemorySpace::HBM> tb;
-  ops::tensor::Tensor<const float, 2, ops::tensor::MemorySpace::HBM> tc;
-  ops::tensor::Tensor<float, 2, ops::tensor::MemorySpace::HBM> td;
-  ops::tensor::from_torch(a, ta);
-  ops::tensor::from_torch(b, tb);
-  ops::tensor::from_torch(c, tc);
-  ops::tensor::from_torch(d, td);
-  // int32 indexing: every DPA4 dense shape is far below 2^31 elements; the
-  // guard makes an out-of-range shape fail loudly instead of corrupting.
-  constexpr int64_t kIndexLimit = 1LL << 31;
-  TORCH_CHECK(ta.shape.dims[0] * ta.layout.strides[0] < kIndexLimit &&
-                  tb.shape.dims[0] * tb.layout.strides[0] < kIndexLimit &&
-                  td.shape.dims[0] * td.layout.strides[0] < kIndexLimit,
-              "dense GEMM shape exceeds the int32 index range of the fast path");
+    ops::tensor::Tensor<const float, 2, ops::tensor::MemorySpace::HBM> ta;
+    ops::tensor::Tensor<const float, 2, ops::tensor::MemorySpace::HBM> tb;
+    ops::tensor::Tensor<const float, 2, ops::tensor::MemorySpace::HBM> tc;
+    ops::tensor::Tensor<float, 2, ops::tensor::MemorySpace::HBM> td;
+    ops::tensor::from_torch(a, ta);
+    ops::tensor::from_torch(b, tb);
+    ops::tensor::from_torch(c, tc);
+    ops::tensor::from_torch(d, td);
+    // int32 indexing: every DPA4 dense shape is far below 2^31 elements; the
+    // guard makes an out-of-range shape fail loudly instead of corrupting.
+    constexpr int64_t kIndexLimit = 1LL << 31;
+    TORCH_CHECK(ta.shape.dims[0] * ta.layout.strides[0] < kIndexLimit &&
+                tb.shape.dims[0] * tb.layout.strides[0] < kIndexLimit &&
+                td.shape.dims[0] * td.layout.strides[0] < kIndexLimit,
+                "dense GEMM shape exceeds the int32 index range of the fast path");
 
-  const at::cuda::OptionalCUDAGuard guard(a.device());
-  const gemm::DenseGemm g{ta.data,           static_cast<int>(ta.layout.strides[0]),
-                          tb.data,           static_cast<int>(tb.layout.strides[0]),
-                          tc.data,           static_cast<int>(tc.layout.strides[0]),
-                          td.data,           static_cast<int>(td.layout.strides[0]),
-                          static_cast<int>(ta.shape.dims[0]),
-                          static_cast<int>(tb.shape.dims[1]),
-                          static_cast<int>(ta.shape.dims[1])};
-  gemm::launch(g, at::cuda::getCurrentCUDAStream());
-  launch_check();
-  return d;
+    const at::cuda::OptionalCUDAGuard guard(a.device());
+    const gemm::GemmParams g{ta.data, static_cast<int>(ta.layout.strides[0]),
+                            tb.data,  static_cast<int>(tb.layout.strides[0]),
+                            tc.data,  static_cast<int>(tc.layout.strides[0]),
+                            td.data,  static_cast<int>(td.layout.strides[0]),
+                            static_cast<int>(ta.shape.dims[0]),
+                            static_cast<int>(tb.shape.dims[1]),
+                            static_cast<int>(ta.shape.dims[1])};
+
+    hipStream_t stream = at::cuda::getCurrentCUDAStream();
+    if (tile == "w8") {
+        gemm::launch_wrapper_128x64_w8(g, stream);
+    } else if (tile == "w4") {
+        gemm::launch_wrapper_128x64_w4(g, stream);
+    } else {
+        gemm::launch_default(g, stream);
+    }
+    launch_check();
+    return d;
 }
 
 namespace py = pybind11;
 
 // The Python binding for this kernel; see the module in include/bindings.h.
 void gemm_bind(pybind11::module& m) {
-  m.def("gemm_dense", &gemm_dense_hip, py::arg("a"), py::arg("b"), py::arg("c"),
-        py::arg("d"));
+  m.def("gemm", &gemm, py::arg("a"), py::arg("b"), py::arg("c"), py::arg("d"),
+        py::arg("tile") = "default");
 }
 #endif  // __HIP_DEVICE_COMPILE__

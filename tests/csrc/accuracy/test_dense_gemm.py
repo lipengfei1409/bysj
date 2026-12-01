@@ -17,7 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "python"))
 from kernels.native import _extension  # noqa: E402
 
 try:
-    _extension("gemm_dense")
+    _extension("gemm")
     _AVAILABLE = True
 except Exception:  # noqa: BLE001 - a host build has no extension
     _AVAILABLE = False
@@ -28,9 +28,9 @@ def _launch_dense(a, b):
     m, n = a.shape[0], b.shape[1]
     c = torch.zeros((m, n), device=a.device, dtype=a.dtype)
     d = torch.empty((m, n), device=a.device, dtype=a.dtype)
-    return _extension("gemm_dense").gemm_dense(a, b, c, d)
+    return _extension("gemm").gemm(a, b, c, d)
 
-_SKIP = ("requires the built dense GEMM (kernels._C.gemm_dense, from "
+_SKIP = ("requires the built dense GEMM (kernels._C.gemm, from "
          "kernels/gemm/gemm.cpp) and a supported DCU")
 
 #: Tile-filling shapes, then shapes that deliberately leave a partial block.

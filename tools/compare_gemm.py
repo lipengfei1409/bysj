@@ -28,7 +28,7 @@ from kernels.native import _extension  # noqa: E402
 
 def _dense_available() -> bool:
     try:
-        _extension("gemm_dense")
+        _extension("gemm")
     except (ImportError, OSError, RuntimeError):
         return False
     return True
@@ -39,7 +39,7 @@ def _launch_dense(a, b):
     m, n = a.shape[0], b.shape[1]
     c = torch.zeros((m, n), device=a.device, dtype=a.dtype)
     d = torch.empty((m, n), device=a.device, dtype=a.dtype)
-    return _extension("gemm_dense").gemm_dense(a, b, c, d)
+    return _extension("gemm").gemm(a, b, c, d)
 
 
 #: The dense shapes the DPA4 model actually issues (read off the inference
