@@ -587,9 +587,11 @@ dense_kernel_128x128_w8(const DenseGemm g) {
 #define DPA4_DENSE_W2 0
 #endif
 
-// Grid arithmetic, debug print and kernel pointer all come from the row.
+// The per-config launch wrapper: the tile parameters are instantiated here
+// (Cfg + kernel symbol); grid arithmetic, debug print and the kernel pointer
+// all come from Cfg's derivation.
 template <class Cfg, void (*KernelFn)(const DenseGemm)>
-inline void launch_one(const DenseGemm& g, hipStream_t stream) {
+inline void launch_wrapper(const DenseGemm& g, hipStream_t stream) {
     constexpr int block_m = Cfg::block_m;
     constexpr int block_n = Cfg::block_n;
     const dim3 grid(static_cast<unsigned>((g.n + block_n - 1) / block_n),
@@ -629,24 +631,19 @@ inline const std::map<TileId, TileEntry>& tile_map() {
     static const std::map<TileId, TileEntry> map = {
         {TileId::T128,
          {[](int) { return DPA4_DENSE_TILE128 != 0; },
-          [](const DenseGemm& g, hipStream_t s) {
-              launch_one<Cfg128, &dense_kernel_128x128_w8>(g, s); }}},
+          &launch_wrapper<Cfg128, &dense_kernel_128x128_w8>}},
         {TileId::W2,
          {[](int) { return DPA4_DENSE_W2 != 0; },
-          [](const DenseGemm& g, hipStream_t s) {
-              launch_one<CfgW2, &dense_kernel_128x64_w2>(g, s); }}},
+          &launch_wrapper<CfgW2, &dense_kernel_128x64_w2>}},
         {TileId::W8G2,
          {[](int k) { return k >= 384 && DPA4_DENSE_GRID2 != 0; },
-          [](const DenseGemm& g, hipStream_t s) {
-              launch_one<CfgW8G2, &dense_kernel_128x64_w8g2>(g, s); }}},
+          &launch_wrapper<CfgW8G2, &dense_kernel_128x64_w8g2>}},
         {TileId::W8,
          {[](int k) { return k >= 384; },
-          [](const DenseGemm& g, hipStream_t s) {
-              launch_one<CfgW8, &dense_kernel_128x64_w8>(g, s); }}},
+          &launch_wrapper<CfgW8, &dense_kernel_128x64_w8>}},
         {TileId::W4,
          {[](int k) { return k < 384; },
-          [](const DenseGemm& g, hipStream_t s) {
-              launch_one<CfgW4, &dense_kernel_128x64_w4>(g, s); }}},
+          &launch_wrapper<CfgW4, &dense_kernel_128x64_w4>}},
     };
     return map;
 }
