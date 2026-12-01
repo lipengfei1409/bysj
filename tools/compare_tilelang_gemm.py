@@ -247,17 +247,42 @@ def detect_arch() -> str | None:
 
 
 def make_target(arch: str | None):
+    """Build a real TVM Target.
+
+    TileLang 0.1.9 on DTK calls ``target.kind`` inside ``compile``; a plain
+    dict is not accepted there even though newer releases normalize it.
+    """
     if arch in (None, "", "auto"):
         arch = detect_arch()
-    if arch:
-        return {"kind": "hip", "mcpu": arch}
-    return "hip"
+
+    from tvm.target import Target
+
+    if not arch:
+        return Target("hip")
+
+    attrs = {
+        "kind": "hip",
+        "mcpu": arch,
+        "mtriple": "amdgcn-amd-amdhsa-hcc",
+    }
+    if arch.startswith("gfx9"):
+        # CDNA wavefront is 64 lanes; without this the lowering may assume 32.
+        attrs["thread_warp_size"] = 64
+
+    try:
+        return Target(attrs)
+    except Exception:
+        # Older TVM builds may not accept one of the optional attributes.
+        return Target({"kind": "hip", "mcpu": arch})
 
 
 def target_label(target) -> str:
-    if isinstance(target, dict):
-        return f"hip(mcpu={target.get('mcpu', '?')})"
-    return str(target)
+    if isinstance(target, str):
+        return target
+    try:
+        return f"{target.kind.name}(mcpu={target.attrs.get('mcpu', '?')})"
+    except Exception:
+        return str(target)
 
 
 # ---------------------------------------------------------------------------
@@ -716,7 +741,7 @@ def main(argv: list[str] | None = None) -> int:
                 "torch": torch.__version__,
                 "hip": torch.version.hip,
             },
-            "target": target,
+            "target": str(target),
             "baseline": "torch.mm (rocBLAS/hipBLASLt on ROCm)",
             "shapes": [f"{m}x{n}x{k}" for m, n, k in shapes],
             "dtypes": dtypes,
