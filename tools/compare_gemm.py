@@ -9,15 +9,7 @@ Two engines, the same operands:
     rocBLAS   torch.matmul -- the vendor library, the number to beat
     dense     kernels/gemm/gemm.cpp: 128x64 block tile, float4 staging, DUMMA m16n16k8
 
-`--with-persistent` adds the two instruction-stream kernels (`scheduled` from
-`include/dmk/megakernel.h`).  They are off by
-default because the question this answers is "how far is the ordinary kernel from the
-library", and the persistent engines measure a different design (16x16 tiles, so a
-quarter of the arithmetic intensity).
-
-An engine that is not in the build prints as absent instead of failing the run: the
-persistent ones depend on a checkout matching the kernel, and that should not stop a
-two-row comparison.
+An engine that is not in the build prints as absent instead of failing the run.
 """
 
 from __future__ import annotations
@@ -31,7 +23,23 @@ sys.path.insert(0, str(ROOT / "python"))
 
 import torch  # noqa: E402
 
-from dmk import dispatch, emitters, mk  # noqa: E402
+from kernels.native import _extension  # noqa: E402
+
+
+def _dense_available() -> bool:
+    try:
+        _extension("gemm_dense")
+    except (ImportError, OSError, RuntimeError):
+        return False
+    return True
+
+
+def _launch_dense(a, b):
+    """`d = a @ b` through the dense kernel; the addend defaults to zeros."""
+    m, n = a.shape[0], b.shape[1]
+    c = torch.zeros((m, n), device=a.device, dtype=a.dtype)
+    d = torch.empty((m, n), device=a.device, dtype=a.dtype)
+    return _extension("gemm_dense").gemm_dense(a, b, c, d)
 
 
 #: The dense shapes the DPA4 model actually issues (read off the inference
@@ -67,20 +75,6 @@ def _time(call, iterations: int) -> float:
     return start.elapsed_time(end) / iterations
 
 
-def _persistent(m: int, n: int, k: int, cus: int):
-    """A callable for the instruction-stream engine, or None when it is absent."""
-    if not dispatch.available():
-        return None
-    globals_ = mk.GemmGlobals.from_shapes(m, n, k, seed=0)
-    globals_.attach(emitters.GemmEmitter(m, n, k).queues(cus))
-
-    def call():
-        dispatch.launch_gemm(globals_.instructions, globals_.a, globals_.b,
-                             globals_.c)
-
-    return call
-
-
 def _run_preset(args) -> int:
     """Time every DPA4 shape and print one combined table."""
     rows = []
@@ -92,9 +86,9 @@ def _run_preset(args) -> int:
         engines: list[tuple[str, object]] = [
             ("rocBLAS", lambda a=a, b=b: a @ b),
         ]
-        if getattr(dispatch, "dense_available", lambda: False)():
+        if _dense_available():
             engines.append(
-                ("dense", lambda a=a, b=b: dispatch.launch_dense(a, b)))
+                ("dense", lambda a=a, b=b: _launch_dense(a, b)))
         for engine_name, call in engines:
             ms = _time(call, args.iterations)
             rows.append((name, (m, n, k), engine_name, ms, flops / (ms * 1e9)))
@@ -124,10 +118,6 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--shape", type=_parse_shape, default=(2048, 2048, 2048))
     parser.add_argument("--iterations", type=int, default=20)
-    parser.add_argument("--with-persistent", action="store_true",
-                        help="also time the instruction-stream engines")
-    parser.add_argument("--cus", type=int, default=4,
-                        help="rows for the instruction-stream engines")
     parser.add_argument("--preset", default="", choices=("", "dpa4"),
                         help="run a named shape list instead of --shape")
     args = parser.parse_args(argv)
@@ -146,13 +136,8 @@ def main(argv: list[str] | None = None) -> int:
     flops = 2 * m * n * k
 
     engines: list[tuple[str, object]] = [("rocBLAS", lambda: a @ b)]
-    if getattr(dispatch, "dense_available", lambda: False)():
-        engines.append(("dense", lambda: dispatch.launch_dense(a, b)))
-    if args.with_persistent:
-        for name in ("scheduled",):
-            call = _persistent(m, n, k, args.cus)
-            if call is not None:
-                engines.append((name, call))
+    if _dense_available():
+        engines.append(("dense", lambda: _launch_dense(a, b)))
 
     baseline = None
     print(f"\n{m}x{n}x{k}  ({flops / 1e9:.2f} GFLOP, {args.iterations} iterations)")
@@ -165,7 +150,7 @@ def main(argv: list[str] | None = None) -> int:
         ratio = f"{baseline / milliseconds:10.3f}x" if baseline else f"{'—':>11s}"
         print(f"  {name:10s} {milliseconds:9.3f} {tflops:9.2f} {ratio:>11s}")
 
-    wanted = ["dense"] + (["scheduled"] if args.with_persistent else [])
+    wanted = ["dense"]
     missing = [name for name in wanted if name not in {e for e, _ in engines}]
     if missing:
         print(f"  (not in this build: {', '.join(missing)})")

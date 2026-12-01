@@ -2,13 +2,13 @@
 
 Importing this package puts the project's Python packages on ``sys.path``.
 
-They live under ``python/`` (``dmk``, ``kernels``, ``reference``, ``model``), which
+They live under ``python/`` (``kernels``, ``reference``, ``model``), which
 is not a directory Python searches by default, so every test module would fail
-with ``ModuleNotFoundError: No module named 'dmk'`` -- a traceback that reads like
+with ``ModuleNotFoundError: No module named 'kernels'`` -- a traceback that reads like
 a broken test rather than a missing path.  Doing it here means the naive
 invocation works::
 
-    python3 -m unittest tests.python.test_persistent_gemm
+    python3 -m unittest tests.python.test_kernels
     python3 -m unittest discover -s tests -p 'test_*.py'
 
 ``tests/run_python_tests.py`` does the same for ``discover -s tests/python``,

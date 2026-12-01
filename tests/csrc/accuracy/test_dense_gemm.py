@@ -1,21 +1,34 @@
 """DCU accuracy tests for the ordinary dense GEMM (`kernels/gemm/gemm.cpp`).
 
 The kernel is built into the extension from `kernels/gemm/gemm.cpp`, which carries its
-own Python binding (`gemm_bind`); it also builds standalone with `kernels/gemm/Makefile`.  This kernel is the yardstick the persistent ones are measured
+own Python binding (`gemm_bind`); it also builds standalone with `kernels/gemm/Makefile`.  This kernel is the yardstick the model's GEMM shapes are measured
 against, so it has to be right on the same shapes and against the same reference --
-`torch.matmul`, which is rocBLAS on the device.  Unlike the persistent kernels it handles
+`torch.matmul`, which is rocBLAS on the device.  It handles
 edges by predicate, so shapes that do not fill the tile are part of the contract here.
 """
 import unittest
 
 import torch
 
-from dmk import dispatch
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "python"))
+from kernels.native import _extension  # noqa: E402
 
 try:
-    _AVAILABLE = dispatch.dense_available()
+    _extension("gemm_dense")
+    _AVAILABLE = True
 except Exception:  # noqa: BLE001 - a host build has no extension
     _AVAILABLE = False
+
+
+def _launch_dense(a, b):
+    """`d = a @ b` through the dense kernel; the addend defaults to zeros."""
+    m, n = a.shape[0], b.shape[1]
+    c = torch.zeros((m, n), device=a.device, dtype=a.dtype)
+    d = torch.empty((m, n), device=a.device, dtype=a.dtype)
+    return _extension("gemm_dense").gemm_dense(a, b, c, d)
 
 _SKIP = ("requires the built dense GEMM (kernels._C.gemm_dense, from "
          "kernels/gemm/gemm.cpp) and a supported DCU")
@@ -46,7 +59,7 @@ def _check(m: int, n: int, k: int, seed: int = 0, rtol: float = 1e-4) -> None:
     torch.manual_seed(seed)
     a = torch.randn(m, k, device="cuda")
     b = torch.randn(k, n, device="cuda")
-    c = dispatch.launch_dense(a, b)
+    c = _launch_dense(a, b)
     torch.cuda.synchronize()
     expected = a @ b
     scale = float(expected.abs().max())
@@ -71,20 +84,20 @@ class DenseGemmAccuracyTests(unittest.TestCase):
         torch.manual_seed(7)
         a = torch.randn(m, k, device="cuda")
         b = torch.randn(k, n, device="cuda")
-        first = dispatch.launch_dense(a, b).clone()
-        second = dispatch.launch_dense(a, b)
+        first = _launch_dense(a, b).clone()
+        second = _launch_dense(a, b)
         torch.testing.assert_close(second, first, rtol=0, atol=0)
 
     def test_a_mismatched_k_is_rejected(self) -> None:
         a = torch.zeros(8, 16, device="cuda")
         b = torch.zeros(8, 16, device="cuda")
         with self.assertRaises(RuntimeError):
-            dispatch.launch_dense(a, b)
+            _launch_dense(a, b)
 
     def test_the_output_is_a_fresh_tensor(self) -> None:
         a = torch.randn(16, 16, device="cuda")
         b = torch.randn(16, 16, device="cuda")
-        c = dispatch.launch_dense(a, b)
+        c = _launch_dense(a, b)
         self.assertEqual(c.shape, (16, 16))
         self.assertIsNot(c, a)
         self.assertIsNot(c, b)

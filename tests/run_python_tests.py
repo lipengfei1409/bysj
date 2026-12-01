@@ -1,10 +1,10 @@
 """Run the test suites without having to remember PYTHONPATH.
 
-The Python packages live under `python/` (`kernels`, `dmk`, `reference`, `model`),
+The Python packages live under `python/` (`kernels`, `reference`, `model`),
 so the suite needs that directory on `sys.path`.  Forgetting it is the one failure
 that looks like a broken test:
 
-    ModuleNotFoundError: No module named 'dmk'
+    ModuleNotFoundError: No module named 'kernels'
 
 This runner puts it there and then behaves like `unittest discover`:
 

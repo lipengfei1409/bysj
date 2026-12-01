@@ -1,11 +1,10 @@
 """SO(2) convolution, ordinary kernel entry point (C8).
 
-The same per-edge span also exists as a megakernel operator
-(``include/ops/so2_conv_op.h``, run under the persistent VM in ``include/dmk/``), but
-that one is source-only for now.  This wrapper reaches the launch-a-kernel
-version in ``kernels/so2_conv/so2_conv.cpp`` -- wired like every other operator
-here -- so the shared arithmetic in ``kernels/so2_conv/so2_conv_math.h`` can be
-validated on a DCU without waiting for the runtime.
+This wrapper reaches the launch-a-kernel version in
+``kernels/so2_conv/so2_conv.cpp`` -- wired like every other operator here -- so
+the shared arithmetic in ``kernels/so2_conv/so2_conv_math.h`` can be validated on
+a DCU.  (The megakernel runtime that once hosted the same span as a persistent
+operator was removed; the shared arithmetic lives on in the op templates.)
 
     msg[e, d, c] = alpha[e] * (R^T[e] @ stack(R[e] @ x[src[e]][:, c]))
 

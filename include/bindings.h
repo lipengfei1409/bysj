@@ -8,12 +8,9 @@
 // adding or removing a kernel touches `kernels/` only -- nothing here, and
 // nothing else under `include/`, includes anything from `kernels/`.
 //
-// This header holds the module and pulls in the framework's implementation
-// (`dmk/megakernel.h`).  It is included by exactly one
-// translation unit -- `build/extension.cpp`, which `setup.py` generates -- because
-// a module definition may appear only once per binary.
-#include "dmk/dmk.h"
-#include "dmk/megakernel.h"
+// This header is included by exactly one translation unit --
+// `build/extension.cpp`, which `setup.py` generates -- because a module
+// definition may appear only once per binary.
 #include "ops.h"
 
 #define DPA4_KERNEL(name) void name##_bind(pybind11::module& m);
@@ -23,10 +20,6 @@
 namespace py = pybind11;
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-  // The persistent megakernel, which is framework rather than a standalone kernel.
-  m.def("dmk_gemm", &dmk_gemm_hip, py::arg("instructions"), py::arg("a"),
-        py::arg("b"), py::arg("c"));
-
   // Every standalone kernel, in the order the build discovered them.
 #define DPA4_KERNEL(name) name##_bind(m);
 #include "kernel_registry.inc"

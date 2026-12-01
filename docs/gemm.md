@@ -232,7 +232,7 @@ SIMD 64 KB，4 波/SIMD 在 90 regs 下成立（23 KB ≤ 64 KB）。
 | 4 | 128×128 tile 的 3-stage SMEM 流水 | KT=8 时 20.7 KB/2 stages，3 stages 31 KB 仍 2 块/CU；全局预取加深一拍 | 只在该 tile 上有意义 |
 | 5 | DTK du_mma 的 swizzle 取片变体 | `grep -i swizzle /opt/dtk/include/du_mma.h`，若厂家提供带 swizzle 的装载，pad 可换成 XOR | 一条命令核查；pad 已修冲突，收益有限 |
 | 6 | launch 热路径的 getenv 缓存 | 每次 launch 两个 getenv，约 0.2 μs；292 次调用合计 60 μs/步 | 微优化，顺手做 |
-| 7 | megakernel 兑现 | gemm 族的 megakernel 份额用本核跑；融合省下的 pass 数与 GEMM 半速的净账在 C7 线结算 | C7 排期 |
+| 7 | megakernel 兑现 | gemm 族的 megakernel 份额用本核跑；融合省下的 pass 数与 GEMM 半速的净账在 C7 线结算 | **已删（2026-12-01）**：持久化 GEMM（`include/dmk` + `python/dmk` + 全部测试）在 gfx936 上 launch 失败，维持成本高于残余价值；megakernel 线的 GEMM 内层由本核与 Triton 底座承担，`ops/state.h` 的页/槽契约保留 |
 
 ### 5.3 明确不做
 

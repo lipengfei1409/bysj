@@ -1,6 +1,6 @@
 #pragma once
 
-// Scalar dtype helpers shared by the dmk operators.
+// Scalar dtype helpers shared by the operator templates.
 //
 // DUMMA takes its inputs as float, __half or __hip_bfloat16 (DTK 26.04 DUMMA
 // 手册, 表 3.1); every operator keeps its arithmetic in float and converts at

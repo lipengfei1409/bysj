@@ -3,11 +3,10 @@
 // The megakernel's shared-memory contract: pages, instruction slots and the
 // synchronisation primitives an operator hook is handed.
 //
-// This half of the old dmk/state.h lives in ops/ because it is the *interface*
-// between the runtime and the operators, not the runtime itself: an op is
-// written against `State` and must not depend on anything under dmk/.  The
-// scheduling half (roles, the worker loop, the page-allocator permutation) stays
-// in dmk/state.h and includes this header.
+// This header used to be the interface half of the megakernel's state.h; the
+// scheduling half (roles, the worker loop, the page-allocator permutation) was
+// removed with the megakernel runtime, while the page/slot contract stays
+// because the operator templates are written against it.
 //
 // This is the DCU port of Megakernels' state<config> (util.cuh):
 //   - static LDS: InstructionState[kStages], instruction_arrived/finished,
