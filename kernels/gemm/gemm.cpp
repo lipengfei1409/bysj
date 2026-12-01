@@ -22,33 +22,38 @@
 #include <c10/cuda/CUDAGuard.h>
 #endif
 
-// A standalone dense GEMM `d = a @ b + c` for the DCU (gfx928): it needs neither
-// torch nor the ops headers, only DUMMA and HIP.
+// A standalone dense GEMM `d = a @ b + c` for the DCU: it needs neither torch
+// nor the ops headers, only DUMMA and HIP.  The design reads as five layers,
+// outermost first -- `Tile` below is the one place all five meet, and the
+// config registry + `select_config` are where a launch picks among them.
 //
-// The arithmetic is the same one the extension builds:
+//   CU tile      what one BLOCK computes: a 128x64 (or 128x128) output tile,
+//                staged KT k-values at a time.  Sized so the two SMEM stage
+//                pairs fit twice per CU (2 blocks/CU at ~28.5 KB).
+//   thread tile  how the block's waves tile the CU block: a 1xW row strip or
+//                a 2x2 grid (COL_GROUPS).  Each wave owns rows_per_wave x cpw
+//                of the output and re-reads its neighbours' A rows / B
+//                columns -- the wave count trades occupancy against the load
+//                ratio (synchronous LDS fragment loads per mma).
+//   fragment     the wave's tile walks in m16n16k8 matrix-core fragments:
+//                row_halves x groups accumulator fragments, each an m16n16
+//                fp32 tile held in registers (4 floats per lane).
+//   k stages     two SMEM buffers per operand, KT k-values deep, rotated
+//                ping/pong.  Per staged block: global -> registers (read one
+//                block ahead) -> SMEM -> fragments (the OTHER register set,
+//                preloaded one iteration earlier), one barrier per iteration.
+//                A rows carry APAD floats of padding, B rows PAD.
+//   edges        handled by predicate: the stages zero-fill out-of-bounds
+//                values and the epilogue skips them, so M, N, K may be
+//                anything.  A wave whose rows all sit past M skips its
+//                compute but still stages and hits every barrier.
 //
-//   block tile   128x64 (10.7 MAC/byte)
-//   k tile       DPA4_DENSE_KT (default 16) values staged per buffer; the fragment is
-//                m16n16k8, the widest float32 one
-//   wave         DPA4_DENSE_WAVES (runtime, default 8) warps per block.  With 8, a
-//                wave owns 16 rows and four accumulators; with 2, a wave owns 64
-//                rows and sixteen -- 0.5 LDS fragment loads per mma instead of 1.25,
-//                at the cost of roughly triple the registers per lane.
-//   staging      two float4 buffers of A and B, filled one k-block ahead through float4
-//                registers, so the global reads overlap the mma instead of preceding it
-//   fragments    two fragment sets: the mma burst of staged block k runs on the set
-//                preloaded one iteration earlier, so the synchronous LDS loads stall
-//                the wave behind the in-flight mfma instead of fronting the burst
-//   addend       `c` is loaded straight from HBM into the accumulator (du_load_matrix_sync
-//                with mem_row_major), so the mma's own `d_frag = a*b + c_frag` folds it in
-//   epilogue     `d = acc`, straight to HBM for an in-bounds tile; an edge tile goes
-//                through a 16-row strip that reuses the first A stage buffer, so the
-//                epilogue adds no shared memory of its own
-//   dead waves   a wave whose 16 rows all sit past `m` skips the c load, the fragment
-//                loads and the mma; it still stages and hits every barrier
-//
-// Edges are handled by predicate: the stage zero-fills what is out of bounds and the
-// epilogue skips it, so M, N and K may be anything.
+//   addend       `c` is loaded straight from HBM into the accumulator
+//                (du_load_matrix_sync with mem_row_major), so the mma's own
+//                `d_frag = a*b + c_frag` folds it in.
+//   epilogue     `d = acc`, straight to HBM for an in-bounds aligned tile; an
+//                edge tile goes through a 16-row strip that reuses the first
+//                A stage buffer, so the epilogue adds no SMEM of its own.
 
 
 
@@ -144,20 +149,25 @@ struct DenseGemm {
 //: understands, so it cannot be silently wrong.
 template <int MT, int NT, int KK = 8, int WAVES = 8, int COL_GROUPS = 1>
 struct Tile {
+    //: -- CU tile: the block's output footprint and its k-stage depth --
     static constexpr int mt = MT;
     static constexpr int nt = NT;
     static constexpr int kt = KK;          //: k values staged per buffer
+    static constexpr int steps = KK / kKT; //: k8 fragments per stage
+
+    //: -- thread tile: how the block's waves tile the CU block --
     static constexpr int waves = WAVES;    //: warps per block (hardware wave64)
     static constexpr int threads = WAVES * kWaveSize;
-    static constexpr int steps = KK / kKT; //: k8 fragments per stage
     static constexpr int col_groups = COL_GROUPS; //: waves across the tile width
     static constexpr int cpw = NT / COL_GROUPS;   //: columns per wave
     static constexpr int row_groups = WAVES / COL_GROUPS;
     static constexpr int rows_per_wave = MT / row_groups;
     static constexpr int row_halves = rows_per_wave / 16;
     static constexpr int groups = cpw / 16;        //: B fragments per wave
-    static constexpr int fragments = row_halves * groups;
+    static constexpr int fragments = row_halves * groups;  //: accumulators per wave
 
+    //: -- SMEM stages: two buffers per operand; an A row is k values, a B row
+    //: is output columns, each row padded --
     static constexpr int stride_a = kt + kAPad;
     static constexpr int stride_b = NT + kPad;
 
@@ -295,9 +305,17 @@ __device__ __forceinline__ void write_chunk(const DenseGemm& g, const float* sta
 //: way the non-template version always was.  The instantiation is the wrapper below.
 template <class G>
 __device__ __forceinline__ void dense_body(const DenseGemm& g) {
-    // Two of each: the k-block being computed and the one being filled.  With two buffers
-    // one barrier per iteration orders both, and the global reads for k+1 sit in
-    // registers while the mma of k runs.
+    //: -- the k-stage pipeline: two SMEM buffers per operand, one barrier per
+    //: staged block.  The rotation, one pair of staged blocks at a time:
+    //:
+    //:   global --(float4 regs, one block ahead)--> SMEM stage 0/1
+    //:   SMEM stage 0/1 --(fragment set 0/1, preloaded a block early)--> mma burst
+    //:
+    //: Entering pair p: set 0 holds block 2p's fragments, buffer 0 stages it,
+    //: and the staging registers already hold block 2p+1's global reads.  The
+    //: single barrier per iteration orders both the SMEM handoff and the
+    //: fragment preloads; the mma burst of block k stalls behind the in-flight
+    //: mfma of the previous burst instead of fronting its own loads.
     __shared__ float4 stage_a_buffer[2][G::stage_a / 4];
     __shared__ float4 stage_b_buffer[2][G::stage_b / 4];
     __shared__ float4 strip_buffer[G::strip_reuses_a ? 1 : G::strip / 4];
@@ -590,103 +608,137 @@ __device__ __forceinline__ void dense_body(const DenseGemm& g) {
 //: `hipLaunchKernelGGL` both split their arguments on commas, so a
 //: `Tile<...>::threads` template argument written inline would break parsing
 //: (the second DCU build caught exactly that).
-constexpr int kThreadsW8 = Tile<128, 64, DPA4_DENSE_KT, 8>::threads;
-constexpr int kThreadsW4 = Tile<128, 64, DPA4_DENSE_KT, 4>::threads;
-constexpr int kThreadsW2 = Tile<128, 64, DPA4_DENSE_KT, 2>::threads;
-constexpr int kThreads128 = Tile<128, 128, 8, 8, 2>::threads;
-//: The 2x2 warp grid on the 128x64 tile (DPA4_DENSE_GRID=2): the Triton
-//: champion's topology (warpsPerCTA=[2,2], 32x32 per wave) scaled to this
-//: block.  Same fragment count and LDS as the 1x8 strip, load ratio
-//: 1.25 -> 1.00, and the operand-sharing pattern the champion proved.
-constexpr int kThreadsW8G2 = Tile<128, 64, DPA4_DENSE_KT, 8, 2>::threads;
+//: The compiled configuration registry.  One row per instantiation -- the CU
+//: tile, the thread-tile grid, what one wave owns, the fragment load ratio
+//: (synchronous LDS fragment loads per mma), and the SMEM both stage pairs
+//: occupy.  All five compile; `select_config` picks per launch, env overrides
+//: win.
+//:
+//:   kernel                  CU tile   wave grid   wave tile   ratio   SMEM
+//:   dense_kernel_128x64_w8   128x64    8x1 strip   16x64       1.25    28.5 KB
+//:   dense_kernel_128x64_w8g2 128x64    2x2 grid    32x32       1.00    28.5 KB
+//:   dense_kernel_128x64_w4   128x64    4x1 strip   32x64       0.75    28.5 KB
+//:   dense_kernel_128x64_w2   128x64    2x1 strip   64x64       0.375   28.5 KB
+//:   dense_kernel_128x128_w8  128x128   4x2 grid    32x64       0.75    28.7 KB
+//:
+//: The aliases live at namespace scope because `__launch_bounds__` and
+//: `hipLaunchKernelGGL` split their arguments on commas -- a `Tile<...>`
+//: template argument written inline would break parsing.
+using CfgW8 = Tile<128, 64, DPA4_DENSE_KT, 8>;
+using CfgW8G2 = Tile<128, 64, DPA4_DENSE_KT, 8, 2>;  //: the Triton champion's
+                                                     //: topology on this block
+using CfgW4 = Tile<128, 64, DPA4_DENSE_KT, 4>;
+using CfgW2 = Tile<128, 64, DPA4_DENSE_KT, 2>;
+using Cfg128 = Tile<128, 128, 8, 8, 2>;
 
-__global__ void __launch_bounds__(kThreadsW8)
+__global__ void __launch_bounds__(CfgW8::threads)
 dense_kernel_128x64_w8(const DenseGemm g) {
-    dense_body<Tile<128, 64, DPA4_DENSE_KT, 8>>(g);
+    dense_body<CfgW8>(g);
 }
 
-__global__ void __launch_bounds__(kThreadsW8G2)
+__global__ void __launch_bounds__(CfgW8G2::threads)
 dense_kernel_128x64_w8g2(const DenseGemm g) {
-    dense_body<Tile<128, 64, DPA4_DENSE_KT, 8, 2>>(g);
+    dense_body<CfgW8G2>(g);
 }
 
-__global__ void __launch_bounds__(kThreadsW4)
+__global__ void __launch_bounds__(CfgW4::threads)
 dense_kernel_128x64_w4(const DenseGemm g) {
-    dense_body<Tile<128, 64, DPA4_DENSE_KT, 4>>(g);
+    dense_body<CfgW4>(g);
 }
 
-__global__ void __launch_bounds__(kThreadsW2)
+__global__ void __launch_bounds__(CfgW2::threads)
 dense_kernel_128x64_w2(const DenseGemm g) {
-    dense_body<Tile<128, 64, DPA4_DENSE_KT, 2>>(g);
+    dense_body<CfgW2>(g);
 }
 
-__global__ void __launch_bounds__(kThreads128)
+__global__ void __launch_bounds__(Cfg128::threads)
 dense_kernel_128x128_w8(const DenseGemm g) {
-    dense_body<Tile<128, 128, 8, 8, 2>>(g);
+    dense_body<Cfg128>(g);
 }
 
-//: The launch function the torch entry point below calls: the tile shape and
-//: the wave shape come from the environment (128x64 and 8 waves by default).
-//: `stream` defaults to the null stream; the entry point passes the ambient
-//: torch stream.
-inline void launch(const DenseGemm& g, hipStream_t stream = 0) {
-    constexpr int MT = 128;
-    int tile = 64;
+//: Shape dispatch, calibrated on the preset matrices of both cards (gemm.md §2).
+//: The axes that matter and what they measured:
+//:
+//:   K depth      deep K (>= 384) amortises the load chain over a long k loop,
+//:                so occupancy repays the extra waves: 8 waves (16/CU), ratio
+//:                1.25 -- slot-rows-384 0.491 vs 0.464 (gfx928).  Shallow K pays
+//:                the load chain once per staged block: 4 waves, ratio 0.75 --
+//:                K=192 0.435 vs 0.361, K=64 0.275 vs 0.148 (gfx928).
+//:   tile         the 128x128 tile never beat 128x64 on the model shapes (they
+//:                are compute-bound; its stage-AI win pays only on HBM-bound
+//:                shapes) -- env override only.
+//:   grid         the 2x2 grid measured +4.5% on gfx928 (0.463 -> 0.484, same
+//:                tier); default off pending the gfx936 A/B.
+//:   gfx936 note  the wave rule is gfx928-calibrated; the gfx936 A/B battery
+//:                is the pending check.
+//:
+//: Env overrides: DPA4_DENSE_TILE (64|128), DPA4_DENSE_WAVES (8|4|2, 64-tile),
+//: DPA4_DENSE_GRID (2 -> the champion grid, 8-wave 64-tile).
+struct DenseLaunchConfig {
+    int tile;       //: the CU tile's N extent: 64 or 128
+    int waves;      //: the thread-tile strip: 8, 4 or 2
+    int grid_mode;  //: 1 (strip) or 2 (2x2 grid), 8-wave 64-tile only
+};
+
+inline DenseLaunchConfig select_config(const DenseGemm& g) {
+    DenseLaunchConfig config{64, g.k >= 384 ? 8 : 4, 1};
     if (const char* env = std::getenv("DPA4_DENSE_TILE")) {
         if (std::atoi(env) == 128) {
-            tile = 128;
+            config.tile = 128;
         }
     }
-    // Wave shape by K depth, from the 2026-11-30 preset matrix: deep K keeps
-    // 8 waves (0.491x vs 0.464x at K=384), shallow K prefers 4 waves with the
-    // halved load ratio (0.435 vs 0.361 at K=192; 0.372 vs 0.217 and 0.275 vs
-    // 0.148 on the 3000-row shapes).  The environment overrides the rule.
-    int waves = g.k >= 384 ? 8 : 4;
     if (const char* env = std::getenv("DPA4_DENSE_WAVES")) {
         const int parsed = std::atoi(env);
-        if ((parsed == 2 || parsed == 4 || parsed == 8) && tile == 64) {
-            waves = parsed;
+        if ((parsed == 2 || parsed == 4 || parsed == 8) && config.tile == 64) {
+            config.waves = parsed;
         }
     }
-    //: Warp-grid shape for the 8-wave 128x64 kernel: 1 (1x8 strip, default)
-    //: or 2 (2x2 grid, the champion topology).  Only wired for the 8-wave
-    //: 64-tile instance; the other shapes keep their grids.
-    int grid_mode = 1;
     if (const char* env = std::getenv("DPA4_DENSE_GRID")) {
-        if (std::atoi(env) == 2) {
-            grid_mode = 2;
+        if (std::atoi(env) == 2 && config.tile == 64 && config.waves == 8) {
+            config.grid_mode = 2;
         }
     }
+    return config;
+}
+
+//: The launch function the torch entry point below calls.  `stream` defaults
+//: to the null stream; the entry point passes the ambient torch stream.
+inline void launch(const DenseGemm& g, hipStream_t stream = 0) {
+    const DenseLaunchConfig config = select_config(g);
+    const int tile = config.tile;
+    const int waves = config.waves;
     const dim3 grid(static_cast<unsigned>((g.n + tile - 1) / tile),
                     static_cast<unsigned>((g.m + 127) / 128));
     if (std::getenv("DPA4_DEBUG_GEMM") != nullptr) {
         hipFuncAttributes attributes{};
         const void* kernel =
             tile == 128 ? reinterpret_cast<const void*>(&dense_kernel_128x128_w8)
-                        : (waves == 8 ? reinterpret_cast<const void*>(&dense_kernel_128x64_w8)
-                                      : (waves == 4 ? reinterpret_cast<const void*>(&dense_kernel_128x64_w4)
-                                                    : reinterpret_cast<const void*>(&dense_kernel_128x64_w2)));
+            : (waves == 8 ? (config.grid_mode == 2
+                                 ? reinterpret_cast<const void*>(&dense_kernel_128x64_w8g2)
+                                 : reinterpret_cast<const void*>(&dense_kernel_128x64_w8))
+            : (waves == 4 ? reinterpret_cast<const void*>(&dense_kernel_128x64_w4)
+                          : reinterpret_cast<const void*>(&dense_kernel_128x64_w2)));
         if (hipFuncGetAttributes(&attributes, kernel) == hipSuccess) {
             std::printf(
                 "dense gemm: tile=%dx%dx%d waves=%d grid=%dx2 pad=%d/%d regs=%d "
                 "static_lds=%zu B threads=%d grid=(%u,%u)\n",
-                MT, tile, tile == 128 ? 8 : DPA4_DENSE_KT, waves, grid_mode,
+                128, tile, tile == 128 ? 8 : DPA4_DENSE_KT, waves, config.grid_mode,
                 kAPad, kPad, attributes.numRegs,
                 static_cast<size_t>(attributes.sharedSizeBytes),
-                waves * kWaveSize, grid.x, grid.y);
+                config.waves * kWaveSize, grid.x, grid.y);
             std::fflush(stdout);
         }
     }
     if (tile == 128) {
-        hipLaunchKernelGGL(dense_kernel_128x128_w8, grid, kThreads128, 0, stream, g);
-    } else if (waves == 8 && grid_mode == 2) {
-        hipLaunchKernelGGL(dense_kernel_128x64_w8g2, grid, kThreadsW8G2, 0, stream, g);
+        hipLaunchKernelGGL(dense_kernel_128x128_w8, grid, Cfg128::threads, 0, stream, g);
+    } else if (waves == 8 && config.grid_mode == 2) {
+        hipLaunchKernelGGL(dense_kernel_128x64_w8g2, grid, CfgW8G2::threads, 0, stream, g);
     } else if (waves == 4) {
-        hipLaunchKernelGGL(dense_kernel_128x64_w4, grid, kThreadsW4, 0, stream, g);
+        hipLaunchKernelGGL(dense_kernel_128x64_w4, grid, CfgW4::threads, 0, stream, g);
     } else if (waves == 2) {
-        hipLaunchKernelGGL(dense_kernel_128x64_w2, grid, kThreadsW2, 0, stream, g);
+        hipLaunchKernelGGL(dense_kernel_128x64_w2, grid, CfgW2::threads, 0, stream, g);
     } else {
-        hipLaunchKernelGGL(dense_kernel_128x64_w8, grid, kThreadsW8, 0, stream, g);
+        hipLaunchKernelGGL(dense_kernel_128x64_w8, grid, CfgW8::threads, 0, stream, g);
     }
 }
 
