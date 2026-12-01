@@ -243,10 +243,11 @@ __device__ __forceinline__ void write_chunk(const DenseGemm& g, const float* sta
     }
 }
 
-// __device__ (not a templated __global__: the runtime failed to resolve the
-// mangled name); the plain wrappers below instantiate it.
-template <class G>
+// All tile parameters are gemm's own template parameters; Tile derives the
+// rest (strides, fragment counts, stage sizes) from them.
+template <int BlockM, int BlockN, int BlockK, int Stages, int Waves, int ColGroups>
 __device__ __forceinline__ void gemm(const DenseGemm& g) {
+    using G = Tile<BlockM, BlockN, BlockK, Stages, Waves, ColGroups>;
     // k stages: two buffers per operand, one barrier per staged block.
     // global -> regs (one block ahead) -> SMEM -> the other fragment set.
     __shared__ float4 stage_a_buffer[2][G::stage_a / 4];
@@ -542,27 +543,32 @@ using Cfg128  = Tile</*block_m=*/128, /*block_n=*/128, /*block_k=*/8,           
 
 __global__ void __launch_bounds__(CfgW8::threads)
 dense_kernel_128x64_w8(const DenseGemm g) {
-    gemm<CfgW8>(g);
+    gemm<CfgW8::block_m, CfgW8::block_n, CfgW8::block_k,
+         CfgW8::stages, CfgW8::waves, CfgW8::col_groups>(g);
 }
 
 __global__ void __launch_bounds__(CfgW8G2::threads)
 dense_kernel_128x64_w8g2(const DenseGemm g) {
-    gemm<CfgW8G2>(g);
+    gemm<CfgW8G2::block_m, CfgW8G2::block_n, CfgW8G2::block_k,
+         CfgW8G2::stages, CfgW8G2::waves, CfgW8G2::col_groups>(g);
 }
 
 __global__ void __launch_bounds__(CfgW4::threads)
 dense_kernel_128x64_w4(const DenseGemm g) {
-    gemm<CfgW4>(g);
+    gemm<CfgW4::block_m, CfgW4::block_n, CfgW4::block_k,
+         CfgW4::stages, CfgW4::waves, CfgW4::col_groups>(g);
 }
 
 __global__ void __launch_bounds__(CfgW2::threads)
 dense_kernel_128x64_w2(const DenseGemm g) {
-    gemm<CfgW2>(g);
+    gemm<CfgW2::block_m, CfgW2::block_n, CfgW2::block_k,
+         CfgW2::stages, CfgW2::waves, CfgW2::col_groups>(g);
 }
 
 __global__ void __launch_bounds__(Cfg128::threads)
 dense_kernel_128x128_w8(const DenseGemm g) {
-    gemm<Cfg128>(g);
+    gemm<Cfg128::block_m, Cfg128::block_n, Cfg128::block_k,
+         Cfg128::stages, Cfg128::waves, Cfg128::col_groups>(g);
 }
 
 // Shape dispatch, calibrated on the preset matrices (gemm.md 2): deep K
@@ -582,32 +588,32 @@ dense_kernel_128x128_w8(const DenseGemm g) {
 #endif
 
 // Grid arithmetic, debug print and kernel pointer all come from the row.
-template <class Cfg>
+template <class Cfg, void (*KernelFn)(const DenseGemm)>
 inline void launch_one(const DenseGemm& g, hipStream_t stream) {
-    constexpr int block_m = Cfg::tile::block_m;
-    constexpr int block_n = Cfg::tile::block_n;
+    constexpr int block_m = Cfg::block_m;
+    constexpr int block_n = Cfg::block_n;
     const dim3 grid(static_cast<unsigned>((g.n + block_n - 1) / block_n),
                     static_cast<unsigned>((g.m + block_m - 1) / block_m));
 #ifdef DEBUG
     {
         hipFuncAttributes attributes{};
         if (hipFuncGetAttributes(&attributes,
-                                  reinterpret_cast<const void*>(Cfg::kernel)) ==
+                                  reinterpret_cast<const void*>(KernelFn)) ==
             hipSuccess) {
             std::printf(
                 "dense gemm: block=%dx%dx%d stages=%d thread=%dx%dx%d waves=%d "
                 "grid=%dx2 pad=%d/%d regs=%d lds=%zu B threads=%d grid=(%u,%u)\n",
-                Cfg::tile::block_m, Cfg::tile::block_n, Cfg::tile::block_k,
-                Cfg::tile::stages, Cfg::tile::thread_m, Cfg::tile::thread_n,
-                Cfg::tile::thread_k, Cfg::tile::waves, Cfg::tile::col_groups,
+                Cfg::block_m, Cfg::block_n, Cfg::block_k,
+                Cfg::stages, Cfg::thread_m, Cfg::thread_n,
+                Cfg::thread_k, Cfg::waves, Cfg::col_groups,
                 kAPad, kPad, attributes.numRegs,
                 static_cast<size_t>(attributes.sharedSizeBytes),
-                Cfg::tile::threads, grid.x, grid.y);
+                Cfg::threads, grid.x, grid.y);
             std::fflush(stdout);
         }
     }
 #endif
-    hipLaunchKernelGGL(*Cfg::kernel, grid, Cfg::tile::threads, 0, stream, g);
+    hipLaunchKernelGGL(*KernelFn, grid, Cfg::threads, 0, stream, g);
 }
 
 // The tile selection map: one row per compiled config, key order = priority.
@@ -623,19 +629,24 @@ inline const std::map<TileId, TileEntry>& tile_map() {
     static const std::map<TileId, TileEntry> map = {
         {TileId::T128,
          {[](int) { return DPA4_DENSE_TILE128 != 0; },
-          [](const DenseGemm& g, hipStream_t s) { launch_one<Cfg128>(g, s); }}},
+          [](const DenseGemm& g, hipStream_t s) {
+              launch_one<Cfg128, &dense_kernel_128x128_w8>(g, s); }}},
         {TileId::W2,
          {[](int) { return DPA4_DENSE_W2 != 0; },
-          [](const DenseGemm& g, hipStream_t s) { launch_one<CfgW2>(g, s); }}},
+          [](const DenseGemm& g, hipStream_t s) {
+              launch_one<CfgW2, &dense_kernel_128x64_w2>(g, s); }}},
         {TileId::W8G2,
          {[](int k) { return k >= 384 && DPA4_DENSE_GRID2 != 0; },
-          [](const DenseGemm& g, hipStream_t s) { launch_one<CfgW8G2>(g, s); }}},
+          [](const DenseGemm& g, hipStream_t s) {
+              launch_one<CfgW8G2, &dense_kernel_128x64_w8g2>(g, s); }}},
         {TileId::W8,
          {[](int k) { return k >= 384; },
-          [](const DenseGemm& g, hipStream_t s) { launch_one<CfgW8>(g, s); }}},
+          [](const DenseGemm& g, hipStream_t s) {
+              launch_one<CfgW8, &dense_kernel_128x64_w8>(g, s); }}},
         {TileId::W4,
          {[](int k) { return k < 384; },
-          [](const DenseGemm& g, hipStream_t s) { launch_one<CfgW4>(g, s); }}},
+          [](const DenseGemm& g, hipStream_t s) {
+              launch_one<CfgW4, &dense_kernel_128x64_w4>(g, s); }}},
     };
     return map;
 }
