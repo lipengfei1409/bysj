@@ -590,10 +590,20 @@ constexpr int kThreadsW8 = Tile<128, 64, DPA4_DENSE_KT, 8>::threads;
 constexpr int kThreadsW4 = Tile<128, 64, DPA4_DENSE_KT, 4>::threads;
 constexpr int kThreadsW2 = Tile<128, 64, DPA4_DENSE_KT, 2>::threads;
 constexpr int kThreads128 = Tile<128, 128, 8, 8, 2>::threads;
+//: The 2x2 warp grid on the 128x64 tile (DPA4_DENSE_GRID=2): the Triton
+//: champion's topology (warpsPerCTA=[2,2], 32x32 per wave) scaled to this
+//: block.  Same fragment count and LDS as the 1x8 strip, load ratio
+//: 1.25 -> 1.00, and the operand-sharing pattern the champion proved.
+constexpr int kThreadsW8G2 = Tile<128, 64, DPA4_DENSE_KT, 8, 2>::threads;
 
 __global__ void __launch_bounds__(kThreadsW8)
 dense_kernel_128x64_w8(const DenseGemm g) {
     dense_body<Tile<128, 64, DPA4_DENSE_KT, 8>>(g);
+}
+
+__global__ void __launch_bounds__(kThreadsW8G2)
+dense_kernel_128x64_w8g2(const DenseGemm g) {
+    dense_body<Tile<128, 64, DPA4_DENSE_KT, 8, 2>>(g);
 }
 
 __global__ void __launch_bounds__(kThreadsW4)
@@ -634,6 +644,15 @@ inline void launch(const DenseGemm& g, hipStream_t stream = 0) {
             waves = parsed;
         }
     }
+    //: Warp-grid shape for the 8-wave 128x64 kernel: 1 (1x8 strip, default)
+    //: or 2 (2x2 grid, the champion topology).  Only wired for the 8-wave
+    //: 64-tile instance; the other shapes keep their grids.
+    int grid_mode = 1;
+    if (const char* env = std::getenv("DPA4_DENSE_GRID")) {
+        if (std::atoi(env) == 2) {
+            grid_mode = 2;
+        }
+    }
     const dim3 grid(static_cast<unsigned>((g.n + tile - 1) / tile),
                     static_cast<unsigned>((g.m + 127) / 128));
     if (std::getenv("DPA4_DEBUG_GEMM") != nullptr) {
@@ -645,10 +664,10 @@ inline void launch(const DenseGemm& g, hipStream_t stream = 0) {
                                                     : reinterpret_cast<const void*>(&dense_kernel_128x64_w2)));
         if (hipFuncGetAttributes(&attributes, kernel) == hipSuccess) {
             std::printf(
-                "dense gemm: tile=%dx%dx%d waves=%d pad=%d/%d regs=%d static_lds=%zu B "
-                "threads=%d grid=(%u,%u)\n",
-                MT, tile, tile == 128 ? 8 : DPA4_DENSE_KT, waves, kAPad, kPad,
-                attributes.numRegs,
+                "dense gemm: tile=%dx%dx%d waves=%d grid=%dx2 pad=%d/%d regs=%d "
+                "static_lds=%zu B threads=%d grid=(%u,%u)\n",
+                MT, tile, tile == 128 ? 8 : DPA4_DENSE_KT, waves, grid_mode,
+                kAPad, kPad, attributes.numRegs,
                 static_cast<size_t>(attributes.sharedSizeBytes),
                 waves * kWaveSize, grid.x, grid.y);
             std::fflush(stdout);
@@ -656,6 +675,8 @@ inline void launch(const DenseGemm& g, hipStream_t stream = 0) {
     }
     if (tile == 128) {
         hipLaunchKernelGGL(dense_kernel_128x128_w8, grid, kThreads128, 0, stream, g);
+    } else if (waves == 8 && grid_mode == 2) {
+        hipLaunchKernelGGL(dense_kernel_128x64_w8g2, grid, kThreadsW8G2, 0, stream, g);
     } else if (waves == 4) {
         hipLaunchKernelGGL(dense_kernel_128x64_w4, grid, kThreadsW4, 0, stream, g);
     } else if (waves == 2) {

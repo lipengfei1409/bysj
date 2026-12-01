@@ -242,6 +242,25 @@ K=384 的 split-K（块数已够）。
 | 指令 | du_mma_sync（m16n16k8 fp32） | v_mmac_16x16x8_f32，A/B 各 2 vgpr、4 vgpr 累加器 | 同指令族；k8 片的 DUFragmentBase 应为 `<float, 2>` |
 
 逆向产物三件：swizzle 参数（可手排）、2×2 warp 网格、per-lane dwordx4 装载模式。
+
+### 5.5 路线 A 实施顺序（champion 蓝图落地，2026-12-01 定）
+
+目标不是独立 GEMM 追 Triton（已定案由 rocBLAS/Triton 承担），是把 champion 的
+结构证据移植进手核与 megakernel/DMK slot 内层。关键认知：`v_mmac` 操作数 lane
+映射硬件固定，champion 的 `ds_read2` 与本核 `du_load` dump 是**同一映射的两个独立
+解码器**；本核 stage 无 swizzle，故本核 ISA 表直接给出干净的 lane→元素逻辑映射，
+无需反推 Triton 的 XOR 公式——swizzle 两侧自排，公式自推导。
+
+| 阶段 | 内容 | 判据 |
+| --- | --- | --- |
+| P0 | gemm_isa `-S` 表：census + du_load 的 ds_read 宽度与 lane 映射解码 | 拿到 vendor 映射（P2 的输入） |
+| P1 | 2×2 网格实例 `dense_kernel_128x64_w8g2`（`DPA4_DENSE_GRID=2`，已落码）：装载比 1.25→1.00，同 fragment/LDS | 主形状 A/B（env 切换免重编）；比值与 hipprof 冲突率 |
+| P2 | 路线 A loader：绕过 du_load_matrix_sync，per-lane 写 `frag.x[]` + 自推导 swizzle（staging 写与 fragment 读两侧，编译期开关） | 精度门 14 项；冲突率 → ~0；主形状比值 |
+| P3 | B 侧按需：champion 的 B 不 swizzle（[4,16] 读 4 连续 n 天然无冲突），先核对本核 B 形态再决定 | 仅当 P2 后 B 侧仍见冲突 |
+| P4 | KT=32 / 流水深度复评（champion BK=32 s2），然后 slot 移植（持久化框架的 GEMM 内层） | LDS 预算与占用复核 |
+
+成功判据：主形状同机器状态 ≥20 TF（现 12.89，champion 同态 31）；测量纪律照旧
+（rocBLAS canary 分档，比值跨轮）。
 四项待办 12-01 已全部落定：
 
 1. **ds_read 全量**：champion 共 40 条，全部 `ds_read2_b32` 双偏移形态（同一基址
