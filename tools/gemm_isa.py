@@ -59,7 +59,7 @@ _TOOL_DIRS = [
     "/opt/rocm/llvm/bin",
 ]
 
-_KERNEL_RE = re.compile(r"dense_kernel_\w+|grid_pair_kernel_\w+")
+_KERNEL_RE = re.compile(r"dense_kernel|grid_pair_kernel")
 
 # instruction buckets by mnemonic substring, in report order.  The width
 # rows (rd/wr b128/b64/b32) are substrings of the totals, reported on
