@@ -19,8 +19,10 @@ fragment（DUMMA）。四个实例同时编译，运行时按环境变量选择�
 
 - 装载比 = 每条 mma 摊到的同步 LDS fragment 装载次数 = (rh+g)/(rh·g)。
 - 旋钮：`DPA4_DENSE_KT`（编译期，默认 16）、`DPA4_DENSE_APAD`（编译期，A 侧行 padding，
-  默认 = PAD=4）、`DPA4_DENSE_WAVES`（运行时，64 tile 用）、
-  `DPA4_DENSE_TILE`（运行时，64 默认 / 128）。
+  默认 = PAD=4）。launch 无运行时旋钮：配置全模板化——注册表按优先级选第一行
+  `accepts(k)` 命中的实例（K≥384 → 8 波 / 浅 K → 4 波；2×2 网格 `-DDPA4_DENSE_GRID2=1`、
+  128×128 tile `-DDPA4_DENSE_TILE128=1`、W2 `-DDPA4_DENSE_W2=1` 编译期切换；
+  debug 打印 `-DDEBUG`）。
 - 已落地的结构性改动：`stage_c` 删除（strip 复用 A stage 或独立缓冲）、per-wave
   edge 策略（整段越界的波跳过装载与 mma）、fragment 寄存器双缓冲（配对流水线，
   set 索引为字面量）、128×128 tile 的二维波网格（COL_GROUPS 参数）。
@@ -234,8 +236,8 @@ SIMD 64 KB，4 波/SIMD 在 90 regs 下成立（23 KB ≤ 64 KB）。
 | 点 | 机制 | 预期 |
 | --- | --- | --- |
 | A 侧 stride 18（`DPA4_DENSE_APAD=2`，编译期） | 行起点 16 个 bank 全不同（gcd(18,32)=2）vs 现在的 8 个；A 行仍 8B 对齐，du_load 的 b64 装载不破；代价是 A staging 写从 1×float4 变 2×float2 | bank conflict 15.67% 显著回落；比值赢则留、平则弃（精度门 14 项兜底） |
-| 128×128 tile（`DPA4_DENSE_TILE=128`，KT=8） | stage AI 21.3 → 32.8 flop/B；8 波 4×2 二维网格（CUTLASS 默认 WarpShape 32×64 的直译）；SMEM 28.7 KB → 2 块/CU 不变 | 主形状 0.495× → 0.6 到 0.7×，若利用率持平 |
-| WAVES=4（`DPA4_DENSE_WAVES=4`） | 装载比 1.25 → 0.75，占用 16 → 8 波/CU | 两端已测，中间点补全曲线 |
+| 128×128 tile（编译期 `-DDPA4_DENSE_TILE128=1`，KT=8） | stage AI 21.3 → 32.8 flop/B；8 波 4×2 二维网格（CUTLASS 默认 WarpShape 32×64 的直译）；SMEM 28.7 KB → 2 块/CU 不变 | 主形状 0.495× → 0.6 到 0.7×，若利用率持平 |
+| WAVES=4（shape 规则已含：K<384 自动选 4 波） | 装载比 1.25 → 0.75，占用 16 → 8 波/CU | 两端已测，中间点补全曲线 |
 
 ### 5.2 未实现，推导出的新点
 
