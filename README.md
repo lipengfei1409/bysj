@@ -5,7 +5,7 @@ The optional HIP extension in this checkout builds standalone RMSNorm, GIE (`zon
 ## Scope
 
 - `python/kernels/`: native RMSNorm/GIE/fused-segment/slot-axis APIs with DCU extension checks.
-- `python/kernels/linear.py`: the Triton linear layer (`y = x @ W.T + bias`) — pure Python/Triton, not part of the `kernels._C` extension; the triton_probe champion GEMM with a fused bias epilogue.
+- `kernels/linear/linear.py` + `python/kernels/linear.py`: the Triton linear layer (`y = x @ W.T + bias`) — implementation under `kernels/` like the C++ kernel sources, wrapper in the python package; pure Python/Triton (the setup.py discovery only counts `<name>.cpp`, so it stays out of the `kernels._C` build), the triton_probe champion GEMM with a fused bias epilogue.
 - `python/reference/`: explicit PyTorch oracles; these are not imported as production fallbacks.
 - `csrc/rmsnorm.cpp`, `csrc/gie.cpp`, `csrc/segment_sum.cpp`, `csrc/segment_softmax.cpp`, `csrc/force_assembly.cpp`, `csrc/slot_ops.cpp` and `csrc/edge_combine.cpp`: native HIP operator sources included by the optional extension build.
 - `tests/`: Python contracts, host-side helper contracts, and opt-in DTK/DCU accuracy tests.
