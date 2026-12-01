@@ -9,10 +9,8 @@
 #include <cstdio>
 #include <cstdlib>
 
-//: Host-only headers, kept out of the device pass: the device compilation of
-//: this file needs none of them, and torch out of that pass is what lets
-//: `tools/gemm_isa.py` compile it without torch's include forest (whose
-//: cusparse.h lives wherever the DTK install put it).
+//: Host-only headers: the device pass needs none of them, which is also what
+//: lets tools/gemm_isa.py compile this file without torch.
 #ifndef __HIP_DEVICE_COMPILE__
 #include "ops.h"
 #include "checks.h"
@@ -22,38 +20,14 @@
 #include <c10/cuda/CUDAGuard.h>
 #endif
 
-// A standalone dense GEMM `d = a @ b + c` for the DCU: it needs neither torch
-// nor the ops headers, only DUMMA and HIP.  The design reads as five layers,
-// outermost first -- `Tile` below is the one place all five meet, and the
-// config registry is where a launch picks among them.
-//
-//   CU tile      what one BLOCK computes: a 128x64 (or 128x128) output tile,
-//                staged KT k-values at a time.  Sized so the two SMEM stage
-//                pairs fit twice per CU (2 blocks/CU at ~28.5 KB).
-//   thread tile  how the block's waves tile the CU block: a 1xW row strip or
-//                a 2x2 grid (COL_GROUPS).  Each wave owns rows_per_wave x cpw
-//                of the output and re-reads its neighbours' A rows / B
-//                columns -- the wave count trades occupancy against the load
-//                ratio (synchronous LDS fragment loads per mma).
-//   fragment     the wave's tile walks in m16n16k8 matrix-core fragments:
-//                row_halves x groups accumulator fragments, each an m16n16
-//                fp32 tile held in registers (4 floats per lane).
-//   k stages     two SMEM buffers per operand, KT k-values deep, rotated
-//                ping/pong.  Per staged block: global -> registers (read one
-//                block ahead) -> SMEM -> fragments (the OTHER register set,
-//                preloaded one iteration earlier), one barrier per iteration.
-//                A rows carry APAD floats of padding, B rows PAD.
-//   edges        handled by predicate: the stages zero-fill out-of-bounds
-//                values and the epilogue skips them, so M, N, K may be
-//                anything.  A wave whose rows all sit past M skips its
-//                compute but still stages and hits every barrier.
-//
-//   addend       `c` is loaded straight from HBM into the accumulator
-//                (du_load_matrix_sync with mem_row_major), so the mma's own
-//                `d_frag = a*b + c_frag` folds it in.
-//   epilogue     `d = acc`, straight to HBM for an in-bounds aligned tile; an
-//                edge tile goes through a 16-row strip that reuses the first
-//                A stage buffer, so the epilogue adds no SMEM of its own.
+// Dense GEMM `d = a @ b + c` for the DCU: DUMMA + HIP only, torch stays out of
+// the device pass.  Layers, outer to inner -- CU tile (block_m x block_n x
+// block_k, `stages` SMEM stages deep), thread tile (waves tile the block; a
+// lane owns thread_m x thread_n), fragment (m16n16k8 matrix-core tiles), k
+// stages (global -> regs -> SMEM -> the other fragment set, one barrier per
+// stage).  Edges are predicates, so M, N, K are arbitrary; the addend c folds
+// into the accumulator; the epilogue writes d = acc through a 16-row strip on
+// edge tiles.
 
 
 
@@ -61,21 +35,8 @@ namespace gemm {
 
 namespace native = ::du::dumma;
 
-//: Build-time knobs, so the machine can answer "which of these costs what" without a
-//: profiler: each one changes exactly one decision, and the others stay put.
-//:
-//:   DPA4_DENSE_PAD      row padding in floats (0 disables: the conflict hypothesis)
-//:   DPA4_DENSE_APAD     A-stage row padding, default = DPA4_DENSE_PAD.  Any 16 B
-//:                       aligned A stride structurally leaves the 16 fragment rows
-//:                       only 8 distinct bank starts (stride is a multiple of 4
-//:                       floats, so the residue gcd with 32 banks is >= 4); an
-//:                       even non-multiple-of-4 stride (2: stride kt+2) keeps 8 B
-//:                       rows and spreads 16 distinct starts, at the price of the
-//:                       8 B (float2-pair) staging write
-//:   DPA4_DENSE_KT       k values staged per buffer, default 16 (a multiple of 8)
-//:   DPA4_DENSE_WAVES    runtime env: 8 (default) or 2 warps per block; 2 hands each
-//:                       wave four times the accumulators (a 64x64 output block per
-//:                       wave), halving the LDS fragment loads per mma
+//: Build-time knobs: PAD/APAD row padding in floats (APAD=2 is the 8 B
+//: bank-spread experiment), KT k values per stage (multiple of 8).
 #ifndef DPA4_DENSE_PAD
 #define DPA4_DENSE_PAD 4
 #endif
@@ -97,8 +58,7 @@ using BFragment = ::du::dumma::DUFragment<::du::dumma::matrix_b, 16, 16, kKT, fl
 using Accumulator =
     ::du::dumma::DUFragment<::du::dumma::accumulator, 16, 16, kKT, float>;
 
-//: The DUMMA calls the kernel makes -- the same four thin wrappers as
-//: `include/ops/dumma.h`, inlined here so this directory stands alone.
+//: DUMMA wrappers, so this directory stands alone.
 template <typename Fragment, typename T>
 __device__ inline void fill_fragment(Fragment& dst, const T& value) {
     native::du_fill_fragment(dst, value);
@@ -123,12 +83,9 @@ __device__ inline void store_matrix(T* dst, const Fragment& src, unsigned ld,
     native::du_store_matrix_sync(dst, src, ld, layout);
 }
 
-//: What a launch reads and writes: plain row-major HBM views.  All index
-//: arithmetic is int32: every DPA4 dense shape's linear extent is far below
-//: 2^31 (the largest is 55.3M elements), and 64-bit VALU address math was
-//: the top suspect behind the measured 63% ALU load -- the hipprof gap
-//: table's third row.  The torch entry point refuses anything that would
-//: overflow, so the narrowing cannot be silent.
+// Row-major HBM views; int32 indexing (every DPA4 dense shape is < 2^31
+// elements, and 64-bit address math was the measured ALU hot spot).  The
+// entry point refuses anything that would overflow.
 struct DenseGemm {
     const float* a;
     int a_stride;  // (m, k), row stride
@@ -141,73 +98,60 @@ struct DenseGemm {
     int m, n, k;
 };
 
-//: Everything about one tile size, derived from (MT, NT, wave count) in one place.
-//:
-//: Padding rather than swizzling: `du_load_matrix_sync(fragment&, const float* p,
-//: unsigned ldm)` carries no layout except a leading dimension, so the tile it consumes
-//: must be plain row-major.  Padding only changes the stride, which the loader
-//: understands, so it cannot be silently wrong.
-template <int MT, int NT, int KK = 8, int WAVES = 8, int COL_GROUPS = 1>
+// du_load_matrix_sync only understands a leading dimension, so the staged tile
+// is plain row-major and the rows are padded (never swizzled).
+template <int BlockM, int BlockN, int BlockK, int Stages, int Waves, int ColGroups>
 struct Tile {
-    //: -- CU tile: the block's output footprint and its k-stage depth --
-    static constexpr int mt = MT;
-    static constexpr int nt = NT;
-    static constexpr int kt = KK;          //: k values staged per buffer
-    static constexpr int steps = KK / kKT; //: k8 fragments per stage
+    static constexpr int block_m = BlockM;
+    static constexpr int block_n = BlockN;
+    static constexpr int block_k = BlockK;
+    static constexpr int stages = Stages;
+    static constexpr int steps = BlockK / kKT;  // k8 fragments per stage
+    static_assert(stages == 2, "the pipeline is written for two buffers");
 
-    //: -- thread tile: how the block's waves tile the CU block --
-    static constexpr int waves = WAVES;    //: warps per block (hardware wave64)
-    static constexpr int threads = WAVES * kWaveSize;
-    static constexpr int col_groups = COL_GROUPS; //: waves across the tile width
-    static constexpr int cpw = NT / COL_GROUPS;   //: columns per wave
-    static constexpr int row_groups = WAVES / COL_GROUPS;
-    static constexpr int rows_per_wave = MT / row_groups;
+    static constexpr int waves = Waves;
+    static constexpr int threads = Waves * kWaveSize;
+    static constexpr int col_groups = ColGroups;
+    static constexpr int cpw = BlockN / ColGroups;
+    static constexpr int row_groups = Waves / ColGroups;
+    static constexpr int rows_per_wave = BlockM / row_groups;
     static constexpr int row_halves = rows_per_wave / 16;
-    static constexpr int groups = cpw / 16;        //: B fragments per wave
-    static constexpr int fragments = row_halves * groups;  //: accumulators per wave
+    static constexpr int groups = cpw / 16;
+    static constexpr int fragments = row_halves * groups;
 
-    //: -- SMEM stages: two buffers per operand; an A row is k values, a B row
-    //: is output columns, each row padded --
-    static constexpr int stride_a = kt + kAPad;
-    static constexpr int stride_b = NT + kPad;
+    // What one lane owns: a thread_m x thread_n span of the block,
+    // fragments * 4 accumulated outputs, block_k k-values per stage.
+    static constexpr int thread_m = row_halves * 16;
+    static constexpr int thread_n = groups * 16;
+    static constexpr int thread_k = block_k;
 
-    static constexpr int stage_a = MT * stride_a;
-    static constexpr int stage_b = kt * stride_b;
-    //: The epilogue strip is 16 rows x NT; it borrows the dead A stage buffer
-    //: when that stage is large enough (128-row stages), and gets a dedicated
-    //: float4 array otherwise (the 128x128 tile's stage is only 16 rows deep).
-    static constexpr int strip = 16 * NT;
+    static constexpr int stride_a = block_k + kAPad;
+    static constexpr int stride_b = BlockN + kPad;
+    static constexpr int stage_a = BlockM * stride_a;
+    static constexpr int stage_b = block_k * stride_b;
+    static constexpr int strip = 16 * BlockN;
     static constexpr bool strip_reuses_a = stage_a >= strip;
 
-    //: Staging is float4: register counts are in float4 units.
-    static constexpr int slots_a = MT * kt;
-    static constexpr int slots_b = kt * NT;
+    static constexpr int slots_a = BlockM * block_k;
+    static constexpr int slots_b = block_k * BlockN;
     static constexpr int vecs_a = slots_a / 4;
     static constexpr int vecs_b = slots_b / 4;
     static constexpr int regs4_a = (vecs_a + threads - 1) / threads;
     static constexpr int regs4_b = (vecs_b + threads - 1) / threads;
+    static constexpr int lds_bytes = (stages * stage_a + stages * stage_b) * 4;
 
-    static constexpr int lds_bytes = (2 * stage_a + 2 * stage_b) * 4;
-
-    static_assert(WAVES % COL_GROUPS == 0, "the wave grid must tile the width");
-    static_assert(row_groups * rows_per_wave == MT, "the waves must cover the tile rows");
-    static_assert(rows_per_wave % 16 == 0, "a wave owns whole 16-row fragments");
-    static_assert(cpw % 16 == 0, "a wave owns whole 16-wide column groups");
-    static_assert(NT % 16 == 0, "the tile width must be whole 16-wide groups");
-    static_assert(stride_a * 4 % 8 == 0,
-                  "an A row must stay 8 B aligned for the fragment loader");
-    static_assert(stride_b * 4 % 16 == 0,
-                  "a padded B row must stay 16 B aligned for the fragment loader");
-    static_assert(kt % kKT == 0, "the k stage must be whole k8 fragments");
-    static_assert(stage_b == kt * stride_b, "B rows are k values");
-    static_assert(slots_a == MT * kt, "A stage is MT rows of kt columns");
-    static_assert(slots_b == kt * NT, "B stage is kt rows of NT columns");
-    static_assert(slots_a % 4 == 0 && slots_b % 4 == 0,
-                  "a stage must be a whole number of float4");
-    static_assert(stage_a % 4 == 0 && stage_b % 4 == 0,
-                  "a stage must fill the float4 buffer evenly");
-    static_assert(regs4_a * threads >= vecs_a, "the register split must cover the stage");
-    static_assert(regs4_b * threads >= vecs_b, "the register split must cover the stage");
+    static_assert(Waves % ColGroups == 0, "the wave grid must tile the width");
+    static_assert(row_groups * rows_per_wave == BlockM, "waves must cover the rows");
+    static_assert(rows_per_wave % 16 == 0 && cpw % 16 == 0 && BlockN % 16 == 0,
+                  "waves own whole 16x16 fragments");
+    static_assert(stride_a * 4 % 8 == 0, "A rows stay 8 B aligned for the loader");
+    static_assert(stride_b * 4 % 16 == 0, "B rows stay 16 B aligned for the loader");
+    static_assert(block_k % kKT == 0, "the k stage must be whole k8 fragments");
+    static_assert(slots_a % 4 == 0 && slots_b % 4 == 0 &&
+                  stage_a % 4 == 0 && stage_b % 4 == 0,
+                  "stages must fill the float4 buffers evenly");
+    static_assert(regs4_a * threads >= vecs_a && regs4_b * threads >= vecs_b,
+                  "the register split must cover the stages");
 };
 
 //: The per-element reuse ledger this tiling is judged by: the A stage is read
@@ -273,9 +217,9 @@ __device__ __forceinline__ void stage_block(bool store, const DenseGemm& g, int 
             }
         }
     };
-    walk(G::mt, G::kt, G::stride_a, a_stage, g.a, g.a_stride, m0, k0, g.m, g.k, a_aligned,
+    walk(G::block_m, G::block_k, G::stride_a, a_stage, g.a, g.a_stride, m0, k0, g.m, g.k, a_aligned,
          regs_a);
-    walk(G::kt, G::nt, G::stride_b, b_stage, g.b, g.b_stride, k0, n0, g.k, g.n, b_aligned,
+    walk(G::block_k, G::block_n, G::stride_b, b_stage, g.b, g.b_stride, k0, n0, g.k, g.n, b_aligned,
          regs_b);
 }
 
@@ -285,7 +229,7 @@ template <class G>
 __device__ __forceinline__ void write_chunk(const DenseGemm& g, const float* stage,
                                             int m0, int col0) {
     // One owning wave's strip: 16 rows x G::cpw columns.  The owner stores its
-    // fragments with row stride G::nt, so the read side matches that layout.
+    // fragments with row stride G::block_n, so the read side matches that layout.
     for (int slot = static_cast<int>(threadIdx.x); slot < 16 * G::cpw;
          slot += G::threads) {
         const int row = slot / G::cpw;
@@ -294,42 +238,26 @@ __device__ __forceinline__ void write_chunk(const DenseGemm& g, const float* sta
         const int absolute_col = col0 + col;
         if (absolute_row < g.m && absolute_col < g.n)
             g.d[absolute_row * g.d_stride + absolute_col] =
-                stage[row * G::nt + col];
+                stage[row * G::block_n + col];
     }
 }
 
-//: The whole kernel body, parameterised by the tile.
-//:
-//: `__device__`, not `__global__`: a templated *kernel* is registered under a mangled
-//: name the runtime failed to resolve at launch, while a plain kernel is registered the
-//: way the non-template version always was.  The instantiation is the wrapper below.
+// __device__ (not a templated __global__: the runtime failed to resolve the
+// mangled name); the plain wrappers below instantiate it.
 template <class G>
-__device__ __forceinline__ void dense_body(const DenseGemm& g) {
-    //: -- the k-stage pipeline: two SMEM buffers per operand, one barrier per
-    //: staged block.  The rotation, one pair of staged blocks at a time:
-    //:
-    //:   global --(float4 regs, one block ahead)--> SMEM stage 0/1
-    //:   SMEM stage 0/1 --(fragment set 0/1, preloaded a block early)--> mma burst
-    //:
-    //: Entering pair p: set 0 holds block 2p's fragments, buffer 0 stages it,
-    //: and the staging registers already hold block 2p+1's global reads.  The
-    //: single barrier per iteration orders both the SMEM handoff and the
-    //: fragment preloads; the mma burst of block k stalls behind the in-flight
-    //: mfma of the previous burst instead of fronting its own loads.
+__device__ __forceinline__ void gemm(const DenseGemm& g) {
+    // k stages: two buffers per operand, one barrier per staged block.
+    // global -> regs (one block ahead) -> SMEM -> the other fragment set.
     __shared__ float4 stage_a_buffer[2][G::stage_a / 4];
     __shared__ float4 stage_b_buffer[2][G::stage_b / 4];
     __shared__ float4 strip_buffer[G::strip_reuses_a ? 1 : G::strip / 4];
 
     const int wave = static_cast<int>(threadIdx.x / kWaveSize);
-    // The wave grid tiles the block tile in two dimensions: row_groups down,
-    // col_groups across.  A wave's fragment set then covers rows_per_wave rows
-    // and cpw columns, and every offset below composes from (rg, cg, half,
-    // group, step).
     const int rg = wave / G::col_groups;
     const int cg = wave % G::col_groups;
     const int wave_col0 = cg * G::cpw;
-    const int m0 = blockIdx.y * G::mt;
-    const int n0 = blockIdx.x * G::nt;
+    const int m0 = blockIdx.y * G::block_m;
+    const int n0 = blockIdx.x * G::block_n;
     const int k_total = g.k;
     const int wave_row0 = m0 + rg * G::rows_per_wave;
     //: A wave whose 16 rows all sit past `m` produces nothing: it skips the c load and
@@ -338,7 +266,7 @@ __device__ __forceinline__ void dense_body(const DenseGemm& g) {
     //: The whole tile inside the matrix bounds with a 16 B-aligned result stride: the
     //: result store goes straight from the accumulator to HBM.  An edge or misaligned
     //: tile stores through the bounds-checked strip instead.
-    const bool direct = (m0 + G::mt <= g.m) && (n0 + G::nt <= g.n) &&
+    const bool direct = (m0 + G::block_m <= g.m) && (n0 + G::block_n <= g.n) &&
                         (g.d_stride % 4 == 0);
     //: float4 staging needs a 16 B-aligned row stride; an odd stride falls back to scalar.
     const bool a_aligned = g.a_stride % 4 == 0;
@@ -411,7 +339,7 @@ __device__ __forceinline__ void dense_body(const DenseGemm& g) {
     // literal: a runtime set index makes the fragment arrays dynamically indexed,
     // which lands them in scratch memory (the second DCU build ran at 0.13x
     // because of exactly that).
-    const int n_blocks = static_cast<int>((k_total + G::kt - 1) / G::kt);
+    const int n_blocks = static_cast<int>((k_total + G::block_k - 1) / G::block_k);
     const int n_pairs = n_blocks / 2;
 
     // Prefetch block 1's global reads: the first pair body stages it into
@@ -419,17 +347,17 @@ __device__ __forceinline__ void dense_body(const DenseGemm& g) {
     // staged block 2p, buffer 0 stages it, and regs_a/regs_b hold block 2p+1's
     // global reads.
     if (n_blocks > 1) {
-        stage_block<G>(false, g, m0, n0, G::kt, nullptr, nullptr, regs_a, regs_b,
+        stage_block<G>(false, g, m0, n0, G::block_k, nullptr, nullptr, regs_a, regs_b,
                        a_aligned, b_aligned);
     }
 
     for (int pair = 0; pair < n_pairs; ++pair) {
-        const int k0 = pair * (2 * G::kt);
-        const int k1 = k0 + G::kt;
-        const int k2 = k1 + G::kt;
+        const int k0 = pair * (2 * G::block_k);
+        const int k1 = k0 + G::block_k;
+        const int k2 = k1 + G::block_k;
         const bool has1 = k1 < k_total;
         const bool has2 = k2 < k_total;
-        const bool has3 = k2 + G::kt < k_total;
+        const bool has3 = k2 + G::block_k < k_total;
 
         // Burst of block 2p, on the set that entered the pair.
         if (wave_live) {
@@ -533,7 +461,7 @@ __device__ __forceinline__ void dense_body(const DenseGemm& g) {
 
         if (has3) {
             // block 2p+3's global reads, for the next pair's stage into buffer 1
-            stage_block<G>(false, g, m0, n0, k2 + G::kt, nullptr, nullptr,
+            stage_block<G>(false, g, m0, n0, k2 + G::block_k, nullptr, nullptr,
                            regs_a, regs_b, a_aligned, b_aligned);
         }
     }
@@ -586,7 +514,7 @@ __device__ __forceinline__ void dense_body(const DenseGemm& g) {
                 for (int group = 0; group < G::groups; ++group)
                     store_matrix(strip + wave_col0 + group * 16,
                                  c_frag[half * G::groups + group],
-                                 static_cast<unsigned>(G::nt), native::mem_row_major);
+                                 static_cast<unsigned>(G::block_n), native::mem_row_major);
             }
             __syncthreads();
             write_chunk<G>(g, strip, m0 + piece * 16,
@@ -602,73 +530,46 @@ __device__ __forceinline__ void dense_body(const DenseGemm& g) {
 //: CUTLASS-default-shaped 128x128 tile (8 warps in a 4x2 grid, each wave 32
 //: rows x 64 cols, KT=8 so the shallow stage holds two blocks per CU -- stage
 //: arithmetic intensity 32.8 flop/B against 21.3 for the 128x64 tile).
-//: The compiled configuration registry.  One row per instantiation -- the CU
-//: tile, the thread-tile grid, what one wave owns, the fragment load ratio
-//: (synchronous LDS fragment loads per mma), and the SMEM both stage pairs
-//: occupy.  All five compile; the launch picks the first registry row whose
-//: rule accepts the shape.
-//:
-//:   kernel                  CU tile   wave grid   wave tile   ratio   SMEM
-//:   dense_kernel_128x64_w8   128x64    8x1 strip   16x64       1.25    28.5 KB
-//:   dense_kernel_128x64_w8g2 128x64    2x2 grid    32x32       1.00    28.5 KB
-//:   dense_kernel_128x64_w4   128x64    4x1 strip   32x64       0.75    28.5 KB
-//:   dense_kernel_128x64_w2   128x64    2x1 strip   64x64       0.375   28.5 KB
-//:   dense_kernel_128x128_w8  128x128   4x2 grid    32x64       0.75    28.7 KB
-//:
-//: The aliases live at namespace scope because `__launch_bounds__` and
-//: `hipLaunchKernelGGL` split their arguments on commas -- a `Tile<...>`
-//: template argument written inline would break parsing.
-using CfgW8 = Tile<128, 64, DPA4_DENSE_KT, 8>;
-using CfgW8G2 = Tile<128, 64, DPA4_DENSE_KT, 8, 2>;  //: the Triton champion's
-                                                     //: topology on this block
-using CfgW4 = Tile<128, 64, DPA4_DENSE_KT, 4>;
-using CfgW2 = Tile<128, 64, DPA4_DENSE_KT, 2>;
-using Cfg128 = Tile<128, 128, 8, 8, 2>;
+// Compiled configurations.  Columns: block_m, block_n, block_k, stages,
+// waves, col_groups.  The launch picks the first registry row whose rule
+// accepts the shape.
+using CfgW8   = Tile</*block_m=*/128, /*block_n=*/64,  /*block_k=*/DPA4_DENSE_KT, /*stages=*/2, /*waves=*/8, /*col_groups=*/1>;
+using CfgW8G2 = Tile</*block_m=*/128, /*block_n=*/64,  /*block_k=*/DPA4_DENSE_KT, /*stages=*/2, /*waves=*/8, /*col_groups=*/2>;
+using CfgW4   = Tile</*block_m=*/128, /*block_n=*/64,  /*block_k=*/DPA4_DENSE_KT, /*stages=*/2, /*waves=*/4, /*col_groups=*/1>;
+using CfgW2   = Tile</*block_m=*/128, /*block_n=*/64,  /*block_k=*/DPA4_DENSE_KT, /*stages=*/2, /*waves=*/2, /*col_groups=*/1>;
+using Cfg128  = Tile</*block_m=*/128, /*block_n=*/128, /*block_k=*/8,             /*stages=*/2, /*waves=*/8, /*col_groups=*/2>;
 
 __global__ void __launch_bounds__(CfgW8::threads)
 dense_kernel_128x64_w8(const DenseGemm g) {
-    dense_body<CfgW8>(g);
+    gemm<CfgW8>(g);
 }
 
 __global__ void __launch_bounds__(CfgW8G2::threads)
 dense_kernel_128x64_w8g2(const DenseGemm g) {
-    dense_body<CfgW8G2>(g);
+    gemm<CfgW8G2>(g);
 }
 
 __global__ void __launch_bounds__(CfgW4::threads)
 dense_kernel_128x64_w4(const DenseGemm g) {
-    dense_body<CfgW4>(g);
+    gemm<CfgW4>(g);
 }
 
 __global__ void __launch_bounds__(CfgW2::threads)
 dense_kernel_128x64_w2(const DenseGemm g) {
-    dense_body<CfgW2>(g);
+    gemm<CfgW2>(g);
 }
 
 __global__ void __launch_bounds__(Cfg128::threads)
 dense_kernel_128x128_w8(const DenseGemm g) {
-    dense_body<Cfg128>(g);
+    gemm<Cfg128>(g);
 }
 
-//: Shape dispatch, calibrated on the preset matrices of both cards (gemm.md §2).
-//: The axes that matter and what they measured:
-//:
-//:   K depth      deep K (>= 384) amortises the load chain over a long k loop,
-//:                so occupancy repays the extra waves: 8 waves (16/CU), ratio
-//:                1.25 -- slot-rows-384 0.491 vs 0.464 (gfx928).  Shallow K pays
-//:                the load chain once per staged block: 4 waves, ratio 0.75 --
-//:                K=192 0.435 vs 0.361, K=64 0.275 vs 0.148 (gfx928).
-//:   tile         the 128x128 tile never beat 128x64 on the model shapes (they
-//:                are compute-bound; its stage-AI win pays only on HBM-bound
-//:                shapes) -- env override only.
-//:   grid         the 2x2 grid measured +4.5% on gfx928 (0.463 -> 0.484, same
-//:                tier); default off pending the gfx936 A/B.
-//:   gfx936 note  the wave rule is gfx928-calibrated; the gfx936 A/B battery
-//:                is the pending check.
-//:
-//: No runtime knobs: launch reads nothing but the shape.  The A/B levers that
-//: used to be environment variables are compile-time defaults now -- pass
-//: -DDPA4_DENSE_GRID2=1 / -DDPA4_DENSE_TILE128=1 to build the other default.
+// Shape dispatch, calibrated on the preset matrices (gemm.md 2): deep K
+// (>= 384) keeps 8 waves -- occupancy repays them over the long k loop;
+// shallow K prefers 4 waves at the halved load ratio.  128x128 never beat
+// 128x64 on the model shapes; the 2x2 grid measured +4.5% on gfx928 and
+// stays -D-gated pending the gfx936 A/B.  No runtime knobs: the A/B levers
+// are build-time -D switches.
 #ifndef DPA4_DENSE_GRID2
 #define DPA4_DENSE_GRID2 0
 #endif
@@ -679,18 +580,16 @@ dense_kernel_128x128_w8(const DenseGemm g) {
 #define DPA4_DENSE_W2 0
 #endif
 
-//: The launch's only decision is WHICH configuration row accepts the shape;
-//: every parameter rides the row's type.  Each row pairs its Tile with the
-//: kernel that runs it and an acceptance rule -- a compile-time predicate over
-//: K.  The registry's order is priority: the first accepting row launches.
+// One configuration row: Tile + kernel + an acceptance rule over K.  Registry
+// order is priority.
 template <class TileT, void (*KernelFn)(const DenseGemm), class Rule>
 struct Config {
     using tile = TileT;
     static constexpr bool accepts(int k) { return Rule::test(k); }
 };
 
-//: Acceptance rules.  The K-depth split carries the preset calibration (see
-//: the table above); the flagged rules are the A/B levers (-D at build time).
+// The K-depth split carries the preset calibration; the flagged rules are the
+// A/B levers (-D at build time).
 struct RuleDeepK {
     static constexpr bool test(int k) { return k >= 384; }
 };
@@ -709,14 +608,13 @@ struct RuleGrid2 {
     }
 };
 
-//: One launch per accepting row: the grid arithmetic reads the row's Tile
-//: constants, the debug print reports them, and the kernel is the row's.
+// Grid arithmetic, debug print and kernel pointer all come from the row.
 template <class Cfg>
 inline void launch_one(const DenseGemm& g, hipStream_t stream) {
-    constexpr int tile_m = Cfg::tile::mt;
-    constexpr int tile_n = Cfg::tile::nt;
-    const dim3 grid(static_cast<unsigned>((g.n + tile_n - 1) / tile_n),
-                    static_cast<unsigned>((g.m + tile_m - 1) / tile_m));
+    constexpr int block_m = Cfg::tile::block_m;
+    constexpr int block_n = Cfg::tile::block_n;
+    const dim3 grid(static_cast<unsigned>((g.n + block_n - 1) / block_n),
+                    static_cast<unsigned>((g.m + block_m - 1) / block_m));
 #ifdef DEBUG
     {
         hipFuncAttributes attributes{};
@@ -724,10 +622,12 @@ inline void launch_one(const DenseGemm& g, hipStream_t stream) {
                                   reinterpret_cast<const void*>(Cfg::kernel)) ==
             hipSuccess) {
             std::printf(
-                "dense gemm: tile=%dx%dx%d waves=%d grid=%dx2 pad=%d/%d regs=%d "
-                "static_lds=%zu B threads=%d grid=(%u,%u)\n",
-                tile_m, tile_n, Cfg::tile::kt, Cfg::tile::waves,
-                Cfg::tile::col_groups, kAPad, kPad, attributes.numRegs,
+                "dense gemm: block=%dx%dx%d stages=%d thread=%dx%dx%d waves=%d "
+                "grid=%dx2 pad=%d/%d regs=%d lds=%zu B threads=%d grid=(%u,%u)\n",
+                Cfg::tile::block_m, Cfg::tile::block_n, Cfg::tile::block_k,
+                Cfg::tile::stages, Cfg::tile::thread_m, Cfg::tile::thread_n,
+                Cfg::tile::thread_k, Cfg::tile::waves, Cfg::tile::col_groups,
+                kAPad, kPad, attributes.numRegs,
                 static_cast<size_t>(attributes.sharedSizeBytes),
                 Cfg::tile::threads, grid.x, grid.y);
             std::fflush(stdout);
