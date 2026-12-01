@@ -66,6 +66,20 @@ def _check(m: int, n: int, k: int, seed: int = 0, rtol: float = 1e-4) -> None:
     torch.testing.assert_close(c, expected, rtol=rtol, atol=rtol * max(scale, 1.0))
 
 
+def _check_batched(batch: int, m: int, n: int, k: int, seed: int = 0,
+                   rtol: float = 1e-4) -> None:
+    """Batched form: d[b] = a[b] @ b[b] + c[b] through the same entry."""
+    torch.manual_seed(seed)
+    a = torch.randn(batch, m, k, device="cuda")
+    b = torch.randn(batch, k, n, device="cuda")
+    c = torch.zeros(batch, m, n, device="cuda")
+    d = _extension("gemm").gemm(a, b, c, d)
+    torch.cuda.synchronize()
+    expected = torch.baddbmm(c, a, b)
+    scale = float(expected.abs().max())
+    torch.testing.assert_close(d, expected, rtol=rtol, atol=rtol * max(scale, 1.0))
+
+
 @unittest.skipUnless(_AVAILABLE and torch.cuda.is_available(), _SKIP)
 class DenseGemmAccuracyTests(unittest.TestCase):
     def test_tile_filling_shapes_match_rocblas(self) -> None:
@@ -78,6 +92,30 @@ class DenseGemmAccuracyTests(unittest.TestCase):
         for m, n, k in PARTIAL_SHAPES:
             with self.subTest(shape=(m, n, k)):
                 _check(m, n, k, rtol=1e-4)
+
+    def test_batched_gemm_matches_baddbmm(self) -> None:
+        for batch, m, n, k in ((2, 128, 128, 64), (5, 70, 52, 48), (3, 1, 1, 1)):
+            with self.subTest(shape=(batch, m, n, k)):
+                _check_batched(batch, m, n, k)
+
+    def test_batched_shared_operands_and_rejection(self) -> None:
+        # a/c 2-D shared across the batch, b per-batch: one weight book each.
+        torch.manual_seed(3)
+        a = torch.randn(70, 48, device="cuda")
+        b = torch.randn(4, 48, 52, device="cuda")
+        c = torch.randn(70, 52, device="cuda")
+        d = torch.empty(4, 70, 52, device="cuda")
+        d = _extension("gemm").gemm(a, b, c, d)
+        torch.cuda.synchronize()
+        expected = torch.baddbmm(c, a.expand(4, 70, 48), b)
+        scale = float(expected.abs().max())
+        torch.testing.assert_close(d, expected, rtol=1e-4, atol=1e-4 * max(scale, 1.0))
+        # disagreeing batch counts are rejected
+        with self.assertRaises(RuntimeError):
+            _extension("gemm").gemm(torch.randn(2, 8, 8, device="cuda"),
+                                    torch.randn(3, 8, 8, device="cuda"),
+                                    torch.zeros(2, 8, 8, device="cuda"),
+                                    torch.empty(2, 8, 8, device="cuda"))
 
     def test_the_result_does_not_depend_on_the_launch_order(self) -> None:
         m, n, k = 128, 128, 64

@@ -1,6 +1,8 @@
 # dense gemm 调优记录（DCU gfx928）
 
 对象是 `kernels/gemm/gemm.cpp` 的稠密核 `d = a @ b + c`（DUMMA m16n16k8，fp32）。
+a/b/c 各自可为 2-D（全 batch 共享）或 3-D（每 batch 一份），d 按 batch 产出
+(B, M, N)：同一调用在 `blockIdx.z` 的每个平面上各算一个 GEMM。
 本文汇总四轮 DCU 构建的实测、判负结论、存储层次账，以及从实测与 CUTLASS
 参考（`cutlass/examples/05_batched_gemm` 经 `default_gemm_configuration.h` 的默认
 SIMT 配置）推导出的剩余优化点。模型侧的背景与逐元素链在 `optimize_plan.md` 第 9 节。
@@ -8,7 +10,10 @@ SIMT 配置）推导出的剩余优化点。模型侧的背景与逐元素链在
 ## 1. 现状：核结构与旋钮
 
 五级切分：矩阵 → block tile → K stage（SMEM 双缓冲）→ wave tile（寄存器）→
-fragment（DUMMA）。四个实例同时编译，运行时按环境变量选择：
+fragment（DUMMA）。编译期只编一个实例：文件顶部的 `GEMM_TILE` define 把六个
+tile 参数（block_m, block_n, block_k, stages, waves, col_groups）直接写进模板，
+默认 `128, 64, 16, 2, 8, 1`；调 tile = 改 define 重编译，Python 侧
+不再传 tile 参数。历史实测过的 tile 菜单（装载比与 SMEM 数字仍作选型参考）：
 
 | 实例 | tile | KT | 波网格 | 每波累加器 | 装载比 | SMEM |
 | --- | --- | ---: | --- | ---: | ---: | ---: |
@@ -18,11 +23,9 @@ fragment（DUMMA）。四个实例同时编译，运行时按环境变量选择�
 | `128x128_w8` | 128×128 | 8 | 4×2 二维 | 8 | 0.75 | 28.7 KB（含独立 strip） |
 
 - 装载比 = 每条 mma 摊到的同步 LDS fragment 装载次数 = (rh+g)/(rh·g)。
-- 旋钮：`DPA4_DENSE_KT`（编译期，默认 16）、`DPA4_DENSE_APAD`（编译期，A 侧行 padding，
-  默认 = PAD=4）。launch 无运行时旋钮：配置全模板化——注册表按优先级选第一行
-  `accepts(k)` 命中的实例（K≥384 → 8 波 / 浅 K → 4 波；2×2 网格 `-DDPA4_DENSE_GRID2=1`、
-  128×128 tile `-DDPA4_DENSE_TILE128=1`、W2 `-DDPA4_DENSE_W2=1` 编译期切换；
-  debug 打印 `-DDEBUG`）。
+- 旋钮：`GEMM_TILE`（tile 六元组，改完重编译）与文件顶部的 pad 常量
+  （`kPad`/`kAPad`，SMEM 行以 float 计）；debug 打印 `-DDEBUG`。
+  launch 无运行时旋钮，也无多实例分派——同一时刻只有一个 tile 编进二进制。
 - 已落地的结构性改动：`stage_c` 删除（strip 复用 A stage 或独立缓冲）、per-wave
   edge 策略（整段越界的波跳过装载与 mma）、fragment 寄存器双缓冲（配对流水线，
   set 索引为字面量）、128×128 tile 的二维波网格（COL_GROUPS 参数）。
@@ -81,8 +84,8 @@ P1（2×2 网格，`DPA4_DENSE_GRID=2`）首测（12-01，15-TF 档，同轮同�
 loader）；g2 保持默认关闭，待 P2 后一并定去留。
 
 判读：机器整体 ~1.8×；dense 绝对值 1.6–1.7×，跟机器走但增幅略输 rocBLAS。三条动作含义：
-一是主形状 0.456×（构建版本以 `DPA4_DEBUG_GEMM` 的 `pad=` 打印为准，APAD A/B 要背靠背补）；
-二是 w8/w4 分派在新盒需复核一次（env 覆盖即可，不重编）；三是 **3000 行族掉到 0.275×**——
+一是主形状 0.456×（构建版本以 `-DDEBUG` 打印的 `pad=` 为准，APAD A/B 改 `kAPad` 背靠背补）；
+二是 w8/w4 两档在新盒需复核一次（改 `GEMM_TILE` 的第五个实参重编译）；三是 **3000 行族掉到 0.275×**——
 更多 CU 的机器上 144 块的 grid 更吃不饱，§5.2 #3 的 split-K 优先级上调。附带坑：本盒首轮
 hipprof 的内层命令报 `ModuleNotFoundError: dmk`（未装），且旧版 hipprof.py 把陈年 pmc 文件
 当本轮数据打表——两个都已在 §6 修正；本轮贴出的 conf 9.28% 那张表是旧文件产物，弃用。
@@ -136,8 +139,9 @@ preset dpa4 全表（2026-11-30，20 次均值，tile 128×64）：
 | node-mix-576（3000×64×576，K=64） | 4.10 TF | 0.148× | 0.275× | 4 波 |
 
 最优波数随 K 深度分裂：浅 K（每块的装载链占总时间比例大）用装载比 0.75 的 4 波，
-深 K（循环长，占用重新占优）用 16 波/CU 的 8 波。规则已写进 launch：
-`waves = k >= 384 ? 8 : 4`，env 可覆盖。
+深 K（循环长，占用重新占优）用 16 波/CU 的 8 波。规则曾内建于入口
+（`waves = k >= 384 ? 8 : 4`），随 tile 实参的撤回一并移除：waves 现由
+`GEMM_TILE` 固定，换档 = 改 define 重编译。
 
 2026-11-30 二次全表（分派规则生效 + 128×128 tile 首测）：
 
@@ -235,15 +239,15 @@ SIMD 64 KB，4 波/SIMD 在 90 regs 下成立（23 KB ≤ 64 KB）。
 
 | 点 | 机制 | 预期 |
 | --- | --- | --- |
-| A 侧 stride 18（`DPA4_DENSE_APAD=2`，编译期） | 行起点 16 个 bank 全不同（gcd(18,32)=2）vs 现在的 8 个；A 行仍 8B 对齐，du_load 的 b64 装载不破；代价是 A staging 写从 1×float4 变 2×float2 | bank conflict 15.67% 显著回落；比值赢则留、平则弃（精度门 14 项兜底） |
-| 128×128 tile（编译期 `-DDPA4_DENSE_TILE128=1`，KT=8） | stage AI 21.3 → 32.8 flop/B；8 波 4×2 二维网格（CUTLASS 默认 WarpShape 32×64 的直译）；SMEM 28.7 KB → 2 块/CU 不变 | 主形状 0.495× → 0.6 到 0.7×，若利用率持平 |
-| WAVES=4（shape 规则已含：K<384 自动选 4 波） | 装载比 1.25 → 0.75，占用 16 → 8 波/CU | 两端已测，中间点补全曲线 |
+| A 侧 stride 18（`kAPad = 2`，改源码重编译） | 行起点 16 个 bank 全不同（gcd(18,32)=2）vs 现在的 8 个；A 行仍 8B 对齐，du_load 的 b64 装载不破；代价是 A staging 写从 1×float4 变 2×float2 | bank conflict 15.67% 显著回落；比值赢则留、平则弃（精度门 14 项兜底） |
+| 128×128 tile（`GEMM_TILE` 改 128, 128, 8, 2, 8, 2，重编译） | stage AI 21.3 → 32.8 flop/B；8 波 4×2 二维网格（CUTLASS 默认 WarpShape 32×64 的直译）；SMEM 28.7 KB → 2 块/CU 不变 | 主形状 0.495× → 0.6 到 0.7×，若利用率持平 |
+| WAVES=4（`GEMM_TILE` 第五个实参改 4，重编译） | 装载比 1.25 → 0.75，占用 16 → 8 波/CU | 两端已测，中间点补全曲线 |
 
 ### 5.2 未实现，推导出的新点
 
 | # | 点 | 机制 | 前提与代价 |
 | --- | --- | --- | --- |
-| 1 | 形状分派启发式 | launch 内按 (M, N, K) 选 tile 与波形状。K 深度规则已实现（waves = k>=384 ? 8 : 4，preset 数据验证）；tile 维度（128×128 对哪些形状赢）待 128×128 的 preset 数据 | tile 维度待测 |
+| 1 | 形状分派启发式 | launch 内按 (M, N, K) 选 tile 与波形状。K 深度规则实现过（waves = k>=384 ? 8 : 4），随 tile 实参撤回收敛为单一 `GEMM_TILE` define（分派 = 改 define 重编译）；tile 维度（128×128 对哪些形状赢）待 128×128 的 preset 数据 | tile 维度待测 |
 | 2 | epilogue 融合进 slot 段 | 累加器落地前附加逐通道 scale / bias / 残差（CUTLASS epilogue visitor 的思路）：slot GEMM 后的缩放 pass（每块 37 到 74 MB 往返）被吸收 | DPA4 槽位段确认融合形态后做；需要 kernel 加一个 epilogue 参数 |
 | 3 | 3000 行族的 split-K | M=3000、N=384 时 grid 只有 144 块，装不满机器；K=384 分 4 份到 2288 块，用部分和归约（原子加或二阶段）换占用 | 归约的正确性成本；这些调用单次 0.06 到 0.2 ms，收益取决于归因 |
 | 4 | 128×128 tile 的 3-stage SMEM 流水 | KT=8 时 20.7 KB/2 stages，3 stages 31 KB 仍 2 块/CU；全局预取加深一拍 | 只在该 tile 上有意义 |
@@ -283,7 +287,7 @@ K=384 的 split-K（块数已够）。
 | 阶段 | 内容 | 判据 |
 | --- | --- | --- |
 | P0 | gemm_isa `-S` 表：census + du_load 的 ds_read 宽度与 lane 映射解码 | 拿到 vendor 映射（P2 的输入）。工具侧终通：5 个 kernel label 直出；切片改为「kernel 标签之间」——列 0 还有 `; %bb.` 与 `.LBB` 标记，「下一列 0 行」切法会清空全部区间 |
-| P1 | 2×2 网格实例 `dense_kernel_128x64_w8g2`（`DPA4_DENSE_GRID=2`，已落码）：装载比 1.25→1.00，同 fragment/LDS | **已测：+4.5%（0.463→0.484×，同 15-TF 档），regs/LDS 不变**；g2 默认关闭，待 P2 后定去留 |
+| P1 | 2×2 网格（`GEMM_TILE` 的 col_groups 改 2，重编译）：装载比 1.25→1.00，同 fragment/LDS | **已测：+4.5%（0.463→0.484×，同 15-TF 档），regs/LDS 不变**；待 P2 后定去留 |
 | P2 | 路线 A loader：绕过 du_load_matrix_sync，per-lane 写 `frag.x[]` + 自推导 swizzle（staging 写与 fragment 读两侧，编译期开关） | 精度门 14 项；冲突率 → ~0；主形状比值 |
 | P3 | B 侧按需：champion 的 B 不 swizzle（[4,16] 读 4 连续 n 天然无冲突），先核对本核 B 形态再决定 | 仅当 P2 后 B 侧仍见冲突 |
 | P4 | KT=32 / 流水深度复评（champion BK=32 s2），然后 slot 移植（持久化框架的 GEMM 内层） | LDS 预算与占用复核 |
@@ -359,7 +363,7 @@ device-only 编译不再需要 torch 头树；其三，统计表加宽度列—�
 python3 setup.py build_ext --inplace
 python3 tests/run_python_tests.py --dcu -k dense          # 精度门（14 项）
 python3 tools/compare_gemm.py --preset dpa4 --iterations 20   # 模型四形状
-DPA4_DEBUG_GEMM=1 python3 tools/compare_gemm.py --shape 144000x384x384 --iterations 1
+python3 tools/compare_gemm.py --shape 144000x384x384 --iterations 1  # regs/LDS/pad 打印需 -DDEBUG 构建
 ```
 
 目标线：144000×384×384 从 0.495× 起步，0.85 到 0.95× 为现实上限；1.0× 需要

@@ -243,20 +243,15 @@ class BuildLogTests(unittest.TestCase):
                        "aten::bmm"):
             self.assertIn(needle, tool)
 
-    def test_the_dense_kernel_knobs_are_forwarded(self) -> None:
-        # Without a profiler on the host, the way to find what the kernel spends time
-        # on is to rebuild with one decision changed -- so the switches must reach
-        # hipcc, and their defaults must stay in the source.
-        source = (ROOT / "setup.py").read_text()
-        self.assertIn("DENSE_KNOBS", source)
-        self.assertIn('("PAD", os.environ.get("DPA4_DENSE_PAD"))', source)
-        self.assertIn('("KT", os.environ.get("DPA4_DENSE_KT"))', source)
+    def test_the_dense_tile_is_a_source_define(self) -> None:
+        # The tile config is one define in gemm.cpp, fed straight into the launch
+        # templates; the environment knobs that used to reach hipcc are gone.
         dense = (ROOT / "kernels" / "gemm" / "gemm.cpp").read_text()
-        self.assertIn("#ifndef DPA4_DENSE_PAD", dense)
-        self.assertIn("#define DPA4_DENSE_PAD 4", dense)
-        self.assertIn("constexpr int kPad = DPA4_DENSE_PAD", dense)
-        self.assertIn("#ifndef DPA4_DENSE_KT", dense)
-        self.assertIn("#define DPA4_DENSE_KT 16", dense)
+        self.assertIn("#define GEMM_TILE 128, 64, 16, 2, 8, 1", dense)
+        self.assertNotIn("DPA4_DENSE_", dense)
+        source = (ROOT / "setup.py").read_text()
+        self.assertNotIn("DENSE_KNOBS", source)
+        self.assertNotIn("DPA4_DENSE_", source)
 
     def test_the_runner_can_add_the_device_suites(self) -> None:
         # One command for "everything that can run here": the device suites skip

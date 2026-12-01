@@ -17,6 +17,7 @@
 #include "checks.h"
 #include "ops/tensor.h"
 
+#include <algorithm>
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
 #endif
@@ -36,28 +37,18 @@ namespace gemm {
 
 namespace native = ::du::dumma;
 
-//: Build-time knobs: PAD/APAD row padding in floats (APAD=2 is the 8 B
-//: bank-spread experiment), KT k values per stage (multiple of 8).
-#ifndef DPA4_DENSE_PAD
-#define DPA4_DENSE_PAD 4
-#endif
-#ifndef DPA4_DENSE_APAD
-#define DPA4_DENSE_APAD DPA4_DENSE_PAD
-#endif
-#ifndef DPA4_DENSE_KT
-#define DPA4_DENSE_KT 16
-#endif
-constexpr int kPad = DPA4_DENSE_PAD;
-constexpr int kAPad = DPA4_DENSE_APAD;
-constexpr int kKT = 8;      //: m16n16k8: the widest float32 fragment
+constexpr int kPad = 4;      //: SMEM row padding in floats
+constexpr int kAPad = kPad;  //: A side; 2 is the 8 B bank-spread experiment
+constexpr int kKT = 8;       //: m16n16k8: the widest float32 fragment
 constexpr int kWaveSize = 64;
 
-using AFragment = ::du::dumma::DUFragment<::du::dumma::matrix_a, 16, 16, kKT, float,
-                                          ::du::dumma::row_major>;
-using BFragment = ::du::dumma::DUFragment<::du::dumma::matrix_b, 16, 16, kKT, float,
-                                          ::du::dumma::row_major>;
-using Accumulator =
-    ::du::dumma::DUFragment<::du::dumma::accumulator, 16, 16, kKT, float>;
+// The tile config, written straight into the launch templates: block_m,
+// block_n, block_k, stages, waves, col_groups.
+#define GEMM_TILE 128, 64, 16, 2, 8, 1
+
+using AFragment = ::du::dumma::DUFragment<::du::dumma::matrix_a, 16, 16, kKT, float, ::du::dumma::row_major>;
+using BFragment = ::du::dumma::DUFragment<::du::dumma::matrix_b, 16, 16, kKT, float, ::du::dumma::row_major>;
+using Accumulator = ::du::dumma::DUFragment<::du::dumma::accumulator, 16, 16, kKT, float>;
 
 //: DUMMA wrappers, so this directory stands alone.
 template <typename Fragment, typename T>
@@ -97,6 +88,8 @@ struct GemmParams {
     float* d;
     int d_stride;  // (m, n) result
     int m, n, k;
+    int batch;  // grid.z planes of (a, b, c, d)
+    int a_step, b_step, c_step, d_step;  // elements per batch, 0 = shared
 };
 
 // du_load_matrix_sync only understands a leading dimension, so the staged tile
@@ -195,7 +188,7 @@ __device__ __forceinline__ void stage_block(bool store, const GemmParams& g, int
                     reinterpret_cast<float4*>(dst)[row * stride4 + col4] =
                         regs[chunk];
                 } else {
-                    //: An odd-width stride (DPA4_DENSE_APAD=2) keeps only 8 B row
+                    //: An odd-width stride (kAPad = 2) keeps only 8 B row
                     //: alignment, so each staged float4 lands as two 8 B writes.
                     float2* halves = reinterpret_cast<float2*>(
                         dst + row * stride + col4 * kVec);
@@ -526,10 +519,17 @@ __device__ __forceinline__ void gemm(const GemmParams& g) {
     }
 }
 
-// The kernel: gemm's tile parameters folded into one launch.
+// The kernel: gemm's tile parameters folded into one launch; grid.z picks the
+// batch plane and the pointers step into it before the tile body runs.
 template <int BLOCK_M, int BLOCK_N, int BLOCK_K, int STAGES, int WAVES, int ColGroups>
 __global__ void __launch_bounds__(WAVES * kWaveSize) launch(const GemmParams g) {
-    gemm<BLOCK_M, BLOCK_N, BLOCK_K, STAGES, WAVES, ColGroups>(g);
+    const int z = static_cast<int>(blockIdx.z);
+    const GemmParams s{g.a + z * g.a_step, g.a_stride,
+                       g.b + z * g.b_step, g.b_stride,
+                       g.c + z * g.c_step, g.c_stride,
+                       g.d + z * g.d_step, g.d_stride,
+                       g.m, g.n, g.k};
+    gemm<BLOCK_M, BLOCK_N, BLOCK_K, STAGES, WAVES, ColGroups>(s);
 }
 
 // The per-config wrapper: instantiates the launch kernel with the same
@@ -540,7 +540,8 @@ void launch_wrapper(const GemmParams& g, hipStream_t stream) {
 
     static constexpr auto kernel = &launch<BLOCK_M, BLOCK_N, BLOCK_K, STAGES, WAVES, ColGroups>;
     const dim3 grid(static_cast<unsigned>((g.n + G::block_n - 1) / G::block_n),
-                    static_cast<unsigned>((g.m + G::block_m - 1) / G::block_m));
+                    static_cast<unsigned>((g.m + G::block_m - 1) / G::block_m),
+                    static_cast<unsigned>(g.batch));
 #ifdef DEBUG
     {
         hipFuncAttributes attributes{};
@@ -548,13 +549,13 @@ void launch_wrapper(const GemmParams& g, hipStream_t stream) {
             hipSuccess) {
             std::printf(
                 "dense gemm: block=%dx%dx%d stages=%d thread=%dx%dx%d waves=%d "
-                "grid=%dx2 pad=%d/%d regs=%d lds=%zu B threads=%d grid=(%u,%u)\n",
+                "grid=%dx2 pad=%d/%d regs=%d lds=%zu B threads=%d grid=(%u,%u,%u)\n",
                 G::block_m, G::block_n, G::block_k,
                 G::stages, G::thread_m, G::thread_n,
                 G::thread_k, G::waves, G::col_groups,
                 kAPad, kPad, attributes.numRegs,
                 static_cast<size_t>(attributes.sharedSizeBytes),
-                G::threads, grid.x, grid.y);
+                G::threads, grid.x, grid.y, grid.z);
             std::fflush(stdout);
         }
     }
@@ -564,30 +565,51 @@ void launch_wrapper(const GemmParams& g, hipStream_t stream) {
 }  // namespace gemm
 
 #ifndef __HIP_DEVICE_COMPILE__
-Tensor gemm(Tensor a, Tensor b, Tensor c, Tensor d,
-            int64_t block_m = -1, int64_t block_n = -1, int64_t block_k = -1,
-            int64_t stages = -1, int64_t waves = -1, int64_t col_groups = -1) {
+Tensor gemm(Tensor a, Tensor b, Tensor c, Tensor d) {
     f32(a);
     f32(b);
     f32(c);
     f32(d);
-    TORCH_CHECK(a.dim() == 2 && b.dim() == 2, "matrices must be 2-D");
-    TORCH_CHECK(a.size(1) == b.size(0), "expected A (M,K) and B (K,N); got K = ", a.size(1), " and ", b.size(0));
-    const int64_t m = a.size(0);
-    const int64_t n = b.size(1);
-    TORCH_CHECK(m > 0 && n > 0 && a.size(1) > 0, "the dense GEMM operands are not consistent");
-    TORCH_CHECK(c.size(0) == m && c.size(1) == n, "expected C (M,N) to match A and B");
-    TORCH_CHECK(d.size(0) == m && d.size(1) == n, "expected D (M,N) to match A and B");
+    // Batched GEMM: a/b/c may each be 3-D (one plane per batch entry) or 2-D
+    // (shared across the batch); d owns one (M, N) result per batch entry.
+    TORCH_CHECK(a.dim() == 2 || a.dim() == 3, "a must be (M, K) or (B, M, K)");
+    TORCH_CHECK(b.dim() == 2 || b.dim() == 3, "b must be (K, N) or (B, K, N)");
+    TORCH_CHECK(c.dim() == 2 || c.dim() == 3, "c must be (M, N) or (B, M, N)");
+    TORCH_CHECK(d.dim() == 2 || d.dim() == 3, "d must be (M, N) or (B, M, N)");
+    const int64_t batch = std::max({a.dim() == 3 ? a.size(0) : 1LL,
+                                    b.dim() == 3 ? b.size(0) : 1LL,
+                                    c.dim() == 3 ? c.size(0) : 1LL});
+    TORCH_CHECK((a.dim() == 2 || a.size(0) == batch) &&
+                (b.dim() == 2 || b.size(0) == batch) &&
+                (c.dim() == 2 || c.size(0) == batch) &&
+                (d.dim() == 2 ? batch == 1 : d.size(0) == batch),
+                "batched operands must agree on the batch count, and d owns "
+                "one (M, N) result per batch");
+    const int64_t m = a.size(-2);
+    const int64_t k = a.size(-1);
+    const int64_t n = b.size(-1);
+    TORCH_CHECK(m > 0 && n > 0 && k > 0 && batch > 0,
+                "the dense GEMM operands are not consistent");
+    TORCH_CHECK(b.size(-2) == k, "expected A (M,K) and B (K,N); got K = ", k, " and ", b.size(-2));
+    TORCH_CHECK(c.size(-2) == m && c.size(-1) == n, "expected C (M,N) to match A and B");
+    TORCH_CHECK(d.size(-2) == m && d.size(-1) == n, "expected D (M,N) to match A and B");
     same_device(a, {b, c, d});
+
+    // The batch folds into the rows for the staging views: (B*M, K), (B*K, N),
+    // (B*M, N); view() keeps them aliasing the caller's storage.
+    at::Tensor a2 = a.dim() == 3 ? a.view({-1, k}) : a;
+    at::Tensor b2 = b.dim() == 3 ? b.view({-1, n}) : b;
+    at::Tensor c2 = c.dim() == 3 ? c.view({-1, n}) : c;
+    at::Tensor d2 = d.dim() == 3 ? d.view({-1, n}) : d;
 
     ops::tensor::Tensor<const float, 2, ops::tensor::MemorySpace::HBM> ta;
     ops::tensor::Tensor<const float, 2, ops::tensor::MemorySpace::HBM> tb;
     ops::tensor::Tensor<const float, 2, ops::tensor::MemorySpace::HBM> tc;
     ops::tensor::Tensor<float, 2, ops::tensor::MemorySpace::HBM> td;
-    ops::tensor::from_torch(a, ta);
-    ops::tensor::from_torch(b, tb);
-    ops::tensor::from_torch(c, tc);
-    ops::tensor::from_torch(d, td);
+    ops::tensor::from_torch(a2, ta);
+    ops::tensor::from_torch(b2, tb);
+    ops::tensor::from_torch(c2, tc);
+    ops::tensor::from_torch(d2, td);
     // int32 indexing: every DPA4 dense shape is far below 2^31 elements; the
     // guard makes an out-of-range shape fail loudly instead of corrupting.
     constexpr int64_t kIndexLimit = 1LL << 31;
@@ -601,33 +623,17 @@ Tensor gemm(Tensor a, Tensor b, Tensor c, Tensor d,
                             tb.data,  static_cast<int>(tb.layout.strides[0]),
                             tc.data,  static_cast<int>(tc.layout.strides[0]),
                             td.data,  static_cast<int>(td.layout.strides[0]),
-                            static_cast<int>(ta.shape.dims[0]),
-                            static_cast<int>(tb.shape.dims[1]),
-                            static_cast<int>(ta.shape.dims[1])};
+                            static_cast<int>(m),
+                            static_cast<int>(n),
+                            static_cast<int>(k),
+                            static_cast<int>(batch),
+                            a.dim() == 3 ? static_cast<int>(m * k) : 0,
+                            b.dim() == 3 ? static_cast<int>(k * n) : 0,
+                            c.dim() == 3 ? static_cast<int>(m * n) : 0,
+                            d.dim() == 3 ? static_cast<int>(m * n) : 0};
 
     hipStream_t stream = at::cuda::getCurrentCUDAStream();
-    // Every tile parameter comes from Python; -1 means "use the default",
-    // whose waves follow the calibrated K-depth rule (k >= 384 -> 8, else 4).
-    // The given combination is matched against the compiled instantiations.
-    if (block_m < 0) block_m = 128;
-    if (block_n < 0) block_n = 64;
-    if (block_k < 0) block_k = DPA4_DENSE_KT;
-    if (stages < 0) stages = 2;
-    if (waves < 0) waves = g.k >= 384 ? 8 : 4;
-    if (col_groups < 0) col_groups = 1;
-
-    if (block_m == 128 && block_n == 64 && block_k == DPA4_DENSE_KT &&
-        stages == 2 && waves == 8 && col_groups == 1) {
-        gemm::launch_wrapper<128, 64, DPA4_DENSE_KT, 2, 8, 1>(g, stream);
-    } else if (block_m == 128 && block_n == 64 && block_k == DPA4_DENSE_KT &&
-               stages == 2 && waves == 4 && col_groups == 1) {
-        gemm::launch_wrapper<128, 64, DPA4_DENSE_KT, 2, 4, 1>(g, stream);
-    } else {
-        TORCH_CHECK(false, "no compiled dense GEMM config for block=", block_m,
-                    "x", block_n, "x", block_k, " stages=", stages,
-                    " waves=", waves, " col_groups=", col_groups,
-                    "; compiled: 128x64x", DPA4_DENSE_KT, " s2 w8 c1, s2 w4 c1");
-    }
+    gemm::launch_wrapper<GEMM_TILE>(g, stream);
     launch_check();
     return d;
 }
@@ -636,9 +642,6 @@ namespace py = pybind11;
 
 // The Python binding for this kernel; see the module in include/bindings.h.
 void gemm_bind(pybind11::module& m) {
-  m.def("gemm", &gemm, py::arg("a"), py::arg("b"), py::arg("c"), py::arg("d"),
-        py::arg("block_m") = -1, py::arg("block_n") = -1,
-        py::arg("block_k") = -1, py::arg("stages") = -1,
-        py::arg("waves") = -1, py::arg("col_groups") = -1);
+  m.def("gemm", &gemm, py::arg("a"), py::arg("b"), py::arg("c"), py::arg("d"));
 }
 #endif  // __HIP_DEVICE_COMPILE__
