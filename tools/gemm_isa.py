@@ -96,7 +96,30 @@ def find_tool(names: list[str]) -> str | None:
     return None
 
 
-def build_device_object(source: str, out_obj: str, toolchain: dict[str, str]) -> str | None:
+def target_arch() -> str:
+    """The gfx target to compile for, detected dynamically: the first arch
+    in PYTORCH_ROCM_ARCH wins, then rocminfo's first agent (the card the
+    pod actually carries -- pods have moved between gfx928 and gfx936
+    mid-project), then gfx928 as the historical default.  Never hardcoded:
+    the ISA of the wrong arch is worse than no ISA."""
+    env = os.environ.get("PYTORCH_ROCM_ARCH", "")
+    for arch in re.split(r"[,;\s]+", env):
+        if arch.startswith("gfx"):
+            return arch
+    try:
+        listed = subprocess.run(["rocminfo"], capture_output=True, text=True,
+                                timeout=30, check=False).stdout
+        match = (re.search(r"amdgcn-amd-amdhsa--(gfx[0-9a-f]+)", listed)
+                 or re.search(r"\b(gfx[0-9a-f]+)\b", listed))
+        if match:
+            return match.group(1)
+    except Exception:  # noqa: BLE001 - rocminfo missing or slow
+        pass
+    return "gfx928"
+
+
+def build_device_object(source: str, out_obj: str, toolchain: dict[str, str],
+                        arch: str) -> str | None:
     """Compile a device-only object; try hipcc first, then bare clang++.
 
     The kernel sources gate their host-only includes behind
@@ -111,10 +134,10 @@ def build_device_object(source: str, out_obj: str, toolchain: dict[str, str]) ->
     attempts = []
     if toolchain.get("hipcc"):
         attempts.append([toolchain["hipcc"], "--cuda-device-only", "-x", "hip",
-                         "--offload-arch=gfx928", "-c", source, "-o", out_obj] + base)
+                         f"--offload-arch={arch}", "-c", source, "-o", out_obj] + base)
     if toolchain.get("clangpp"):
         attempts.append([toolchain["clangpp"], "--cuda-device-only",
-                         "--cuda-gpu-arch=gfx928", "-x", "hip", "-c", source,
+                         f"--cuda-gpu-arch={arch}", "-x", "hip", "-c", source,
                          "-o", out_obj, "-D__HIP_PLATFORM_AMD__"] + base)
 
     for command in attempts:
@@ -171,7 +194,8 @@ def unbundle_one(bundler: str, artifact: str, workdir: str, targets: str,
     return None
 
 
-def build_device_asm(source: str, out_asm: str, toolchain: dict[str, str]) -> str | None:
+def build_device_asm(source: str, out_asm: str, toolchain: dict[str, str],
+                     arch: str) -> str | None:
     """Compile straight to amdgcn assembly text (-S).
 
     The .s text carries the kernel labels and instructions verbatim, so this
@@ -185,10 +209,10 @@ def build_device_asm(source: str, out_asm: str, toolchain: dict[str, str]) -> st
     attempts = []
     if toolchain.get("hipcc"):
         attempts.append([toolchain["hipcc"], "--cuda-device-only", "-x", "hip",
-                         "--offload-arch=gfx928", "-S", source, "-o", out_asm] + base)
+                         f"--offload-arch={arch}", "-S", source, "-o", out_asm] + base)
     if toolchain.get("clangpp"):
         attempts.append([toolchain["clangpp"], "--cuda-device-only", "-S",
-                         "--cuda-gpu-arch=gfx928", "-x", "hip", source,
+                         f"--cuda-gpu-arch={arch}", "-x", "hip", source,
                          "-o", out_asm, "-D__HIP_PLATFORM_AMD__"] + base)
 
     for command in attempts:
@@ -234,15 +258,16 @@ def asm_symbol_spans(text: str, symbols: list[str]) -> list[tuple[str, str]]:
 
 def unbundle_artifact(toolchain: dict[str, str], workdir: str,
                       artifacts: list[str] | None = None,
-                      source: str | None = None) -> str | None:
-    """Extract a gfx928 device object out of an existing build artifact.
+                      source: str | None = None,
+                      arch: str = "gfx928") -> str | None:
+    """Extract a gfx device object out of an existing build artifact.
 
     Preferred over a fresh compile: it analyses exactly what the last
     build produced, and it is fast.  The -targets string comes from the
     artifact's own header (bundle_ids); the two literal guesses only run
-    when the header scan found nothing.  With `source` given, an artifact
-    that predates it draws a warning: that disassembly is of the old
-    code."""
+    when the header scan found nothing, and they follow `arch`.  With
+    `source` given, an artifact that predates it draws a warning: that
+    disassembly is of the old code."""
     bundler = toolchain.get("bundler")
     if not bundler:
         return None
@@ -253,7 +278,7 @@ def unbundle_artifact(toolchain: dict[str, str], workdir: str,
     print(f"  unbundler trying {len(artifacts)} artifact(s): "
           f"{', '.join(os.path.basename(a) for a in artifacts) or 'none found'}",
           flush=True)
-    guesses = ("hipv4-amdgcn-amd-amdhsa--gfx928", "hip-amdgcn-amd-amdhsa--gfx928")
+    guesses = (f"hipv4-amdgcn-amd-amdhsa--{arch}", f"hip-amdgcn-amd-amdhsa--{arch}")
     for artifact in artifacts:
         ids = [i for i in bundle_ids(artifact) if "gfx" in i]
         tries = ids + [g for g in guesses if g not in ids]
@@ -315,6 +340,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     source = SOURCES[args.source]
+    arch = target_arch()
     toolchain = {
         "hipcc": find_tool(["hipcc"]),
         "clangpp": find_tool(["clang++"]),
@@ -325,6 +351,8 @@ def main(argv: list[str] | None = None) -> int:
     print("toolchain:")
     for name, path in toolchain.items():
         print(f"  {name:10s} {path or 'not found'}")
+    print(f"  {'arch':10s} {arch} "
+          f"({'PYTORCH_ROCM_ARCH' if os.environ.get('PYTORCH_ROCM_ARCH') else 'detected'})")
 
     if not toolchain["objdump"]:
         print("no llvm-objdump found; install/copy one from the DTK llvm dir")
@@ -339,7 +367,7 @@ def main(argv: list[str] | None = None) -> int:
         # unbundling -- this is the route that works on a box whose GNU
         # binutils cannot read amdgcn ELF objects.
         asm_path = os.path.join(workdir, "device.s")
-        asm_compiler = build_device_asm(source, asm_path, toolchain)
+        asm_compiler = build_device_asm(source, asm_path, toolchain, arch)
         if asm_compiler:
             text = open(asm_path, errors="replace").read()
             symbols = asm_symbols(text)
@@ -351,11 +379,11 @@ def main(argv: list[str] | None = None) -> int:
         if not symbols:
             # Route 2: object route -- unbundle a built artifact or compile
             # -c, then disassemble with llvm-objdump.
-            dev_obj = unbundle_artifact(toolchain, workdir, source=source)
+            dev_obj = unbundle_artifact(toolchain, workdir, source=source, arch=arch)
             via = "clang-offload-bundler"
             if dev_obj is None:
                 candidate = os.path.join(workdir, "device.o")
-                compiler = build_device_object(source, candidate, toolchain)
+                compiler = build_device_object(source, candidate, toolchain, arch)
                 if compiler is None:
                     print("device-only compilation failed on every strategy")
                     return 2
@@ -363,7 +391,8 @@ def main(argv: list[str] | None = None) -> int:
                 #: A device-only compile can itself come out as a bundle; unwrap
                 #: that with the same ID discovery before disassembling.
                 dev_obj = unbundle_artifact(toolchain, workdir,
-                                            artifacts=[candidate]) or candidate
+                                            artifacts=[candidate],
+                                            arch=arch) or candidate
             print(f"device object: {dev_obj} (via {os.path.basename(via)})")
             if "llvm" not in toolchain["objdump"]:
                 print("note: only the system GNU objdump was found; it cannot "

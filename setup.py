@@ -34,12 +34,49 @@ BUILD = ROOT / "build"
 # anything else, so a build for another target cannot contain the DUMMA path.
 DUMMA_ARCHES = ("gfx926", "gfx928", "gfx936", "gfx938")
 
-#: Where this builds *for*.  gfx928 is the deployment card, so it is the default
-#: even when the machine running the build has an older one -- cross-compiling for
-#: the target is the normal case here.  An explicit `PYTORCH_ROCM_ARCH` wins.
+def _arch_from_rocminfo(text: str) -> str:
+    """The first agent arch in `rocminfo` output, or "" when there is none."""
+    match = re.search(r"amdgcn-amd-amdhsa--(gfx[0-9a-f]+)", text)
+    if match is None:
+        match = re.search(r"\b(gfx[0-9a-f]+)\b", text)
+    return match.group(1) if match else ""
+
+
+def _device_arch() -> str:
+    """The arch of the card in this machine, or "" when it cannot be determined.
+
+    torch is asked first, but its `gcnArchName` has been observed to report an arch
+    this build was made for rather than the agent present -- which is how a gfx928
+    host came to be treated as gfx906.  `rocminfo` describes the actual agents, so
+    it is the fallback and the arbiter when the two disagree.
+    """
+    try:
+        reported = torch.cuda.get_device_properties(0).gcnArchName.split(":")[0]
+        reported = reported.strip()
+    except Exception:  # noqa: BLE001 - no device visible through torch
+        reported = ""
+    try:
+        listed = _arch_from_rocminfo(
+            subprocess.run(["rocminfo"], capture_output=True, text=True,
+                           timeout=30, check=False).stdout
+        )
+    except Exception:  # noqa: BLE001 - rocminfo missing or slow
+        listed = ""
+    if reported and listed and reported != listed:
+        print(f"note: torch reports {reported}, rocminfo reports {listed}; "
+              f"using {listed}.")
+    return listed or reported
+
+
+#: Where this builds *for*.  The card in the machine wins when
+#: `PYTORCH_ROCM_ARCH` is unset -- pods have moved between gfx928 and gfx936
+#: mid-project, and a build that follows the card is one less silent mismatch.
+#: `DEFAULT_ARCH` is only the last resort when no card can be detected
+#: (headless cross-compile); an explicit `PYTORCH_ROCM_ARCH` always wins.
 DEFAULT_ARCH = "gfx928"
 EXPLICIT_ARCH = bool(os.environ.get("PYTORCH_ROCM_ARCH"))
-ARCH = os.environ.get("PYTORCH_ROCM_ARCH") or DEFAULT_ARCH
+_DEVICE = _device_arch()
+ARCH = os.environ.get("PYTORCH_ROCM_ARCH") or _DEVICE or DEFAULT_ARCH
 os.environ["PYTORCH_ROCM_ARCH"] = ARCH
 TARGETS = [a for a in re.split(r"[,;\s]+", ARCH) if a]
 
@@ -194,13 +231,11 @@ def _device_arch() -> str:
     return listed or reported
 
 
-_DEVICE = _device_arch()
-
 if __name__ == "__main__":
-    print(f"arch: building for {ARCH}"
-          + (" (from PYTORCH_ROCM_ARCH)" if EXPLICIT_ARCH
-             else f" (default {DEFAULT_ARCH})")
-          + (f"; this device is {_DEVICE}" if _DEVICE else "")
+    provenance = ("from PYTORCH_ROCM_ARCH" if EXPLICIT_ARCH
+                  else f"from the detected card ({_DEVICE})" if _DEVICE
+                  else f"default ({DEFAULT_ARCH}), no card detected")
+    print(f"arch: building for {ARCH} ({provenance})"
           + ("; inner loop: scalar" if BUILD_SCALAR else "; inner loop: DUMMA")
           + (f"; flags: {' '.join(ARCH_FLAGS)}" if ARCH_FLAGS else "")
           + (f"; dense knobs: {' '.join(DENSE_KNOBS)}" if DENSE_KNOBS else ""))
@@ -208,7 +243,7 @@ if _DEVICE and _DEVICE not in TARGETS:
     print(
         f"note: the target ({ARCH}) is not this machine's agent ({_DEVICE}); the "
         "extension will compile for the target and will not run here.  "
-        f"\n      unset PYTORCH_ROCM_ARCH   (uses the default {DEFAULT_ARCH})"
+        "\n      unset PYTORCH_ROCM_ARCH   (builds for the detected card)"
         f"\n      or  PYTORCH_ROCM_ARCH={_DEVICE} for this machine."
     )
 
