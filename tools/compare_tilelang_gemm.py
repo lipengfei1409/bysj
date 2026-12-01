@@ -47,7 +47,10 @@ Notes:
   * `vs rocBLAS` is rocBLAS_ms / tilelang_ms: > 1 means TileLang is faster.
 """
 
-from __future__ import annotations
+# Do not add `from __future__ import annotations` here: TileLang's TVMScript
+# parser resolves the kernel parameter annotations, and a postponed
+# annotation string makes it reject `T.Tensor(...)` with
+# "Forward references must evaluate to types".
 
 import argparse
 import json
