@@ -295,7 +295,11 @@ def slice_disassembly(text: str, symbol: str) -> str:
 
 def stats(region: str) -> dict[str, int]:
     lower = region.lower()
-    out = {label: lower.count(token) for token, label in _BUCKETS}
+    # keyed by TOKEN: the table row indexes numbers[token]; labels are
+    # display-only (the header).  Keying by label instead made every
+    # successful route crash on the first row -- a latent bug that only
+    # fired once a route finally produced a region.
+    out = {token: lower.count(token) for token, _ in _BUCKETS}
     out["instructions"] = len(re.findall(r"^\s+[a-z][a-z0-9_.]*\s", region, re.M))
     return out
 

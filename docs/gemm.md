@@ -242,9 +242,24 @@ K=384 的 split-K（块数已够）。
 | 指令 | du_mma_sync（m16n16k8 fp32） | v_mmac_16x16x8_f32，A/B 各 2 vgpr、4 vgpr 累加器 | 同指令族；k8 片的 DUFragmentBase 应为 `<float, 2>` |
 
 逆向产物三件：swizzle 参数（可手排）、2×2 warp 网格、per-lane dwordx4 装载模式。
-路线 A 的可行性系于 `du_mma.h:116` DUFragmentBase 的成员可见性（struct 默认
-public）与 k8 特化的寄存器数；四项待办：ds_read 全量 grep、DUFragmentBase 成员、
-du_mma.h swizzle 变体、amdgcn 装载地址计算窗口。
+四项待办 12-01 已全部落定：
+
+1. **ds_read 全量**：champion 共 40 条，全部 `ds_read2_b32` 双偏移形态（同一基址
+   {+0,+32} 与 {+64,+96} 成对），零 b64/b128 fragment 读。swizzle 的代价即在此：
+   每 2 元素操作数两条 b32（我们 b64×1 + 15.67% 冲突 vs Triton 两条 b32 + 0 冲突）。
+2. **DUFragmentBase（路线 A 绿灯）**：`storage_element_type x[num_storage_elements]`
+   **public 成员**、`__align__(8)`——fragment 就是裸寄存器数组，可直接写
+   `frag.x[0..1]`；操作数宽度由 `v_mmac` 实证为 2 vgpr（A、B 各 2 float/lane），
+   累加器 4 vgpr（float x[4]）。`du_mma_sync` 吃的正是这些寄存器，谁装进去无所谓。
+3. **厂家 swizzle 变体：不存在**（`grep -i swizzle /opt/dtk/include/du_mma.h` 无
+   匹配）——§5.2 #5 关闭：pad 是 du_load 体系内唯一手段，swizzle 必须走路线 A 自排
+   （staging 写与 fragment 读两侧都自己排）。
+4. **装载地址数学全解**（champion.amdgcn 150-230 窗口）：A 装载线程网格 [8,8]
+   （8 m 行 × 8 个 k 四元组），每 lane 两条 dwordx4（各 4 个连续 k），分别落在
+   m 与 m+16（16 行间隔，8 行/波 × 2 × 4 波 = 64 行 ✓，A stage 行距 = BK=32）；
+   B 装载网格 [4,16]（4 k 行 × 16 个 n 四元组），每 lane dwordx4（4 个连续 n），
+   第二条在 +4 k 行（4 行/波 × 2 × 4 波 = 32 行 ✓，B stage 行宽 64，基址 s23<<6）。
+   全部 16B 合并，无跨步。这份映射就是自写 loader 的完整规格。
 
 ## 6. 与 rocBLAS 的差距定位方法
 
