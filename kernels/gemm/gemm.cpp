@@ -526,44 +526,27 @@ __device__ __forceinline__ void gemm(const DenseGemm& g) {
     }
 }
 
-//: Four instantiations over two tile shapes, all compiled: the 128x64 tile in
-//: three wave shapes (8 waves x 16 rows = one fragment row per wave; 4 waves x
-//: 32 rows; 2 waves x 64 rows = sixteen accumulators per wave), and the
-//: CUTLASS-default-shaped 128x128 tile (8 warps in a 4x2 grid, each wave 32
-//: rows x 64 cols, KT=8 so the shallow stage holds two blocks per CU -- stage
-//: arithmetic intensity 32.8 flop/B against 21.3 for the 128x64 tile).
-// One templated kernel, instantiated inside launch_wrapper; the tile
-// parameters are spelled once, in the map row.
+// The kernel: gemm's tile parameters folded into one launch_wrapper.
 template <int BlockM, int BlockN, int BlockK, int Stages, int Waves, int ColGroups>
 __global__ void __launch_bounds__(Waves * kWaveSize)
-dense_kernel(const DenseGemm g) {
+launch_wrapper(const DenseGemm g) {
     gemm<BlockM, BlockN, BlockK, Stages, Waves, ColGroups>(g);
 }
 
-// Shape dispatch, calibrated on the preset matrices (gemm.md 2): deep K
-// (>= 384) keeps 8 waves -- occupancy repays them over the long k loop;
-// shallow K prefers 4 waves at the halved load ratio.  128x128 never beat
-// 128x64 on the model shapes; the 2x2 grid measured +4.5% on gfx928 and
-// stays -D-gated pending the gfx936 A/B.  No runtime knobs: the A/B levers
-// are build-time -D switches.
-// The tile parameters live in the kernel bodies and the map rows below;
-// there are no runtime or compile-time selection knobs.
-
-// The per-config launch wrapper: the tile parameters are instantiated right
-// here, and so is the kernel.  The local constexpr keeps the comma-sensitive
-// GGL macro happy (a template argument written inline would split).
+// The host-side launcher: instantiates launch_wrapper with the same
+// parameters; grid, debug print and launch all read the derivation.
 template <int BlockM, int BlockN, int BlockK, int Stages, int Waves, int ColGroups>
-inline void launch_wrapper(const DenseGemm& g, hipStream_t stream) {
+inline void launch_one(const DenseGemm& g, hipStream_t stream) {
     using G = Tile<BlockM, BlockN, BlockK, Stages, Waves, ColGroups>;
     static constexpr auto kernel =
-        &dense_kernel<BlockM, BlockN, BlockK, Stages, Waves, ColGroups>;
+        &launch_wrapper<BlockM, BlockN, BlockK, Stages, Waves, ColGroups>;
     const dim3 grid(static_cast<unsigned>((g.n + G::block_n - 1) / G::block_n),
                     static_cast<unsigned>((g.m + G::block_m - 1) / G::block_m));
 #ifdef DEBUG
     {
         hipFuncAttributes attributes{};
         if (hipFuncGetAttributes(&attributes,
-                                  reinterpret_cast<const void*>(KernelFn)) ==
+                                  reinterpret_cast<const void*>(kernel)) ==
             hipSuccess) {
             std::printf(
                 "dense gemm: block=%dx%dx%d stages=%d thread=%dx%dx%d waves=%d "
@@ -594,10 +577,10 @@ inline const std::map<TileId, TileEntry>& tile_map() {
     static const std::map<TileId, TileEntry> map = {
         {TileId::W8,
          {[](int k) { return k >= 384; },
-          &launch_wrapper<128, 64, DPA4_DENSE_KT, 2, 8, 1>}},
+          &launch_one<128, 64, DPA4_DENSE_KT, 2, 8, 1>}},
         {TileId::W4,
          {[](int k) { return k < 384; },
-          &launch_wrapper<128, 64, DPA4_DENSE_KT, 2, 4, 1>}},
+          &launch_one<128, 64, DPA4_DENSE_KT, 2, 4, 1>}},
     };
     return map;
 }
