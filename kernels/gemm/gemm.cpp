@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <map>
 
 //: Host-only headers: the device pass needs none of them, which is also what
 //: lets tools/gemm_isa.py compile this file without torch.
@@ -580,34 +581,6 @@ dense_kernel_128x128_w8(const DenseGemm g) {
 #define DPA4_DENSE_W2 0
 #endif
 
-// One configuration row: Tile + kernel + an acceptance rule over K.  Registry
-// order is priority.
-template <class TileT, void (*KernelFn)(const DenseGemm), class Rule>
-struct Config {
-    using tile = TileT;
-    static constexpr bool accepts(int k) { return Rule::test(k); }
-};
-
-// The K-depth split carries the preset calibration; the flagged rules are the
-// A/B levers (-D at build time).
-struct RuleDeepK {
-    static constexpr bool test(int k) { return k >= 384; }
-};
-struct RuleShallowK {
-    static constexpr bool test(int k) { return k < 384; }
-};
-struct RuleTile128 {
-    static constexpr bool test(int) { return DPA4_DENSE_TILE128 != 0; }
-};
-struct RuleW2 {
-    static constexpr bool test(int) { return DPA4_DENSE_W2 != 0; }
-};
-struct RuleGrid2 {
-    static constexpr bool test(int k) {
-        return k >= 384 && DPA4_DENSE_GRID2 != 0;
-    }
-};
-
 // Grid arithmetic, debug print and kernel pointer all come from the row.
 template <class Cfg>
 inline void launch_one(const DenseGemm& g, hipStream_t stream) {
@@ -637,37 +610,45 @@ inline void launch_one(const DenseGemm& g, hipStream_t stream) {
     hipLaunchKernelGGL(*Cfg::kernel, grid, Cfg::tile::threads, 0, stream, g);
 }
 
-//: The configuration registry, highest priority first.  W8 and W4 together
-//: cover every K, so the fold always launches exactly one kernel.
-template <class... Cfgs>
-struct Registry {
-    template <class Cfg>
-    static bool try_launch(const DenseGemm& g, hipStream_t stream) {
-        if (!Cfg::accepts(g.k)) {
-            return false;
-        }
-        launch_one<Cfg>(g, stream);
-        return true;
-    }
-    static void run(const DenseGemm& g, hipStream_t stream) {
-        // left-to-right fold: the first accepting row launches and the rest
-        // short-circuit
-        (try_launch<Cfgs>(g, stream) || ...);
-    }
+// The tile selection map: one row per compiled config, key order = priority.
+// The launch walks it and fires the first rule that accepts the shape.
+enum class TileId : int { T128 = 0, W2 = 1, W8G2 = 2, W8 = 3, W4 = 4 };
+
+struct TileEntry {
+    bool (*accepts)(int k);
+    void (*launch)(const DenseGemm& g, hipStream_t stream);
 };
 
-using DenseConfigs = Registry<
-    Config<Cfg128, &dense_kernel_128x128_w8, RuleTile128>,
-    Config<CfgW2, &dense_kernel_128x64_w2, RuleW2>,
-    Config<CfgW8G2, &dense_kernel_128x64_w8g2, RuleGrid2>,
-    Config<CfgW8, &dense_kernel_128x64_w8, RuleDeepK>,
-    Config<CfgW4, &dense_kernel_128x64_w4, RuleShallowK>>;
+inline const std::map<TileId, TileEntry>& tile_map() {
+    static const std::map<TileId, TileEntry> map = {
+        {TileId::T128,
+         {[](int) { return DPA4_DENSE_TILE128 != 0; },
+          [](const DenseGemm& g, hipStream_t s) { launch_one<Cfg128>(g, s); }}},
+        {TileId::W2,
+         {[](int) { return DPA4_DENSE_W2 != 0; },
+          [](const DenseGemm& g, hipStream_t s) { launch_one<CfgW2>(g, s); }}},
+        {TileId::W8G2,
+         {[](int k) { return k >= 384 && DPA4_DENSE_GRID2 != 0; },
+          [](const DenseGemm& g, hipStream_t s) { launch_one<CfgW8G2>(g, s); }}},
+        {TileId::W8,
+         {[](int k) { return k >= 384; },
+          [](const DenseGemm& g, hipStream_t s) { launch_one<CfgW8>(g, s); }}},
+        {TileId::W4,
+         {[](int k) { return k < 384; },
+          [](const DenseGemm& g, hipStream_t s) { launch_one<CfgW4>(g, s); }}},
+    };
+    return map;
+}
 
-//: The launch function the torch entry point below calls.  `stream` defaults
-//: to the null stream; the entry point passes the ambient torch stream.  The
-//: debug print (config, registers, SMEM) is compile-time: build with -DDEBUG.
+// The launch function the torch entry point below calls; the debug print is
+// compile time (-DDEBUG).
 inline void launch(const DenseGemm& g, hipStream_t stream = 0) {
-    DenseConfigs::run(g, stream);
+    for (const auto& [id, entry] : tile_map()) {
+        if (entry.accepts(g.k)) {
+            entry.launch(g, stream);
+            return;
+        }
+    }
 }
 
 }  // namespace gemm
