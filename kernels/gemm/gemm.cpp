@@ -8,7 +8,6 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
-#include <map>
 
 //: Host-only headers: the device pass needs none of them, which is also what
 //: lets tools/gemm_isa.py compile this file without torch.
@@ -18,6 +17,7 @@
 #include "ops/tensor.h"
 
 #include <algorithm>
+#include <string>
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
 #endif
@@ -42,9 +42,27 @@ constexpr int kAPad = kPad;  //: A side; 2 is the 8 B bank-spread experiment
 constexpr int kKT = 8;       //: m16n16k8: the widest float32 fragment
 constexpr int kWaveSize = 64;
 
-// The tile config, written straight into the launch templates: block_m,
-// block_n, block_k, stages, waves, col_groups.
-#define GEMM_TILE 128, 64, 16, 2, 8, 1
+// The compiled tiles, identified by block_m x block_n x block_k; stages,
+// waves and col_groups are decided in the kTiles table below, not by the
+// caller (the binding only takes the block shape).
+#define GEMM_TILE_128x64x16 128, 64, 16
+#define GEMM_TILE_128x64x32 128, 64, 32
+#define GEMM_TILE_64x64x32  64, 64, 32
+#define GEMM_TILE_128x128x8 128, 128, 8
+
+//: One row per compiled tile: the block shape comes from the defines above,
+//: the rest is this file's internal choice per shape.
+struct TileConfig {
+    int block_m, block_n, block_k;
+    int stages, waves, col_groups;
+};
+constexpr TileConfig kTiles[] = {
+    {GEMM_TILE_128x64x16, 2, 8, 1},  //: the measured default; 28.5 KB LDS, 2 blocks/CU
+    {GEMM_TILE_128x64x32, 2, 8, 1},  //: deeper k stage, half the barriers; 54 KB, 1 block/CU
+    {GEMM_TILE_64x64x32,  2, 4, 1},  //: the Triton champion shape; 33 KB
+    {GEMM_TILE_128x128x8, 2, 8, 2},  //: 4x2 warp grid; 29 KB incl. strip, 2 blocks/CU
+};
+constexpr int kTileCount = static_cast<int>(sizeof(kTiles) / sizeof(kTiles[0]));
 
 using AFragment = ::du::dumma::DUFragment<::du::dumma::matrix_a, 16, 16, kKT, float, ::du::dumma::row_major>;
 using BFragment = ::du::dumma::DUFragment<::du::dumma::matrix_b, 16, 16, kKT, float, ::du::dumma::row_major>;
@@ -60,24 +78,19 @@ __device__ inline void ld_matrix(Fragment& dst, const T* src, unsigned ld) {
     native::du_load_matrix_sync(dst, src, ld);
 }
 template <typename Fragment, typename T, typename NativeLayout>
-__device__ inline void ld_matrix(Fragment& dst, const T* src, unsigned ld,
-                                 NativeLayout layout) {
+__device__ inline void ld_matrix(Fragment& dst, const T* src, unsigned ld, NativeLayout layout) {
     native::du_load_matrix_sync(dst, src, ld, layout);
 }
 template <typename DstFragment, typename AFrag, typename BFrag, typename CFrag>
-__device__ inline void mma(DstFragment& dst, const AFrag& a, const BFrag& b,
-                           const CFrag& c) {
+__device__ inline void mma(DstFragment& dst, const AFrag& a, const BFrag& b, const CFrag& c) {
     native::du_mma_sync(dst, a, b, c);
 }
 template <typename T, typename Fragment, typename NativeLayout>
-__device__ inline void store_matrix(T* dst, const Fragment& src, unsigned ld,
-                                    NativeLayout layout) {
+__device__ inline void store_matrix(T* dst, const Fragment& src, unsigned ld, NativeLayout layout) {
     native::du_store_matrix_sync(dst, src, ld, layout);
 }
 
-// Row-major HBM views; int32 indexing (every DPA4 dense shape is < 2^31
-// elements, and 64-bit address math was the measured ALU hot spot).  The
-// entry point refuses anything that would overflow.
+
 struct GemmParams {
     const float* a;
     int a_stride;  // (m, k), row stride
@@ -133,6 +146,8 @@ struct Tile {
     static constexpr int regs4_a = (vecs_a + threads - 1) / threads;
     static constexpr int regs4_b = (vecs_b + threads - 1) / threads;
     static constexpr int lds_bytes = (stages * stage_a + stages * stage_b) * 4;
+    static_assert(lds_bytes + (strip_reuses_a ? 0 : strip * 4) <= 64 * 1024,
+                  "the tile's SMEM stages exceed the 64 KB CU budget");
 
     static_assert(WAVES % ColGroups == 0, "the wave grid must tile the width");
     static_assert(row_groups * rows_per_wave == BLOCK_M, "waves must cover the rows");
@@ -240,7 +255,7 @@ __device__ __forceinline__ void write_chunk(const GemmParams& g, const float* st
 // rest (strides, fragment counts, stage sizes) from them.
 template <Tile tile>
 __device__ __forceinline__ void gemm(const GemmParams& g) {
-    using G = Tile<BLOCK_M, BLOCK_N, BLOCK_K, STAGES, WAVES, ColGroups>;
+    using G = tile;
     // k stages: two buffers per operand, one barrier per staged block.
     // global -> regs (one block ahead) -> SMEM -> the other fragment set.
     __shared__ float4 stage_a_buffer[2][G::stage_a / 4];
@@ -565,7 +580,19 @@ void launch_wrapper(const GemmParams& g, hipStream_t stream) {
 }  // namespace gemm
 
 #ifndef __HIP_DEVICE_COMPILE__
-Tensor gemm(Tensor a, Tensor b, Tensor c, Tensor d) {
+// One compiled instantiation per kTiles entry, indexed the same way; the
+// Python block arguments only pick the slot.
+using Launcher = void (*)(const gemm::GemmParams&, hipStream_t);
+#define GEMM_SLOT(i) &gemm::launch_wrapper<gemm::kTiles[i].block_m, \
+    gemm::kTiles[i].block_n, gemm::kTiles[i].block_k, gemm::kTiles[i].stages, \
+    gemm::kTiles[i].waves, gemm::kTiles[i].col_groups>
+constexpr Launcher kLaunchers[gemm::kTileCount] = {
+    GEMM_SLOT(0), GEMM_SLOT(1), GEMM_SLOT(2), GEMM_SLOT(3),
+};
+#undef GEMM_SLOT
+
+Tensor gemm(Tensor a, Tensor b, Tensor c, Tensor d,
+            int64_t block_m = -1, int64_t block_n = -1, int64_t block_k = -1) {
     f32(a);
     f32(b);
     f32(c);
@@ -633,7 +660,24 @@ Tensor gemm(Tensor a, Tensor b, Tensor c, Tensor d) {
                             d.dim() == 3 ? static_cast<int>(m * n) : 0};
 
     hipStream_t stream = at::cuda::getCurrentCUDAStream();
-    gemm::launch_wrapper<GEMM_TILE>(g, stream);
+    // A -1 block argument keeps the first kTiles entry's value.
+    if (block_m < 0) block_m = gemm::kTiles[0].block_m;
+    if (block_n < 0) block_n = gemm::kTiles[0].block_n;
+    if (block_k < 0) block_k = gemm::kTiles[0].block_k;
+    TORCH_CHECK(block_m > 0 && block_n > 0 && block_k > 0,
+                "tile parameters must be positive");
+    int which = -1;
+    for (int i = 0; i < gemm::kTileCount; ++i)
+        if (block_m == gemm::kTiles[i].block_m && block_n == gemm::kTiles[i].block_n && block_k == gemm::kTiles[i].block_k)
+            which = i;
+    if (which < 0) {
+        std::string compiled;
+        for (const auto& t : gemm::kTiles)
+            compiled += " " + std::to_string(t.block_m) + "x" + std::to_string(t.block_n) + "x" + std::to_string(t.block_k);
+        TORCH_CHECK(false, "no compiled dense GEMM tile for block=", block_m,
+                    "x", block_n, "x", block_k, "; compiled:", compiled);
+    }
+    gemm::kLaunchers[which](g, stream);
     launch_check();
     return d;
 }
@@ -642,6 +686,7 @@ namespace py = pybind11;
 
 // The Python binding for this kernel; see the module in include/bindings.h.
 void gemm_bind(pybind11::module& m) {
-  m.def("gemm", &gemm, py::arg("a"), py::arg("b"), py::arg("c"), py::arg("d"));
+  m.def("gemm", &gemm, py::arg("a"), py::arg("b"), py::arg("c"), py::arg("d"),
+        py::arg("block_m") = -1, py::arg("block_n") = -1, py::arg("block_k") = -1);
 }
 #endif  // __HIP_DEVICE_COMPILE__

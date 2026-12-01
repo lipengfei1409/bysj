@@ -247,7 +247,9 @@ class BuildLogTests(unittest.TestCase):
         # The tile config is one define in gemm.cpp, fed straight into the launch
         # templates; the environment knobs that used to reach hipcc are gone.
         dense = (ROOT / "kernels" / "gemm" / "gemm.cpp").read_text()
-        self.assertIn("#define GEMM_TILE 128, 64, 16, 2, 8, 1", dense)
+        self.assertIn("#define GEMM_TILE_128x64x16 128, 64, 16", dense)
+        self.assertIn("#define GEMM_TILE_128x128x8 128, 128, 8", dense)
+        self.assertIn('py::arg("block_k") = -1', dense)
         self.assertNotIn("DPA4_DENSE_", dense)
         source = (ROOT / "setup.py").read_text()
         self.assertNotIn("DENSE_KNOBS", source)
