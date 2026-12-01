@@ -1,50 +1,46 @@
 #!/usr/bin/env python3
-"""Benchmark TileLang GEMM against rocBLAS on a DCU (ROCm/HIP) host.
+"""Probe TileLang's T.gemm on the DCU, fp16 and fp32 lanes, against rocBLAS.
 
-For every shape and dtype this script:
-  1. compiles a small grid of TileLang GEMM configurations,
-  2. checks each result against torch.mm,
-  3. times each with HIP events,
-  4. times torch.mm as the rocBLAS baseline,
-  5. prints a table and an optional JSON report.
+Written to mirror tools/triton_probe.py: same stage flow, same CLI
+(--gemm-shape / --iterations / --sweep / --dtypes), same output format, so
+the two probes' tables line up side by side on the same pod.  The rocBLAS
+baseline in both probes is torch.mm.
 
-The baseline is torch.mm, PyTorch's HIP GEMM entry point.  On ROCm this
-dispatches to rocBLAS (and to hipBLASLt on builds that route some fp16
-cases there).  This is the same convention as tools/compare_gemm.py.
+Stages, each independent, each with a printed verdict:
 
-Usage on the DCU host:
-    source /opt/dtk/env.sh
-    pip install -e ../tilelang          # or: export PYTHONPATH=../tilelang:$PYTHONPATH
+  1  import & versions (tilelang, torch-hip, device)
+  2  target: arch detection (rocminfo first, torch fallback) -> TVM Target
+  3  smoke kernel: an elementwise copy compiles, runs, and matches
+  4  fp16 T.gemm correctness vs torch.mm (256^3)
+  5  fp32 T.gemm correctness vs torch.mm (256^3)
+  6  kernel-source census: matrix instructions in the generated source
+     (TileLang's answer to triton_probe's amdgcn ISA scan)
+  7  T.gemm GEMM vs rocBLAS timing, per dtype lane: rocBLAS baseline,
+     tilelang baseline config, ratio; --sweep walks the per-dtype config
+     list and reports the champion.  There is no ieee retime lane:
+     TileLang has no tf32 knob to ride, T.gemm accumulates fp32 by
+     construction in both lanes.
+  8  champion numerics on the timing shape, per lane (NaN-filled output,
+     checked against torch.mm) -- a fast config that gets the number
+     wrong is not a win.
 
-    # default: 2048^3, fp16, four candidate configs
-    python tools/compare_tilelang_gemm.py
+Exit code 0 when stages 1-3 pass and at least one gemm lane checks out.
+Stage 7 needs a shape; pass --gemm-shape MxNxK (default 2048x2048x2048).
 
-    # the model's dense shapes, both dtypes, write JSON
-    python tools/compare_tilelang_gemm.py \
-        --shape 144000x384x384 \
-        --shape 144000x192x192 \
-        --shape 3000x192x384 \
-        --shape 3000x64x576 \
-        --dtype fp16,fp32 \
-        --json /tmp/tilelang_gemm.json
+Usage:
+    python3 tools/compare_tilelang_gemm.py
+    python3 tools/compare_tilelang_gemm.py --gemm-shape 144000x384x384 --iterations 10
+    python3 tools/compare_tilelang_gemm.py --sweep
+    python3 tools/compare_tilelang_gemm.py --dtypes fp16
+    python3 tools/compare_tilelang_gemm.py --dump-source /tmp/tl
 
-    # explicit configs: BMxBNxBKxSTAGESxTHREADS
-    python tools/compare_tilelang_gemm.py \
-        --shape 2048x2048x2048 --dtype fp32 \
-        --config 128x64x16x3x128 \
-        --config 64x64x16x2x128
-
-Notes:
-  * gfx928 is Hygon's DCU target.  TileLang's ROCm backend emits MFMA
-    intrinsics; if the DTK/LLVM toolchain rejects them for this arch, the
-    compile error is printed per config and the rocBLAS row is still
-    measured.  There is no silent fallback to a different math path.
-  * Configs that exceed the 64 KiB LDS budget, use too many accumulator
-    registers, or use a non-wavefront thread count are skipped.
-  * Shapes do not have to be divisible by the tile; TileLang predicates the
-    edges.  The correctness check catches bad tail handling.  For pure
-    throughput numbers, prefer shapes divisible by the block sizes.
-  * `vs rocBLAS` is rocBLAS_ms / tilelang_ms: > 1 means TileLang is faster.
+Pod notes (2026-12, gfx936 / DTK tilelang 0.1.9+das185): the fp32 lane dies
+at compile time in the fork's GEMM_MLS arch whitelist (gfx938/gfx92a/gfx946;
+gfx936 missing) -- the lane then records compile-fail and the fp16 lane
+still runs.  gfx928 pods are not behind that gate.  Two environment facts
+baked into this file: the TVM target must be a real Target object (not a
+dict), and this file must not use `from __future__ import annotations`
+(see the comment below).
 """
 
 # Do not add `from __future__ import annotations` here: TileLang's TVMScript
@@ -53,30 +49,26 @@ Notes:
 # "Forward references must evaluate to types".
 
 import argparse
-import json
-import math
+import os
 import re
-import statistics
 import subprocess
 import sys
-from dataclasses import asdict, dataclass
-from pathlib import Path
 
 try:
     import torch
-except Exception as exc:  # pragma: no cover - environment error
-    raise SystemExit(f"PyTorch is required: {exc}")
-
-try:
     import tilelang
     import tilelang.language as T
-except Exception as exc:  # pragma: no cover - environment error
-    raise SystemExit(
-        "TileLang is required.\n"
-        "  source /opt/dtk/env.sh\n"
-        "  pip install -e ../tilelang   # or: export PYTHONPATH=../tilelang:$PYTHONPATH\n"
-        f"  import error: {exc}"
-    )
+except Exception as _error:  # pragma: no cover - environment error
+    _IMPORT_ERROR = _error
+else:
+    _IMPORT_ERROR = None
+
+_VERDICTS: list = []
+
+
+def verdict(stage, ok, detail):
+    _VERDICTS.append((stage, "pass" if ok else "fail"))
+    print(f"[{stage}] {'PASS' if ok else 'FAIL'}: {detail}", flush=True)
 
 
 # ---------------------------------------------------------------------------
@@ -84,135 +76,65 @@ except Exception as exc:  # pragma: no cover - environment error
 # ---------------------------------------------------------------------------
 
 DTYPE_INFO = {
-    # name: (TileLang dtype, torch dtype, rtol, atol)
-    "fp16": ("float16", torch.float16, 1e-2, 1e-2),
-    "bf16": ("bfloat16", torch.bfloat16, 2e-2, 2e-2),
-    "fp32": ("float32", torch.float32, 1e-3, 1e-3),
+    # name: (TileLang dtype, torch dtype name, rtol, atol)
+    "fp16": ("float16", "float16", 1e-2, 1e-2),
+    "fp32": ("float32", "float32", 1e-3, 1e-3),
 }
 
+# (block_M, block_N, block_K, num_stages, threads) per dtype lane.  The
+# list is ordered so [0] is the naive baseline (the square config from the
+# tilelang examples) and the rest walk smaller tiles / deeper pipelines;
+# --sweep times the whole list, otherwise only the baseline runs.
 DEFAULT_CONFIGS = {
     "fp16": [
-        "128x128x32x3x256",
-        "128x64x32x3x128",
-        "64x128x32x3x128",
-        "64x64x32x2x128",
-    ],
-    "bf16": [
-        "128x128x32x3x256",
-        "128x64x32x3x128",
-        "64x128x32x3x128",
-        "64x64x32x2x128",
+        (128, 128, 32, 3, 256),
+        (128, 64, 32, 3, 128),
+        (64, 128, 32, 3, 128),
+        (64, 64, 64, 2, 128),
+        (64, 64, 32, 3, 128),
+        (64, 64, 32, 2, 128),
     ],
     "fp32": [
-        "128x64x16x3x128",
-        "64x128x16x3x128",
-        "64x64x16x2x128",
-        "128x128x16x2x256",
+        (128, 64, 16, 3, 128),
+        (64, 128, 16, 3, 128),
+        (64, 64, 16, 2, 128),
+        (128, 128, 16, 2, 256),
     ],
 }
 
-
-@dataclass(frozen=True)
-class Config:
-    bm: int
-    bn: int
-    bk: int
-    stages: int
-    threads: int
-
-    @property
-    def label(self) -> str:
-        return f"{self.bm}x{self.bn}x{self.bk} s{self.stages} t{self.threads}"
+# Champion fallback when --sweep is not given: fp16 is the measured best on
+# gfx936 (52.46 TF on the pod, 2026-12-01); fp32 is unmeasured (the DTK
+# build rejects the lane) and takes the analogous small tile.
+CHAMPION_FALLBACK = {
+    "fp16": (64, 64, 32, 2, 128),
+    "fp32": (64, 64, 16, 2, 128),
+}
 
 
-@dataclass
-class Row:
-    shape: str
-    dtype: str
-    engine: str
-    config: str
-    ms: float | None = None
-    tflops: float | None = None
-    speedup: float | None = None
-    max_abs: float | None = None
-    max_rel: float | None = None
-    status: str = "ok"
-    detail: str = ""
+def config_label(cfg) -> str:
+    bm, bn, bk, stages, threads = cfg
+    return f"{bm}x{bn}x{bk} s{stages} t{threads}"
 
 
-# ---------------------------------------------------------------------------
-# CLI parsing
-# ---------------------------------------------------------------------------
-
-def parse_shape(text: str) -> tuple[int, int, int]:
-    text = text.strip().lower().replace(",", "x")
-    match = re.fullmatch(r"(\d+)x(\d+)x(\d+)", text)
-    if not match:
-        raise argparse.ArgumentTypeError(f"expected MxNxK, got {text!r}")
-    m, n, k = (int(part) for part in match.groups())
-    if min(m, n, k) <= 0:
-        raise argparse.ArgumentTypeError("shape dimensions must be positive")
-    return m, n, k
-
-
-def parse_config(text: str) -> Config:
-    text = text.strip().lower().replace(",", "x")
-    match = re.fullmatch(r"(\d+)x(\d+)x(\d+)x(\d+)x(\d+)", text)
-    if not match:
-        raise argparse.ArgumentTypeError(
-            f"expected BMxBNxBKxSTAGESxTHREADS, got {text!r}"
-        )
-    bm, bn, bk, stages, threads = (int(part) for part in match.groups())
-    return Config(bm, bn, bk, stages, threads)
-
-
-def parse_dtypes(text: str) -> list[str]:
-    parts = [part for part in re.split(r"[,\s]+", text.strip()) if part]
-    if "all" in parts:
-        return list(DTYPE_INFO)
-    result: list[str] = []
-    for part in parts:
-        if part not in DTYPE_INFO:
-            raise SystemExit(
-                f"unknown dtype {part!r}; choose from {', '.join(DTYPE_INFO)} or all"
-            )
-        if part not in result:
-            result.append(part)
-    if not result:
-        raise SystemExit("at least one dtype is required")
-    return result
-
-
-def resolve_configs(args: argparse.Namespace, dtype: str) -> list[Config]:
-    raw: list[str] = []
-    for item in args.config or []:
-        raw.extend(part for part in re.split(r"[,\s]+", item) if part)
-    if not raw:
-        raw = DEFAULT_CONFIGS[dtype]
-    try:
-        return [parse_config(item) for item in raw]
-    except argparse.ArgumentTypeError as exc:
-        raise SystemExit(str(exc)) from exc
-
-
-def config_problem(cfg: Config, dtype: str) -> str | None:
+def config_problem(cfg, dtype: str):
     """Return a short reason to skip this config, or None if it is plausible."""
-    if cfg.threads <= 0 or cfg.threads % 64:
+    bm, bn, bk, stages, threads = cfg
+    if threads <= 0 or threads % 64:
         return "threads must be a positive multiple of 64 (CDNA wavefront)"
-    if cfg.stages < 1:
+    if stages < 1:
         return "stages must be >= 1"
-    if cfg.bm % 16 or cfg.bn % 16:
+    if bm % 16 or bn % 16:
         return "block M/N must be multiples of 16 (MFMA tile)"
     k_multiple = 16 if dtype in ("fp16", "bf16") else 4
-    if cfg.bk % k_multiple:
+    if bk % k_multiple:
         return f"block K must be a multiple of {k_multiple} for {dtype}"
 
     elem_bytes = 4 if dtype == "fp32" else 2
-    lds_bytes = (cfg.bm * cfg.bk + cfg.bk * cfg.bn) * elem_bytes * cfg.stages
+    lds_bytes = (bm * bk + bk * bn) * elem_bytes * stages
     if lds_bytes > 60 * 1024:
         return f"LDS estimate {lds_bytes / 1024:.1f} KiB exceeds 60 KiB"
 
-    accum_per_thread = cfg.bm * cfg.bn / cfg.threads
+    accum_per_thread = bm * bn / threads
     if accum_per_thread > 128:
         return f"{accum_per_thread:.0f} accumulators/thread is too high"
     return None
@@ -222,7 +144,7 @@ def config_problem(cfg: Config, dtype: str) -> str | None:
 # device / target discovery
 # ---------------------------------------------------------------------------
 
-def detect_arch() -> str | None:
+def detect_arch():
     try:
         output = subprocess.check_output(
             ["rocminfo"],
@@ -246,7 +168,7 @@ def detect_arch() -> str | None:
         return None
 
 
-def make_target(arch: str | None):
+def make_target(arch):
     """Build a real TVM Target.
 
     TileLang 0.1.9 on DTK calls ``target.kind`` inside ``compile``; a plain
@@ -285,13 +207,18 @@ def target_label(target) -> str:
         return str(target)
 
 
+def brief(text, limit: int = 240) -> str:
+    line = " ".join(str(text).split())
+    return line[:limit] + ("..." if len(line) > limit else "")
+
+
 # ---------------------------------------------------------------------------
-# kernel construction
+# kernel construction (the prim shapes are pod-proven on gfx936 / DTK 0.1.9)
 # ---------------------------------------------------------------------------
 
-def build_prim(M: int, N: int, K: int, cfg: Config, dtype: str):
-    bm, bn, bk = cfg.bm, cfg.bn, cfg.bk
-    stages, threads = cfg.stages, cfg.threads
+def build_gemm_prim(M: int, N: int, K: int, cfg, dtype: str):
+    bm, bn, bk = cfg[0], cfg[1], cfg[2]
+    stages, threads = cfg[3], cfg[4]
 
     @T.prim_func
     def main(
@@ -317,21 +244,25 @@ def build_prim(M: int, N: int, K: int, cfg: Config, dtype: str):
     return main
 
 
+def build_copy_prim(n: int, block: int):
+    """The smoke kernel: a plain elementwise copy, no T.gemm at all."""
+
+    @T.prim_func
+    def main(A: T.Tensor((n,), "float32"), B: T.Tensor((n,), "float32")):
+        with T.Kernel(T.ceildiv(n, block), threads=128) as (bx):
+            A_shared = T.alloc_shared((block,), "float32")
+            T.copy(A[bx * block], A_shared)
+            T.copy(A_shared, B[bx * block])
+
+    return main
+
+
 # ---------------------------------------------------------------------------
-# correctness and timing
+# correctness check (NaN-fill first: an un-written output element must not
+# silently pass by matching a stale result from the previous configuration)
 # ---------------------------------------------------------------------------
 
-def check_kernel(
-    kernel,
-    a: torch.Tensor,
-    b: torch.Tensor,
-    c: torch.Tensor,
-    ref: torch.Tensor,
-    rtol: float,
-    atol: float,
-) -> tuple[bool, float | None, float | None, str]:
-    # NaN-fill first: an un-written output element must not silently pass by
-    # matching a stale result from the previous configuration.
+def check_kernel(kernel, a, b, c, ref, rtol, atol):
     c.fill_(float("nan"))
     kernel(a, b, c)
     torch.cuda.synchronize()
@@ -351,415 +282,277 @@ def check_kernel(
     return False, max_abs, max_rel, f"{bad} mismatched elements"
 
 
-def time_once(fn, warmup: int, iterations: int) -> float:
-    for _ in range(warmup):
-        fn()
-    torch.cuda.synchronize()
-
-    start = torch.cuda.Event(enable_timing=True)
-    end = torch.cuda.Event(enable_timing=True)
-    start.record()
-    for _ in range(iterations):
-        fn()
-    end.record()
-    end.synchronize()
-
-    ms = start.elapsed_time(end) / iterations
-    if not math.isfinite(ms) or ms <= 0:
-        raise RuntimeError(f"event timer returned {ms!r} ms; increase --iterations")
-    return ms
-
-
-def brief(text: object, limit: int = 240) -> str:
-    line = " ".join(str(text).split())
-    return line[:limit] + ("..." if len(line) > limit else "")
-
-
-def fmt(value: float | None, spec: str) -> str:
-    return "-" if value is None else format(value, spec)
-
-
-# ---------------------------------------------------------------------------
-# one shape/dtype group
-# ---------------------------------------------------------------------------
-
-def run_group(
-    shape: tuple[int, int, int],
-    dtype_name: str,
-    configs: list[Config],
-    args: argparse.Namespace,
-    target,
-) -> list[Row]:
-    m, n, k = shape
-    shape_label = f"{m}x{n}x{k}"
-    tl_dtype, torch_dtype, rtol, atol = DTYPE_INFO[dtype_name]
-    flops = 2 * m * n * k
-
-    print(f"\n{shape_label}  {dtype_name}  ({flops / 1e9:.1f} GFLOP)")
-
-    torch.manual_seed(args.seed)
-    a = torch.randn(m, k, device="cuda", dtype=torch_dtype)
-    b = torch.randn(k, n, device="cuda", dtype=torch_dtype)
-
-    try:
-        ref = torch.mm(a, b)
-        c = torch.empty_like(ref)
-
-        def base_fn():
-            torch.mm(a, b, out=c)
-
-        base_fn()
-        torch.cuda.synchronize()
-    except Exception as exc:
-        print(f"  rocBLAS baseline failed: {brief(exc)}")
-        return []
-
-    try:
-        base_samples = [
-            time_once(base_fn, args.warmup, args.iterations)
-            for _ in range(args.rounds)
-        ]
-    except Exception as exc:
-        print(f"  rocBLAS timing failed: {brief(exc)}")
-        return []
-
-    base_ms = statistics.median(base_samples)
-    base_tflops = flops / (base_ms * 1e9)
-    rows: list[Row] = [
-        Row(
-            shape=shape_label,
-            dtype=dtype_name,
-            engine="rocBLAS",
-            config="-",
-            ms=base_ms,
-            tflops=base_tflops,
-            speedup=1.0,
-        )
-    ]
-
-    print(
-        f"  rocBLAS: {base_ms:.3f} ms  {base_tflops:.2f} TFLOP/s  "
-        f"({args.rounds} rounds)"
-    )
-
-    for cfg in configs:
-        problem = config_problem(cfg, dtype_name)
-        if problem:
-            print(f"  {cfg.label:24s} skip: {problem}")
-            continue
-
-        print(f"  {cfg.label:24s} compile ...", end="", flush=True)
-        try:
-            prim = build_prim(m, n, k, cfg, tl_dtype)
-            kernel = tilelang.compile(prim, target=target)
-        except Exception as exc:
-            detail = brief(exc)
-            print(f" failed: {detail}")
-            rows.append(
-                Row(
-                    shape=shape_label,
-                    dtype=dtype_name,
-                    engine="tilelang",
-                    config=cfg.label,
-                    status="compile-fail",
-                    detail=detail,
-                )
-            )
-            continue
-        print(" ok")
-
-        if args.check:
-            try:
-                ok, max_abs, max_rel, detail = check_kernel(
-                    kernel, a, b, c, ref, rtol, atol
-                )
-            except Exception as exc:
-                detail = brief(exc)
-                print(f"    check failed: {detail}")
-                rows.append(
-                    Row(
-                        shape=shape_label,
-                        dtype=dtype_name,
-                        engine="tilelang",
-                        config=cfg.label,
-                        status="runtime-fail",
-                        detail=detail,
-                    )
-                )
-                continue
-            if not ok:
-                print(f"    check failed: {detail}")
-                rows.append(
-                    Row(
-                        shape=shape_label,
-                        dtype=dtype_name,
-                        engine="tilelang",
-                        config=cfg.label,
-                        max_abs=max_abs,
-                        max_rel=max_rel,
-                        status="check-fail",
-                        detail=detail,
-                    )
-                )
-                continue
-        else:
-            try:
-                kernel(a, b, c)
-                torch.cuda.synchronize()
-            except Exception as exc:
-                detail = brief(exc)
-                print(f"    launch failed: {detail}")
-                rows.append(
-                    Row(
-                        shape=shape_label,
-                        dtype=dtype_name,
-                        engine="tilelang",
-                        config=cfg.label,
-                        status="runtime-fail",
-                        detail=detail,
-                    )
-                )
-                continue
-            max_abs = max_rel = None
-
-        try:
-            samples = [
-                time_once(
-                    lambda: kernel(a, b, c),
-                    args.warmup,
-                    args.iterations,
-                )
-                for _ in range(args.rounds)
-            ]
-        except Exception as exc:
-            detail = brief(exc)
-            print(f"    timing failed: {detail}")
-            rows.append(
-                Row(
-                    shape=shape_label,
-                    dtype=dtype_name,
-                    engine="tilelang",
-                    config=cfg.label,
-                    status="runtime-fail",
-                    detail=detail,
-                )
-            )
-            continue
-
-        ms = statistics.median(samples)
-        tflops = flops / (ms * 1e9)
-        speedup = base_ms / ms
-        rows.append(
-            Row(
-                shape=shape_label,
-                dtype=dtype_name,
-                engine="tilelang",
-                config=cfg.label,
-                ms=ms,
-                tflops=tflops,
-                speedup=speedup,
-                max_abs=max_abs,
-                max_rel=max_rel,
-            )
-        )
-        print(
-            f"    {ms:.3f} ms  {tflops:.2f} TFLOP/s  "
-            f"{speedup:.3f}x rocBLAS"
-        )
-
-    good = [row for row in rows if row.engine == "tilelang" and row.status == "ok"]
-    if good:
-        best = min(good, key=lambda row: row.ms)
-        print(
-            f"  best TileLang: {best.config}  {best.ms:.3f} ms  "
-            f"{best.tflops:.2f} TFLOP/s  {best.speedup:.3f}x rocBLAS"
-        )
-    else:
-        print("  no numerically-correct TileLang config in this group")
-
-    del a, b, ref, c
-    torch.cuda.empty_cache()
-    return rows
-
-
 # ---------------------------------------------------------------------------
 # main
 # ---------------------------------------------------------------------------
 
-def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(
-        description=__doc__,
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-    )
-    parser.add_argument(
-        "--shape",
-        "--shapes",
-        dest="shape",
-        action="append",
-        metavar="MxNxK",
-        help="benchmark shape; repeatable (default: 2048x2048x2048)",
-    )
-    parser.add_argument(
-        "--dtype",
-        default="fp16",
-        help="fp16, bf16, fp32, or a comma-separated list (default: fp16)",
-    )
-    parser.add_argument(
-        "--config",
-        "--configs",
-        dest="config",
-        action="append",
-        metavar="BMxBNxBKxSTAGESxTHREADS",
-        help="explicit TileLang config; repeatable (default: per-dtype grid)",
-    )
-    parser.add_argument(
-        "--iterations",
-        type=int,
-        default=50,
-        help="launches per timing sample (default: 50)",
-    )
-    parser.add_argument(
-        "--warmup",
-        type=int,
-        default=10,
-        help="warmup launches per sample (default: 10)",
-    )
-    parser.add_argument(
-        "--rounds",
-        type=int,
-        default=3,
-        help="timing samples per engine; the median is reported (default: 3)",
-    )
-    parser.add_argument(
-        "--arch",
-        default="auto",
-        help="HIP target arch, e.g. gfx928; auto uses rocminfo/torch",
-    )
-    parser.add_argument(
-        "--seed",
-        type=int,
-        default=0,
-        help="torch RNG seed (default: 0)",
-    )
-    parser.add_argument(
-        "--no-check",
-        action="store_true",
-        help="skip the torch.mm correctness check (not recommended)",
-    )
-    parser.add_argument(
-        "--json",
-        metavar="PATH",
-        help="write all rows and device metadata as JSON",
-    )
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--gemm-shape", default="2048x2048x2048",
+                        help="MxNxK for the timing lanes (the rocBLAS-parity question)")
+    parser.add_argument("--iterations", type=int, default=10)
+    parser.add_argument("--sweep", action="store_true",
+                        help="walk the per-dtype tile configs in the timing lanes")
+    parser.add_argument("--dtypes", default="fp16,fp32",
+                        help="dtype lanes: fp16, fp32, or both (default: fp16,fp32)")
+    parser.add_argument("--arch", default="auto",
+                        help="override the HIP arch, e.g. gfx936 (default: auto-detect)")
+    parser.add_argument("--dump-source", metavar="DIR",
+                        help="write the baseline/champion kernel source per lane "
+                             "to DIR, with an instruction census")
     args = parser.parse_args(argv)
-    args.check = not args.no_check
 
-    if args.iterations < 1:
-        parser.error("--iterations must be >= 1")
-    if args.warmup < 0:
-        parser.error("--warmup must be >= 0")
-    if args.rounds < 1:
-        parser.error("--rounds must be >= 1")
-
-    dtypes = parse_dtypes(args.dtype)
-    try:
-        shapes = (
-            [parse_shape(item) for item in args.shape]
-            if args.shape
-            else [(2048, 2048, 2048)]
-        )
-    except argparse.ArgumentTypeError as exc:
-        parser.error(str(exc))
+    # ---- stage 1: import & versions ----------------------------------------
+    if _IMPORT_ERROR is not None:
+        verdict("1 import", False,
+                f"{brief(_IMPORT_ERROR)}; source /opt/dtk/env.sh and make tilelang "
+                f"importable (pip install -e ../tilelang or PYTHONPATH)")
+        return 1
+    verdict("1 import", True,
+            f"tilelang {getattr(tilelang, '__version__', 'unknown')}, "
+            f"torch {torch.__version__}, hip {torch.version.hip}, "
+            f"device {torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'none'}")
 
     if not torch.cuda.is_available():
-        print(
-            "No HIP device is visible.  Run on the DCU host after "
-            "`source /opt/dtk/env.sh` and check `rocminfo`.",
-            file=sys.stderr,
-        )
-        return 2
-    if getattr(torch.version, "hip", None) is None:
-        print(
-            "This benchmark compares against rocBLAS and needs a ROCm/HIP "
-            "build of PyTorch (torch.version.hip is None).",
-            file=sys.stderr,
-        )
-        return 2
+        verdict("2 device", False, "no visible DCU")
+        return 1
 
+    # ---- stage 2: target ----------------------------------------------------
     try:
         torch.backends.cuda.matmul.allow_tf32 = False
         torch.set_float32_matmul_precision("highest")
     except Exception:
         pass
-
-    arch = args.arch
-    if arch in (None, "", "auto"):
-        arch = detect_arch()
+    arch = args.arch if args.arch not in (None, "", "auto") else detect_arch()
     target = make_target(arch)
+    verdict("2 target", True,
+            f"{target_label(target)} (rocminfo first, torch gcnArchName fallback)")
 
-    props = torch.cuda.get_device_properties(0)
-    print(f"device: {torch.cuda.get_device_name(0)}")
-    print(
-        f"target: {target_label(target)}  "
-        f"torch={torch.__version__}  hip={torch.version.hip}"
-    )
-    print(
-        f"compute units: {props.multi_processor_count}  "
-        f"memory: {props.total_memory / (1 << 30):.1f} GiB  "
-        f"tilelang={getattr(tilelang, '__version__', 'unknown')}"
-    )
-    print("baseline: torch.mm (rocBLAS/hipBLASLt on ROCm)")
+    lanes = [lane for lane in args.dtypes.replace(",", " ").split() if lane]
+    for lane in lanes:
+        if lane not in DTYPE_INFO:
+            verdict("2 target", False, f"unknown dtype lane {lane!r}; choose fp16/fp32")
+            return 1
+    if not lanes:
+        verdict("2 target", False, "no dtype lane selected")
+        return 1
 
-    all_rows: list[Row] = []
-    for shape in shapes:
-        for dtype_name in dtypes:
-            configs = resolve_configs(args, dtype_name)
-            all_rows.extend(
-                run_group(shape, dtype_name, configs, args, target)
-            )
+    # ---- stage 3: smoke kernel ---------------------------------------------
+    ok = False
+    try:
+        n = 4096
+        a = torch.randn(n, device="cuda")
+        b = torch.empty_like(a)
+        kernel = tilelang.compile(build_copy_prim(n, 256), target=target)
+        kernel(a, b)
+        torch.cuda.synchronize()
+        ok = bool(torch.equal(b, a))
+        verdict("3 smoke", ok, "elementwise copy numerics")
+    except Exception as error:
+        verdict("3 smoke", False, f"{type(error).__name__}: {brief(error)}")
+    if not ok:
+        return 1
 
-    failed = [row for row in all_rows if row.status != "ok"]
-    if failed:
-        print("\nfailed configurations:")
-        for row in failed:
-            print(
-                f"  {row.shape} {row.dtype} {row.config}: "
-                f"{row.status}: {row.detail}"
-            )
+    # ---- stages 4/5: T.gemm correctness per dtype, 256^3 --------------------
+    m0 = n0 = k0 = 256
+    gemm_ok = {}
+    lane_kernels = {}
+    stage_no = {"fp16": "4", "fp32": "5"}
+    for lane in lanes:
+        tl_dtype, torch_name, rtol, atol = DTYPE_INFO[lane]
+        torch_dtype = getattr(torch, torch_name)
+        try:
+            torch.manual_seed(0)
+            a = torch.randn(m0, k0, device="cuda", dtype=torch_dtype)
+            b = torch.randn(k0, n0, device="cuda", dtype=torch_dtype)
+            c = torch.empty(m0, n0, device="cuda", dtype=torch_dtype)
+            ref = torch.mm(a, b)
+            cfg = DEFAULT_CONFIGS[lane][0]
+            kernel = tilelang.compile(
+                build_gemm_prim(m0, n0, k0, cfg, tl_dtype), target=target)
+            okc, _, _, detail = check_kernel(kernel, a, b, c, ref, rtol, atol)
+            gemm_ok[lane] = okc
+            lane_kernels[lane] = kernel
+            verdict(f"{stage_no[lane]} {lane} gemm", okc,
+                    "numerics match torch.mm" if okc else f"check failed: {detail}")
+        except Exception as error:
+            gemm_ok[lane] = False
+            verdict(f"{stage_no[lane]} {lane} gemm", False,
+                    f"{type(error).__name__}: {brief(error)}")
 
-    any_ok = any(
-        row.engine == "tilelang" and row.status == "ok" for row in all_rows
-    )
+    # ---- stage 6: kernel-source census --------------------------------------
+    # TileLang has no triton-style code cache to scan; the generated source
+    # string carries the intrinsics, which answers the same "matrix or VALU"
+    # question for the kernels the correctness stage just ran.
+    matrix_in_source = None
+    try:
+        census_lane = next((lane for lane in lanes if lane in lane_kernels), None)
+        kernel = lane_kernels[census_lane]
+        src = kernel.get_kernel_source()
+        tokens = ("mfma", "v_mma", "du_mma", "wgmma", "v_fma", "ds_read")
+        counts = {tok: src.count(tok) for tok in tokens}
+        matrix_in_source = any(counts[tok] for tok in ("mfma", "v_mma", "du_mma", "wgmma"))
+        census = " ".join(f"{tok} x{counts[tok]}" for tok in tokens if counts[tok])
+        verdict("6 source", True,
+                f"generated source ({census_lane}): {census or 'no matched tokens'}"
+                + ("  -> T.gemm lowers to matrix instructions" if matrix_in_source
+                   else "  -> no matrix instruction in the generated source"))
+    except Exception as error:
+        verdict("6 source", False, f"{type(error).__name__}: {brief(error)}")
 
-    if args.json:
-        payload = {
-            "device": {
-                "name": torch.cuda.get_device_name(0),
-                "arch": arch,
-                "compute_units": props.multi_processor_count,
-                "memory_gib": props.total_memory / (1 << 30),
-                "torch": torch.__version__,
-                "hip": torch.version.hip,
-            },
-            "target": str(target),
-            "baseline": "torch.mm (rocBLAS/hipBLASLt on ROCm)",
-            "shapes": [f"{m}x{n}x{k}" for m, n, k in shapes],
-            "dtypes": dtypes,
-            "iterations": args.iterations,
-            "warmup": args.warmup,
-            "rounds": args.rounds,
-            "results": [asdict(row) for row in all_rows],
-        }
-        path = Path(args.json)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(payload, indent=2, allow_nan=False))
-        print(f"\nwrote {path}")
+    # ---- stage 7: T.gemm vs rocBLAS, per dtype lane --------------------------
+    # Mirror of triton_probe's stage 7: per lane a rocBLAS baseline (torch.mm),
+    # one naive tilelang config, the ratio, then --sweep over the config list.
+    # A lane whose every config fails to compile (the DTK fp32 whitelist on
+    # gfx936) records the failure and does not stop the other lane.
+    lane_tf = {}
+    lane_state = {}
+    try:
+        parts = args.gemm_shape.lower().replace(",", "x").split("x")
+        m, n, k = (int(part) for part in parts)
+        flops = 2 * m * n * k
 
-    print(
-        "\nlegend: vs rocBLAS = rocBLAS_ms / tilelang_ms; "
-        "> 1 means TileLang is faster."
-    )
-    return 0 if any_ok else 1
+        for lane in lanes:
+            tl_dtype, torch_name, rtol, atol = DTYPE_INFO[lane]
+            torch_dtype = getattr(torch, torch_name)
+            try:
+                torch.manual_seed(0)
+                a = torch.randn(m, k, device="cuda", dtype=torch_dtype)
+                b = torch.randn(k, n, device="cuda", dtype=torch_dtype)
+                c = torch.empty(m, n, device="cuda", dtype=torch_dtype)
+
+                # rocBLAS baseline: torch.mm, the same number triton_probe times
+                for _ in range(3):
+                    torch.mm(a, b, out=c)
+                torch.cuda.synchronize()
+                start = torch.cuda.Event(enable_timing=True)
+                end = torch.cuda.Event(enable_timing=True)
+                start.record()
+                for _ in range(args.iterations):
+                    torch.mm(a, b, out=c)
+                end.record()
+                end.synchronize()
+                rocblas_ms = start.elapsed_time(end) / args.iterations
+                rocblas_tf = flops / (rocblas_ms * 1e9)
+
+                def time_config(cfg):
+                    kernel = tilelang.compile(
+                        build_gemm_prim(m, n, k, cfg, tl_dtype), target=target)
+                    for _ in range(3):
+                        kernel(a, b, c)
+                    torch.cuda.synchronize()
+                    start.record()
+                    for _ in range(args.iterations):
+                        kernel(a, b, c)
+                    end.record()
+                    end.synchronize()
+                    return start.elapsed_time(end) / args.iterations
+
+                print(f"\n[7 timing {lane}] {m}x{n}x{k}, {args.iterations} iterations")
+                print(f"  rocBLAS  {rocblas_ms:9.3f} ms  {rocblas_tf:8.2f} TFLOP/s")
+
+                baseline_cfg = DEFAULT_CONFIGS[lane][0]
+                tl_ms = time_config(baseline_cfg)
+                tl_tf = flops / (tl_ms * 1e9)
+                lane_tf[lane] = tl_tf
+                print(f"  tilelang {tl_ms:9.3f} ms  {tl_tf:8.2f} TFLOP/s"
+                      f"  ratio {rocblas_ms / tl_ms:6.3f}x")
+                verdict(f"7 timing {lane}", True,
+                        f"tilelang {tl_tf:.2f} TF vs rocBLAS {rocblas_tf:.2f} TF")
+
+                rows = []
+                if args.sweep:
+                    print(f"\n[7 sweep {lane}] {m}x{n}x{k}")
+                    for cfg in DEFAULT_CONFIGS[lane]:
+                        problem = config_problem(cfg, lane)
+                        if problem:
+                            print(f"  {config_label(cfg):24s} skip: {problem}")
+                            continue
+                        try:
+                            ms = time_config(cfg)
+                        except Exception as error:
+                            print(f"  {config_label(cfg):24s} failed: "
+                                  f"{type(error).__name__} {brief(error, 120)}")
+                            continue
+                        rows.append((flops / (ms * 1e9), ms, cfg))
+                    for tf, ms, cfg in sorted(rows, key=lambda r: r[0], reverse=True):
+                        print(f"  {config_label(cfg):24s} {ms:9.3f} ms  {tf:7.2f} TF"
+                              f"  {rocblas_ms / ms:6.3f}x rocBLAS")
+                    if rows:
+                        best = max(rows, key=lambda r: r[0])
+                        print(f"  best {config_label(best[2])}: {best[0]:.2f} TF "
+                              f"({rocblas_ms / best[1]:.3f}x rocBLAS; "
+                              f"baseline was {tl_tf:.2f} TF)")
+
+                # Champion, per lane: the sweep winner, else the recorded
+                # fallback.  Stage 8 validates what we would actually adopt.
+                champion = max(rows, key=lambda r: r[0])[2] if rows else CHAMPION_FALLBACK[lane]
+                lane_state[lane] = {"a": a, "b": b, "c": c, "champion": champion}
+
+                if args.dump_source:
+                    os.makedirs(args.dump_source, exist_ok=True)
+                    for tag, cfg in (("baseline", baseline_cfg), ("champion", champion)):
+                        try:
+                            kernel = tilelang.compile(
+                                build_gemm_prim(m, n, k, cfg, tl_dtype), target=target)
+                            src = kernel.get_kernel_source()
+                        except Exception as error:
+                            print(f"  source dump {tag} {lane} failed: "
+                                  f"{type(error).__name__}: {brief(error, 120)}")
+                            continue
+                        path = os.path.join(args.dump_source, f"{tag}.{lane}.hip")
+                        with open(path, "w") as handle:
+                            handle.write(src)
+                        tokens = ("mfma", "v_mma", "du_mma", "wgmma", "v_fma", "ds_read")
+                        counts = {tok: src.count(tok) for tok in tokens}
+                        census = " ".join(f"{tok}={counts[tok]}"
+                                          for tok in tokens if counts[tok])
+                        print(f"  {tag} {lane} source census: "
+                              f"{census or 'no matched tokens'}")
+            except Exception as error:
+                verdict(f"7 timing {lane}", False, f"{type(error).__name__}: {brief(error)}")
+    except Exception as error:
+        verdict("7 timing", False, f"{type(error).__name__}: {error}")
+
+    # ---- stage 8: champion numerics on the timing shape, per lane ----------
+    # The adoption question: the champion (swept or fallback) must stay
+    # inside the dtype's gate on the real shape.  A NaN-filled output first,
+    # so an un-written tile cannot pass by luck.
+    for lane, state in lane_state.items():
+        tl_dtype, torch_name, rtol, atol = DTYPE_INFO[lane]
+        a, b, c, champion = state["a"], state["b"], state["c"], state["champion"]
+        try:
+            ref = torch.mm(a, b)
+            kernel = tilelang.compile(
+                build_gemm_prim(m, n, k, champion, tl_dtype), target=target)
+            okc, max_abs, max_rel, detail = check_kernel(
+                kernel, a, b, c, ref, rtol, atol)
+            verdict(f"8 numerics {lane}", okc,
+                    (f"max abs {max_abs:.2e}, max rel {max_rel:.2e} vs torch.mm"
+                     if okc else f"check failed: {detail}"))
+        except Exception as error:
+            verdict(f"8 numerics {lane}", False,
+                    f"{type(error).__name__}: {brief(error)}")
+
+    # ---- verdict summary ----------------------------------------------------
+    print("\nverdict:")
+    for stage, status in _VERDICTS:
+        print(f"  {stage:12s} {status}")
+
+    def lane_txt(lane):
+        if lane not in lanes:
+            return "not run"
+        return "pass" if gemm_ok.get(lane) else "fail"
+
+    any_lane = any(gemm_ok.values())
+    print(f"\ntilelang usable for T.gemm on this DCU: {'yes' if any_lane else 'no'}"
+          f" (fp16 {lane_txt('fp16')}, fp32 {lane_txt('fp32')},"
+          f" matrix-instr in source {matrix_in_source})")
+    for lane, tf in lane_tf.items():
+        print(f"tilelang {lane} gemm {tf:.2f} TF "
+              f"(see [7 timing {lane}] for the rocBLAS ratio)")
+    core_ok = all(status == "pass" for stage, status in _VERDICTS[:3])
+    return 0 if core_ok and any_lane else 1
 
 
 if __name__ == "__main__":
