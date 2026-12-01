@@ -8,6 +8,7 @@ Stages, each independent, each with a printed verdict:
   3  smoke kernel: compile + run + numerics (vector add)
   4  fp32 tl.dot correctness vs torch.mm
   5  fp16 tl.dot correctness (mfma-friendly dtype)
+  5b bf16 tl.dot correctness (the other 2-byte matrix dtype)
   6  ISA inspection of the correctness kernels: does the generated amdgcn
      contain matrix instructions -- counted as BOTH 'mfma' and 'v_mma',
      because gfx928 spells the instruction family v_mma_* and counting
@@ -17,8 +18,8 @@ Stages, each independent, each with a printed verdict:
      was never inspected -- its lowering can differ from the small
      correctness kernels
   7  tl.dot GEMM vs rocBLAS timing (the rocBLAS-parity question), per
-     dtype lane: fp16 and fp32 each get their own rocBLAS baseline and
-     triton timing (--dtypes selects, default both); --sweep walks
+     dtype lane: each selected dtype gets its own rocBLAS baseline and
+     triton timing (--dtypes selects, default fp16,fp32); --sweep walks
      tile/warp/stage configs, masks on and off, GROUP_M L2 rasterization
      (the grouped pid swizzle); the fp32 lane re-times the winner under
      input_precision="ieee" -- the fp32-strict path, since the default
@@ -74,8 +75,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--sweep", action="store_true",
                         help="walk tile/warp/stage configs in the timing stage")
     parser.add_argument("--dtypes", default="fp16,fp32",
-                        help="dtype lanes for the timing stage: fp16, fp32, "
-                             "or both (default: fp16,fp32)")
+                        help="dtype lanes for the timing stage: fp16, bf16, "
+                             "fp32, or any combination (default: fp16,fp32)")
     parser.add_argument("--dump-ir", metavar="DIR",
                         help="write the champion/baseline kernels' full IR stack "
                              "(ttir/ttgir/llir/amdgcn) to DIR, plus an amdgcn "
@@ -231,6 +232,16 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as error:
         verdict("5 fp16 dot", False, f"{type(error).__name__}: {error}")
 
+    bf16_ok = False
+    try:
+        a, b, c = run_dot(256, 256, 256, torch.bfloat16, False)
+        expected = a.float() @ b.float()
+        torch.testing.assert_close(c, expected, rtol=2e-2, atol=2e-2)
+        bf16_ok = True
+        verdict("5b bf16 dot", True, "numerics match (fp32 accumulate)")
+    except Exception as error:
+        verdict("5b bf16 dot", False, f"{type(error).__name__}: {error}")
+
     # ---- stage 6: ISA inspection --------------------------------------------
     def scan_cache():
         files = sorted(glob.glob(os.path.join(_CACHE_DIR, "**", "*.amdgcn"),
@@ -274,13 +285,14 @@ def main(argv: list[str] | None = None) -> int:
         parts = args.gemm_shape.lower().replace(",", "x").split("x")
         m, n, k = (int(part) for part in parts)
         flops = 2 * m * n * k
-        torch_dtypes = {"fp16": torch.float16, "fp32": torch.float32}
+        torch_dtypes = {"fp16": torch.float16, "bf16": torch.bfloat16,
+                        "fp32": torch.float32}
         lanes = [lane for lane in args.dtypes.replace(",", " ").split() if lane]
 
         for lane in lanes:
             if lane not in torch_dtypes:
                 verdict(f"7 timing {lane}", False,
-                        f"unknown dtype lane {lane!r}; expected fp16 or fp32")
+                        f"unknown dtype lane {lane!r}; expected fp16, bf16 or fp32")
                 continue
             try:
                 dtype = torch_dtypes[lane]
@@ -547,7 +559,7 @@ def main(argv: list[str] | None = None) -> int:
     # exact-accumulate already, there is no precision variant.
     for lane, state in lane_state.items():
         a, b, best_cfg = state["a"], state["b"], state["best_cfg"]
-        tol = 1e-2 if lane == "fp16" else 1e-3
+        tol = {"fp16": 1e-2, "bf16": 2e-2, "fp32": 1e-3}[lane]
         try:
             ref = a @ b
             scale = ref.abs().max().clamp(min=1.0)
@@ -577,8 +589,10 @@ def main(argv: list[str] | None = None) -> int:
     for stage, status in _VERDICTS:
         print(f"  {stage:12s} {status}")
     core_ok = all(status == "pass" for stage, status in _VERDICTS[:4])
-    print(f"\ntriton usable for tl.dot on this DCU: {'yes' if fp32_ok or fp16_ok else 'no'}"
-          f" (fp32 {fp32_ok}, fp16 {fp16_ok}, matrix-instr lowering "
+    print(f"\ntriton usable for tl.dot on this DCU: "
+          f"{'yes' if fp32_ok or fp16_ok or bf16_ok else 'no'}"
+          f" (fp32 {fp32_ok}, fp16 {fp16_ok}, bf16 {bf16_ok}, "
+          f"matrix-instr lowering "
           f"{mfma_count > 0 or v_mma_count > 0}"
           f" [post-timing scan: mfma x{mfma_count}, v_mma x{v_mma_count}])")
     # The roof is an fp32 VALU chain rate: only the fp32 lane compares

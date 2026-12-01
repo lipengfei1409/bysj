@@ -14,11 +14,12 @@ Stages, each independent, each with a printed verdict:
   3  smoke kernel: an elementwise copy compiles, runs, and matches
   4  fp32 T.gemm correctness vs torch.mm (256^3)
   5  fp16 T.gemm correctness vs torch.mm (256^3)
+  5b bf16 T.gemm correctness vs torch.mm (256^3)
   6  kernel-source census: matrix instructions in the generated source
      (TileLang's answer to triton_probe's amdgcn cache scan)
-  7  T.gemm GEMM vs rocBLAS timing, per dtype lane: fp16 and fp32 each get
-     their own rocBLAS baseline (torch.mm) and tilelang timing (--dtypes
-     selects, default both); --sweep walks the per-dtype tile configs and
+  7  T.gemm GEMM vs rocBLAS timing, per dtype lane: every selected dtype
+     gets its own rocBLAS baseline (torch.mm) and tilelang timing (--dtypes
+     selects, default fp16,fp32); --sweep walks the per-dtype tile configs and
      reports the champion.  No ieee retime here: TileLang has no tf32 knob
      to ride, T.gemm accumulates fp32 by construction in both lanes
   6b source re-census of the champions: the timing kernels are the ones
@@ -75,7 +76,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--sweep", action="store_true",
                         help="walk the per-dtype tile configs in the timing lanes")
     parser.add_argument("--dtypes", default="fp16,fp32",
-                        help="dtype lanes: fp16, fp32, or both (default: fp16,fp32)")
+                        help="dtype lanes: fp16, bf16, fp32, or any combination "
+                             "(default: fp16,fp32)")
     parser.add_argument("--arch", default="auto",
                         help="override the HIP arch, e.g. gfx936 (default: auto-detect)")
     parser.add_argument("--dump-source", metavar="DIR",
@@ -159,9 +161,9 @@ def main(argv: list[str] | None = None) -> int:
     verdict("2 target", True, f"{label} (rocminfo first, torch gcnArchName fallback)")
 
     lanes = [lane for lane in args.dtypes.replace(",", " ").split() if lane]
-    if not lanes or any(lane not in ("fp16", "fp32") for lane in lanes):
+    if not lanes or any(lane not in ("fp16", "bf16", "fp32") for lane in lanes):
         verdict("2 target", False,
-                f"bad --dtypes {args.dtypes!r}; expected fp16, fp32 or both")
+                f"bad --dtypes {args.dtypes!r}; expected fp16, bf16, fp32")
         return 1
 
     # ---- stage 3: smoke kernel ----------------------------------------------
@@ -228,6 +230,7 @@ def main(argv: list[str] | None = None) -> int:
     # dtype lane -> (TileLang dtype, torch dtype name, rtol, atol)
     DTYPE_INFO = {
         "fp16": ("float16", "float16", 1e-2, 1e-2),
+        "bf16": ("bfloat16", "bfloat16", 2e-2, 2e-2),
         "fp32": ("float32", "float32", 1e-3, 1e-3),
     }
 
@@ -282,6 +285,16 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as error:
         verdict("5 fp16 gemm", False, f"{type(error).__name__}: {brief(error)}")
 
+    bf16_ok = False
+    try:
+        bf16_ok, kernel, _, _, _, detail = run_gemm(
+            256, 256, 256, "bf16", 128, 128, 32, 3, 256)
+        stage_kernels["bf16"] = kernel
+        verdict("5b bf16 gemm", bf16_ok,
+                "numerics match torch.mm" if bf16_ok else f"check failed: {detail}")
+    except Exception as error:
+        verdict("5b bf16 gemm", False, f"{type(error).__name__}: {brief(error)}")
+
     # ---- stage 6: kernel-source census ---------------------------------------
     # TileLang has no triton-style code cache to scan; the generated source
     # string carries the intrinsics, which answers the same "matrix or VALU"
@@ -333,6 +346,14 @@ def main(argv: list[str] | None = None) -> int:
                 (64, 64, 32, 3, 128),
                 (64, 64, 32, 2, 128),
             ],
+            "bf16": [
+                (128, 128, 32, 3, 256),
+                (128, 64, 32, 3, 128),
+                (64, 128, 32, 3, 128),
+                (64, 64, 64, 2, 128),
+                (64, 64, 32, 3, 128),
+                (64, 64, 32, 2, 128),
+            ],
             "fp32": [
                 (128, 64, 16, 3, 128),
                 (64, 128, 16, 3, 128),
@@ -345,6 +366,7 @@ def main(argv: list[str] | None = None) -> int:
         # build rejects the lane) and takes the analogous small tile.
         champion_fallback = {
             "fp16": (64, 64, 32, 2, 128),
+            "bf16": (64, 64, 32, 2, 128),
             "fp32": (64, 64, 16, 2, 128),
         }
 
@@ -474,7 +496,7 @@ def main(argv: list[str] | None = None) -> int:
 
     for lane, state in lane_state.items():
         a, b, c, champion = state["a"], state["b"], state["c"], state["champion"]
-        tol = 1e-2 if lane == "fp16" else 1e-3
+        tol = {"fp16": 1e-2, "bf16": 2e-2, "fp32": 1e-3}[lane]
         try:
             kernel = tilelang.compile(
                 build_gemm(m, n, k, *champion, DTYPE_INFO[lane][0]), target=target)
@@ -495,13 +517,13 @@ def main(argv: list[str] | None = None) -> int:
         print(f"  {stage:12s} {status}")
     core_ok = all(status == "pass" for stage, status in _VERDICTS[:3])
     print(f"\ntilelang usable for T.gemm on this DCU: "
-          f"{'yes' if fp32_ok or fp16_ok else 'no'}"
-          f" (fp32 {fp32_ok}, fp16 {fp16_ok}, "
+          f"{'yes' if fp32_ok or fp16_ok or bf16_ok else 'no'}"
+          f" (fp32 {fp32_ok}, fp16 {fp16_ok}, bf16 {bf16_ok}, "
           f"matrix-instr in source {matrix_in_source})")
     for lane, tf in lane_tf.items():
         print(f"tilelang {lane} gemm {tf:.2f} TF "
               f"(see [7 timing {lane}] for the rocBLAS ratio)")
-    return 0 if core_ok and (fp32_ok or fp16_ok) else 1
+    return 0 if core_ok and (fp32_ok or fp16_ok or bf16_ok) else 1
 
 
 if __name__ == "__main__":
