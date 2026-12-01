@@ -3,8 +3,9 @@
 The kernel is built into the extension from `kernels/gemm/gemm.cpp`, which carries its
 own Python binding (`gemm_bind`); it also builds standalone with `kernels/gemm/Makefile`.  This kernel is the yardstick the model's GEMM shapes are measured
 against, so it has to be right on the same shapes and against the same reference --
-`torch.matmul`, which is rocBLAS on the device.  It handles
-edges by predicate, so shapes that do not fill the tile are part of the contract here.
+`torch.matmul`, which is rocBLAS on the device.  The store is direct, so m and n
+must be multiples of the selected tile (the entry guards; ragged shapes are
+rejected), while k is arbitrary (the stager zero-fills past it).
 """
 import unittest
 
@@ -30,13 +31,22 @@ def _launch_dense(a, b):
     d = torch.empty((m, n), device=a.device, dtype=a.dtype)
     return _extension("gemm").gemm(a, b, c, d)
 
+
+def _launch_tile(a, b, block_m, block_n, block_k):
+    """Same, with an explicit compiled tile (block shape from kTiles)."""
+    m, n = a.shape[0], b.shape[1]
+    c = torch.zeros((m, n), device=a.device, dtype=a.dtype)
+    d = torch.empty((m, n), device=a.device, dtype=a.dtype)
+    return _extension("gemm").gemm(a, b, c, d, block_m, block_n, block_k)
+
 _SKIP = ("requires the built dense GEMM (kernels._C.gemm, from "
          "kernels/gemm/gemm.cpp) and a supported DCU")
 
-#: Tile-filling shapes, then shapes that deliberately leave a partial block.
+#: Tile-multiple shapes (m a multiple of 128, n of 64 for the default tile),
+#: with ragged k for the zero-fill path.
 SHAPES = (
-    (64, 64, 8),
-    (64, 64, 64),
+    (128, 64, 8),
+    (128, 64, 1),
     (128, 128, 128),
     (256, 512, 256),
     (512, 512, 512),
@@ -46,7 +56,8 @@ SHAPES = (
     (512, 2048, 512),
 )
 
-PARTIAL_SHAPES = (
+#: Ragged shapes: m or n not a tile multiple, which the entry rejects.
+RAGGED_SHAPES = (
     (1, 1, 1),
     (17, 33, 5),
     (63, 65, 7),
@@ -87,27 +98,46 @@ class DenseGemmAccuracyTests(unittest.TestCase):
             with self.subTest(shape=(m, n, k)):
                 _check(m, n, k)
 
-    def test_partial_tiles_match_rocblas(self) -> None:
-        # Edges are handled by predicate rather than by rejecting the shape.
-        for m, n, k in PARTIAL_SHAPES:
+    def test_ragged_shapes_are_rejected(self) -> None:
+        # The store is direct with no edge predicates; the entry guards.
+        for m, n, k in RAGGED_SHAPES:
             with self.subTest(shape=(m, n, k)):
-                _check(m, n, k, rtol=1e-4)
+                a = torch.zeros(m, k, device="cuda")
+                b = torch.zeros(k, n, device="cuda")
+                with self.assertRaises(RuntimeError):
+                    _launch_dense(a, b)
+
+    def test_the_128x128_tile_matches_rocblas(self) -> None:
+        # The col_groups=2 tile: its direct store was never covered and
+        # carried a wrong-column (missing wave_col0) bug until 12-02.  The
+        # full-tile shape exercises the direct store, the ragged one the
+        # edge slab + bounds-checked copy.
+        for m, n, k in ((256, 256, 64), (256, 128, 33)):
+            with self.subTest(shape=(m, n, k)):
+                torch.manual_seed(0)
+                a = torch.randn(m, k, device="cuda")
+                b = torch.randn(k, n, device="cuda")
+                d = _launch_tile(a, b, 128, 128, 8)
+                expected = a @ b
+                scale = float(expected.abs().max())
+                torch.testing.assert_close(d, expected, rtol=1e-4,
+                                           atol=1e-4 * max(scale, 1.0))
 
     def test_batched_gemm_matches_baddbmm(self) -> None:
-        for batch, m, n, k in ((2, 128, 128, 64), (5, 70, 52, 48), (3, 1, 1, 1)):
+        for batch, m, n, k in ((2, 128, 128, 64), (5, 128, 64, 48), (3, 128, 64, 1)):
             with self.subTest(shape=(batch, m, n, k)):
                 _check_batched(batch, m, n, k)
 
     def test_batched_shared_operands_and_rejection(self) -> None:
         # a/c 2-D shared across the batch, b per-batch: one weight book each.
         torch.manual_seed(3)
-        a = torch.randn(70, 48, device="cuda")
-        b = torch.randn(4, 48, 52, device="cuda")
-        c = torch.randn(70, 52, device="cuda")
-        d = torch.empty(4, 70, 52, device="cuda")
+        a = torch.randn(128, 48, device="cuda")
+        b = torch.randn(4, 48, 64, device="cuda")
+        c = torch.randn(128, 64, device="cuda")
+        d = torch.empty(4, 128, 64, device="cuda")
         d = _extension("gemm").gemm(a, b, c, d)
         torch.cuda.synchronize()
-        expected = torch.baddbmm(c, a.expand(4, 70, 48), b)
+        expected = torch.baddbmm(c, a.expand(4, 128, 48), b)
         scale = float(expected.abs().max())
         torch.testing.assert_close(d, expected, rtol=1e-4, atol=1e-4 * max(scale, 1.0))
         # disagreeing batch counts are rejected
@@ -127,16 +157,16 @@ class DenseGemmAccuracyTests(unittest.TestCase):
         torch.testing.assert_close(second, first, rtol=0, atol=0)
 
     def test_a_mismatched_k_is_rejected(self) -> None:
-        a = torch.zeros(8, 16, device="cuda")
-        b = torch.zeros(8, 16, device="cuda")
+        a = torch.zeros(128, 16, device="cuda")
+        b = torch.zeros(8, 64, device="cuda")
         with self.assertRaises(RuntimeError):
             _launch_dense(a, b)
 
     def test_the_output_is_a_fresh_tensor(self) -> None:
-        a = torch.randn(16, 16, device="cuda")
-        b = torch.randn(16, 16, device="cuda")
+        a = torch.randn(128, 64, device="cuda")
+        b = torch.randn(64, 64, device="cuda")
         c = _launch_dense(a, b)
-        self.assertEqual(c.shape, (16, 16))
+        self.assertEqual(c.shape, (128, 64))
         self.assertIsNot(c, a)
         self.assertIsNot(c, b)
 

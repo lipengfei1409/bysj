@@ -90,7 +90,12 @@ def _run_preset(args) -> int:
             engines.append(
                 ("dense", lambda a=a, b=b: _launch_dense(a, b)))
         for engine_name, call in engines:
-            ms = _time(call, args.iterations)
+            try:
+                ms = _time(call, args.iterations)
+            except Exception as error:  # noqa: BLE001 - shapes the entry rejects skip
+                print(f"  {name:16s} {engine_name:10s} skipped: "
+                      f"{type(error).__name__}: {error}")
+                continue
             rows.append((name, (m, n, k), engine_name, ms, flops / (ms * 1e9)))
         del a, b
 

@@ -24,12 +24,12 @@
 
 // Dense GEMM `d = a @ b + c` for the DCU: DUMMA + HIP only, torch stays out of
 // the device pass.  Layers, outer to inner -- CU tile (block_m x block_n x
-// block_k, `stages` SMEM stages deep), thread tile (waves tile the block; a
-// lane owns thread_m x thread_n), fragment (m16n16k8 matrix-core tiles), k
-// stages (global -> regs -> SMEM -> the other fragment set, one barrier per
-// stage).  Edges are predicates, so M, N, K are arbitrary; the addend c folds
-// into the accumulator; the epilogue writes d = acc through a 16-row strip on
-// edge tiles.
+// block_k), thread tile (waves tile the block; a lane owns thread_m x
+// thread_n), fragment (m16n16k8 matrix-core tiles).  The body walks m, then
+// n; per pair the addend c loads into the accumulator, the k loop loads its
+// slabs (HBM -> LDS, one BLOCK_K at a time) and mma's innermost, then the
+// store lands straight in HBM.  K is arbitrary (the stager zero-fills past
+// it); m and n must be multiples of the tile -- the host entry guards.
 
 
 
@@ -42,9 +42,9 @@ constexpr int kAPad = kPad;  //: A side; 2 is the 8 B bank-spread experiment
 constexpr int kKT = 8;       //: m16n16k8: the widest float32 fragment
 constexpr int kWaveSize = 64;
 
-// The compiled tiles, identified by block_m x block_n x block_k; stages,
-// waves and col_groups are decided in the kTiles table below, not by the
-// caller (the binding only takes the block shape).
+// The compiled tiles, identified by block_m x block_n x block_k; waves and
+// col_groups are decided in the kTiles table below, not by the caller (the
+// binding only takes the block shape).
 #define GEMM_TILE_128x64x16 128, 64, 16
 #define GEMM_TILE_128x64x32 128, 64, 32
 #define GEMM_TILE_64x64x32  64, 64, 32
@@ -54,13 +54,13 @@ constexpr int kWaveSize = 64;
 //: the rest is this file's internal choice per shape.
 struct TileConfig {
     int block_m, block_n, block_k;
-    int stages, waves, col_groups;
+    int waves, col_groups;
 };
 constexpr TileConfig kTiles[] = {
-    {GEMM_TILE_128x64x16, 2, 8, 1},  //: the measured default; 28.5 KB LDS, 2 blocks/CU
-    {GEMM_TILE_128x64x32, 2, 8, 1},  //: deeper k stage, half the barriers; 54 KB, 1 block/CU
-    {GEMM_TILE_64x64x32,  2, 4, 1},  //: the Triton champion shape; 33 KB
-    {GEMM_TILE_128x128x8, 2, 8, 2},  //: 4x2 warp grid; 29 KB incl. strip, 2 blocks/CU
+    {GEMM_TILE_128x64x16, 8, 1},  //: the measured default; 14.6 KB stage, 4 blocks/CU
+    {GEMM_TILE_128x64x32, 8, 1},  //: deeper k stage, half the barriers; 27.1 KB, 2 blocks/CU
+    {GEMM_TILE_64x64x32,  4, 1},  //: the Triton champion shape; 17.9 KB, 3 blocks/CU
+    {GEMM_TILE_128x128x8, 8, 2},  //: 4x2 warp grid; 10.3 KB stage
 };
 constexpr int kTileCount = static_cast<int>(sizeof(kTiles) / sizeof(kTiles[0]));
 
@@ -107,14 +107,12 @@ struct GemmParams {
 
 // du_load_matrix_sync only understands a leading dimension, so the staged tile
 // is plain row-major and the rows are padded (never swizzled).
-template <int BLOCK_M, int BLOCK_N, int BLOCK_K, int STAGES, int WAVES, int ColGroups>
+template <int BLOCK_M, int BLOCK_N, int BLOCK_K, int WAVES, int ColGroups>
 struct Tile {
     static constexpr int block_m = BLOCK_M;
     static constexpr int block_n = BLOCK_N;
     static constexpr int block_k = BLOCK_K;
-    static constexpr int stages = STAGES;
     static constexpr int steps = BLOCK_K / kKT;  // k8 fragments per stage
-    static_assert(stages == 2, "the pipeline is written for two buffers");
 
     static constexpr int waves = WAVES;
     static constexpr int threads = WAVES * kWaveSize;
@@ -136,8 +134,6 @@ struct Tile {
     static constexpr int stride_b = BLOCK_N + kPad;
     static constexpr int stage_a = BLOCK_M * stride_a;
     static constexpr int stage_b = block_k * stride_b;
-    static constexpr int strip = 16 * BLOCK_N;
-    static constexpr bool strip_reuses_a = stage_a >= strip;
 
     static constexpr int slots_a = BLOCK_M * block_k;
     static constexpr int slots_b = block_k * BLOCK_N;
@@ -145,22 +141,17 @@ struct Tile {
     static constexpr int vecs_b = slots_b / 4;
     static constexpr int regs4_a = (vecs_a + threads - 1) / threads;
     static constexpr int regs4_b = (vecs_b + threads - 1) / threads;
-    static constexpr int lds_bytes = (stages * stage_a + stages * stage_b) * 4;
-    static_assert(lds_bytes + (strip_reuses_a ? 0 : strip * 4) <= 64 * 1024,
-                  "the tile's SMEM stages exceed the 64 KB CU budget");
+    static constexpr int lds_bytes = (stage_a + stage_b) * 4;
+    static_assert(lds_bytes <= 64 * 1024, "the tile's SMEM stages exceed the 64 KB CU budget");
 
     static_assert(WAVES % ColGroups == 0, "the wave grid must tile the width");
     static_assert(row_groups * rows_per_wave == BLOCK_M, "waves must cover the rows");
-    static_assert(rows_per_wave % 16 == 0 && cpw % 16 == 0 && BLOCK_N % 16 == 0,
-                  "waves own whole 16x16 fragments");
+    static_assert(rows_per_wave % 16 == 0 && cpw % 16 == 0 && BLOCK_N % 16 == 0, "waves own whole 16x16 fragments");
     static_assert(stride_a * 4 % 8 == 0, "A rows stay 8 B aligned for the loader");
     static_assert(stride_b * 4 % 16 == 0, "B rows stay 16 B aligned for the loader");
     static_assert(block_k % kKT == 0, "the k stage must be whole k8 fragments");
-    static_assert(slots_a % 4 == 0 && slots_b % 4 == 0 &&
-                  stage_a % 4 == 0 && stage_b % 4 == 0,
-                  "stages must fill the float4 buffers evenly");
-    static_assert(regs4_a * threads >= vecs_a && regs4_b * threads >= vecs_b,
-                  "the register split must cover the stages");
+    static_assert(slots_a % 4 == 0 && slots_b % 4 == 0 && stage_a % 4 == 0 && stage_b % 4 == 0, "stages must fill the float4 buffers evenly");
+    static_assert(regs4_a * threads >= vecs_a && regs4_b * threads >= vecs_b, "the register split must cover the stages");
 };
 
 //: The per-element reuse ledger this tiling is judged by: the A stage is read
@@ -232,35 +223,14 @@ __device__ __forceinline__ void stage_block(bool store, const GemmParams& g, int
          regs_b);
 }
 
-//: Store the accumulator strip to HBM as `d = acc`, one thread per element.  The addend
-//: lives in the accumulator already, so there is no second read of `c` here.
-template <class G>
-__device__ __forceinline__ void write_chunk(const GemmParams& g, const float* stage,
-                                            int m0, int col0) {
-    // One owning wave's strip: 16 rows x G::cpw columns.  The owner stores its
-    // fragments with row stride G::block_n, so the read side matches that layout.
-    for (int slot = static_cast<int>(threadIdx.x); slot < 16 * G::cpw;
-         slot += G::threads) {
-        const int row = slot / G::cpw;
-        const int col = slot % G::cpw;
-        const int absolute_row = m0 + row;
-        const int absolute_col = col0 + col;
-        if (absolute_row < g.m && absolute_col < g.n)
-            g.d[absolute_row * g.d_stride + absolute_col] =
-                stage[row * G::block_n + col];
-    }
-}
-
 // All tile parameters are gemm's own template parameters; Tile derives the
 // rest (strides, fragment counts, stage sizes) from them.
-template <Tile tile>
+template <int BLOCK_M, int BLOCK_N, int BLOCK_K, int WAVES, int ColGroups>
 __device__ __forceinline__ void gemm(const GemmParams& g) {
-    using G = tile;
-    // k stages: two buffers per operand, one barrier per staged block.
-    // global -> regs (one block ahead) -> SMEM -> the other fragment set.
-    __shared__ float4 stage_a_buffer[2][G::stage_a / 4];
-    __shared__ float4 stage_b_buffer[2][G::stage_b / 4];
-    __shared__ float4 strip_buffer[G::strip_reuses_a ? 1 : G::strip / 4];
+    using G = Tile<BLOCK_M, BLOCK_N, BLOCK_K, WAVES, ColGroups>;
+    // One SMEM stage per operand: load BLOCK_K into it, consume it, restage.
+    __shared__ float4 stage_a_buffer[G::stage_a / 4];
+    __shared__ float4 stage_b_buffer[G::stage_b / 4];
 
     const int wave = static_cast<int>(threadIdx.x / kWaveSize);
     const int rg = wave / G::col_groups;
@@ -270,273 +240,74 @@ __device__ __forceinline__ void gemm(const GemmParams& g) {
     const int n0 = blockIdx.x * G::block_n;
     const int k_total = g.k;
     const int wave_row0 = m0 + rg * G::rows_per_wave;
-    //: A wave whose 16 rows all sit past `m` produces nothing: it skips the c load and
-    //: the wave-local work below, but still stages and hits every barrier.
-    const bool wave_live = wave_row0 < g.m;
-    //: The whole tile inside the matrix bounds with a 16 B-aligned result stride: the
-    //: result store goes straight from the accumulator to HBM.  An edge or misaligned
-    //: tile stores through the bounds-checked strip instead.
-    const bool direct = (m0 + G::block_m <= g.m) && (n0 + G::block_n <= g.n) &&
-                        (g.d_stride % 4 == 0);
     //: float4 staging needs a 16 B-aligned row stride; an odd stride falls back to scalar.
     const bool a_aligned = g.a_stride % 4 == 0;
     const bool b_aligned = g.b_stride % 4 == 0;
 
-    // Two accumulator sets, alternating: `du_mma_sync` writes a destination other than
-    // the one it reads, and a pair per fragment is what that costs.  `c_frag` starts at
-    // the addend, so `d_frag = a_frag * b_frag + c_frag` folds it in as it accumulates.
+    // `du_mma_sync` writes a destination other than the one it reads, so each
+    // fragment carries a running accumulator `c_frag` and a scratch `d_frag`;
+    // `c_frag` starts at the addend, so `d = a*b + c` folds it in as it goes.
     Accumulator c_frag[G::fragments];
     Accumulator d_frag[G::fragments];
-    // Two fragment sets, same trick one level up: the mma burst of block k runs
-    // on the set preloaded one iteration earlier, so the synchronous LDS loads
-    // stall the wave behind the in-flight mfma instead of in front of its burst.
-    AFragment a_fragment[2][G::steps][G::row_halves];
-    BFragment b_fragment[2][G::steps][G::groups];
-#pragma unroll
-    for (int index = 0; index < G::fragments; ++index)
-        fill_fragment(d_frag[index], 0.0f);  // the first mma overwrites it
+    // One fragment pair, reused per k step.
+    AFragment a_fragment;
+    BFragment b_fragment;
 
-    // Load the addend straight from HBM into the accumulator: `du_load_matrix_sync` with
-    // an explicit layout, the documented `d = a*b + c` pattern.  An edge tile's fragment
-    // load reads a little past the matrix, but the store skips those positions.  A wave
-    // entirely past `m` skips the load: its result is never stored.
-    const int c_stride = g.c_stride;
-    if (wave_live) {
-#pragma unroll
-        for (int half = 0; half < G::row_halves; ++half) {
-#pragma unroll
-            for (int group = 0; group < G::groups; ++group)
-                ld_matrix(c_frag[half * G::groups + group],
-                          g.c + (wave_row0 + half * 16) * c_stride + n0 + wave_col0 + group * 16,
-                          static_cast<unsigned>(c_stride), native::mem_row_major);
-        }
-    }
-
-    // Prologue: fill buffer 0, then the loop's single barrier is all that is needed.
+    // The compute: m and n walk the wave's output fragments; per pair the
+    // addend loads into the accumulator, the k loop walks K slab by slab --
+    // LDS holds one BLOCK_K slab at a time, so the HBM -> LDS load repeats
+    // per slab -- mma's innermost, and the store lands when the walk is done.
     float4 regs_a[G::regs4_a];
     float4 regs_b[G::regs4_b];
-    stage_block<G>(false, g, m0, n0, 0, nullptr, nullptr, regs_a, regs_b, a_aligned,
-                   b_aligned);
-    stage_block<G>(true, g, m0, n0, 0, reinterpret_cast<float*>(stage_a_buffer[0]),
-                   reinterpret_cast<float*>(stage_b_buffer[0]), regs_a, regs_b,
-                   a_aligned, b_aligned);
-    __syncthreads();
-
-    // Preload set 0 (block 0): the loop's mma bursts then always run on
-    // fragments that are already resident.
-    if (wave_live) {
 #pragma unroll
-        for (int step = 0; step < G::steps; ++step) {
+    for (int m = 0; m < G::row_halves; ++m) {
 #pragma unroll
-            for (int half = 0; half < G::row_halves; ++half) {
-                ld_matrix(a_fragment[0][step][half],
-                          reinterpret_cast<float*>(stage_a_buffer[0]) +
-                              (rg * G::rows_per_wave + half * 16) * G::stride_a +
-                              step * kKT,
-                          static_cast<unsigned>(G::stride_a));
-            }
+        for (int n = 0; n < G::groups; ++n) {
+            const int index = m * G::groups + n;
+            // the addend starts the accumulator: d = a*b + c.
+            ld_matrix(c_frag[index],
+                      g.c + (wave_row0 + m * 16) * g.c_stride +
+                          n0 + wave_col0 + n * 16,
+                      static_cast<unsigned>(g.c_stride), native::mem_row_major);
+            // load m, load n: this pair's k walk.
+            for (int k0 = 0; k0 < k_total; k0 += G::block_k) {
+                stage_block<G>(false, g, m0, n0, k0, nullptr, nullptr,
+                               regs_a, regs_b, a_aligned, b_aligned);
+                stage_block<G>(true, g, m0, n0, k0,
+                               reinterpret_cast<float*>(stage_a_buffer),
+                               reinterpret_cast<float*>(stage_b_buffer),
+                               regs_a, regs_b, a_aligned, b_aligned);
+                __syncthreads();
+                // the k loop: the slab's k8 steps, computed innermost.
 #pragma unroll
-            for (int group = 0; group < G::groups; ++group) {
-                ld_matrix(b_fragment[0][step][group],
-                          reinterpret_cast<float*>(stage_b_buffer[0]) +
-                              step * kKT * G::stride_b + wave_col0 + group * 16,
-                          static_cast<unsigned>(G::stride_b));
-            }
-        }
-    }
-
-    // Staged blocks are processed in pairs, so each fragment set index is a
-    // literal: a runtime set index makes the fragment arrays dynamically indexed,
-    // which lands them in scratch memory (the second DCU build ran at 0.13x
-    // because of exactly that).
-    const int n_blocks = static_cast<int>((k_total + G::block_k - 1) / G::block_k);
-    const int n_pairs = n_blocks / 2;
-
-    // Prefetch block 1's global reads: the first pair body stages it into
-    // buffer 1 behind the first burst.  Invariant entering a pair: set 0 holds
-    // staged block 2p, buffer 0 stages it, and regs_a/regs_b hold block 2p+1's
-    // global reads.
-    if (n_blocks > 1) {
-        stage_block<G>(false, g, m0, n0, G::block_k, nullptr, nullptr, regs_a, regs_b,
-                       a_aligned, b_aligned);
-    }
-
-    for (int pair = 0; pair < n_pairs; ++pair) {
-        const int k0 = pair * (2 * G::block_k);
-        const int k1 = k0 + G::block_k;
-        const int k2 = k1 + G::block_k;
-        const bool has1 = k1 < k_total;
-        const bool has2 = k2 < k_total;
-        const bool has3 = k2 + G::block_k < k_total;
-
-        // Burst of block 2p, on the set that entered the pair.
-        if (wave_live) {
-#pragma unroll
-            for (int step = 0; step < G::steps; ++step) {
-#pragma unroll
-                for (int half = 0; half < G::row_halves; ++half) {
-#pragma unroll
-                    for (int group = 0; group < G::groups; ++group) {
-                        const int index = half * G::groups + group;
-                        mma(d_frag[index], a_fragment[0][step][half],
-                            b_fragment[0][step][group], c_frag[index]);
-                        Accumulator previous = c_frag[index];
-                        c_frag[index] = d_frag[index];
-                        d_frag[index] = previous;
-                    }
-                }
-            }
-        }
-
-        if (has1) {
-            // block 2p+1's global reads are already in the staging registers
-            stage_block<G>(true, g, m0, n0, k1,
-                           reinterpret_cast<float*>(stage_a_buffer[1]),
-                           reinterpret_cast<float*>(stage_b_buffer[1]),
-                           regs_a, regs_b, a_aligned, b_aligned);
-            __syncthreads();
-            if (wave_live) {
-                // preload set 1 behind the in-flight mfma of block 2p
-#pragma unroll
-                for (int step = 0; step < G::steps; ++step) {
-#pragma unroll
-                    for (int half = 0; half < G::row_halves; ++half) {
-                        ld_matrix(a_fragment[1][step][half],
-                                  reinterpret_cast<float*>(stage_a_buffer[1]) +
-                                      (rg * G::rows_per_wave + half * 16) * G::stride_a +
-                                      step * kKT,
-                                  static_cast<unsigned>(G::stride_a));
-                    }
-#pragma unroll
-                    for (int group = 0; group < G::groups; ++group) {
-                        ld_matrix(b_fragment[1][step][group],
-                                  reinterpret_cast<float*>(stage_b_buffer[1]) +
-                                      step * kKT * G::stride_b + wave_col0 + group * 16,
-                                  static_cast<unsigned>(G::stride_b));
-                    }
-                }
-            }
-        }
-
-        // Burst of block 2p+1.
-        if (has1 && wave_live) {
-#pragma unroll
-            for (int step = 0; step < G::steps; ++step) {
-#pragma unroll
-                for (int half = 0; half < G::row_halves; ++half) {
-#pragma unroll
-                    for (int group = 0; group < G::groups; ++group) {
-                        const int index = half * G::groups + group;
-                        mma(d_frag[index], a_fragment[1][step][half],
-                            b_fragment[1][step][group], c_frag[index]);
-                        Accumulator previous = c_frag[index];
-                        c_frag[index] = d_frag[index];
-                        d_frag[index] = previous;
-                    }
-                }
-            }
-        }
-
-        if (has2) {
-            // refill the pair: prefetch block 2p+2's global reads, stage them
-            // into buffer 0, preload set 0
-            stage_block<G>(false, g, m0, n0, k2, nullptr, nullptr, regs_a, regs_b,
-                           a_aligned, b_aligned);
-            stage_block<G>(true, g, m0, n0, k2,
-                           reinterpret_cast<float*>(stage_a_buffer[0]),
-                           reinterpret_cast<float*>(stage_b_buffer[0]),
-                           regs_a, regs_b, a_aligned, b_aligned);
-            __syncthreads();
-            if (wave_live) {
-#pragma unroll
-                for (int step = 0; step < G::steps; ++step) {
-#pragma unroll
-                    for (int half = 0; half < G::row_halves; ++half) {
-                        ld_matrix(a_fragment[0][step][half],
-                                  reinterpret_cast<float*>(stage_a_buffer[0]) +
-                                      (rg * G::rows_per_wave + half * 16) * G::stride_a +
-                                      step * kKT,
-                                  static_cast<unsigned>(G::stride_a));
-                    }
-#pragma unroll
-                    for (int group = 0; group < G::groups; ++group) {
-                        ld_matrix(b_fragment[0][step][group],
-                                  reinterpret_cast<float*>(stage_b_buffer[0]) +
-                                      step * kKT * G::stride_b + wave_col0 + group * 16,
-                                  static_cast<unsigned>(G::stride_b));
-                    }
-                }
-            }
-        }
-
-        if (has3) {
-            // block 2p+3's global reads, for the next pair's stage into buffer 1
-            stage_block<G>(false, g, m0, n0, k2 + G::block_k, nullptr, nullptr,
-                           regs_a, regs_b, a_aligned, b_aligned);
-        }
-    }
-
-    // Odd staged-block count: the last block sits in set 0 / buffer 0.
-    if (n_blocks % 2 == 1 && wave_live) {
-#pragma unroll
-        for (int step = 0; step < G::steps; ++step) {
-#pragma unroll
-            for (int half = 0; half < G::row_halves; ++half) {
-#pragma unroll
-                for (int group = 0; group < G::groups; ++group) {
-                    const int index = half * G::groups + group;
-                    mma(d_frag[index], a_fragment[0][step][half],
-                        b_fragment[0][step][group], c_frag[index]);
-                    Accumulator previous = c_frag[index];
+                for (int k = 0; k < G::steps; ++k) {
+                    ld_matrix(a_fragment,
+                              reinterpret_cast<float*>(stage_a_buffer) +
+                                  (rg * G::rows_per_wave + m * 16) * G::stride_a +
+                                  k * kKT,
+                              static_cast<unsigned>(G::stride_a));
+                    ld_matrix(b_fragment,
+                              reinterpret_cast<float*>(stage_b_buffer) +
+                                  k * kKT * G::stride_b + wave_col0 + n * 16,
+                              static_cast<unsigned>(G::stride_b));
+                    mma(d_frag[index], a_fragment, b_fragment, c_frag[index]);
                     c_frag[index] = d_frag[index];
-                    d_frag[index] = previous;
                 }
+                __syncthreads();
             }
-        }
-    }
-
-    // Epilogue: `d = acc`, straight to HBM for an aligned in-bounds tile, and through a
-    // 16-row strip for an edge tile.  The strip borrows the dead A stage buffer when
-    // that stage covers 16 x NT (128-row stages), and uses its own float4 array
-    // otherwise (the 128x128 tile's stage is only 16 rows deep).
-    const int d_stride = g.d_stride;
-    if (direct) {
-#pragma unroll
-        for (int half = 0; half < G::row_halves; ++half) {
-#pragma unroll
-            for (int group = 0; group < G::groups; ++group)
-                store_matrix(g.d + (m0 + rg * G::rows_per_wave + half * 16) * d_stride +
-                                 n0 + group * 16,
-                             c_frag[half * G::groups + group],
-                             static_cast<unsigned>(d_stride), native::mem_row_major);
-        }
-    } else {
-        float* strip = G::strip_reuses_a
-                           ? reinterpret_cast<float*>(stage_a_buffer[0])
-                           : reinterpret_cast<float*>(strip_buffer);
-        constexpr int kPieces = G::waves * G::row_halves;
-        for (int piece = 0; piece < kPieces; ++piece) {
-            const int owner = piece / G::row_halves;
-            const int half = piece % G::row_halves;
-            const int owner_cg = owner % G::col_groups;
-            if (wave == owner && wave_live) {
-#pragma unroll
-                for (int group = 0; group < G::groups; ++group)
-                    store_matrix(strip + wave_col0 + group * 16,
-                                 c_frag[half * G::groups + group],
-                                 static_cast<unsigned>(G::block_n), native::mem_row_major);
-            }
-            __syncthreads();
-            write_chunk<G>(g, strip, m0 + piece * 16,
-                           n0 + owner_cg * G::cpw);
-            __syncthreads();
+            // the store, in the m, n loops: straight from the accumulator to
+            // HBM -- the entry guarantees m and n are multiples of the tile.
+            store_matrix(g.d + (m0 + rg * G::rows_per_wave + m * 16) * g.d_stride +
+                                 n0 + wave_col0 + n * 16,
+                         c_frag[index], static_cast<unsigned>(g.d_stride),
+                         native::mem_row_major);
         }
     }
 }
 
 // The kernel: gemm's tile parameters folded into one launch; grid.z picks the
 // batch plane and the pointers step into it before the tile body runs.
-template <int BLOCK_M, int BLOCK_N, int BLOCK_K, int STAGES, int WAVES, int ColGroups>
+template <int BLOCK_M, int BLOCK_N, int BLOCK_K, int WAVES, int ColGroups>
 __global__ void __launch_bounds__(WAVES * kWaveSize) launch(const GemmParams g) {
     const int z = static_cast<int>(blockIdx.z);
     const GemmParams s{g.a + z * g.a_step, g.a_stride,
@@ -544,16 +315,16 @@ __global__ void __launch_bounds__(WAVES * kWaveSize) launch(const GemmParams g) 
                        g.c + z * g.c_step, g.c_stride,
                        g.d + z * g.d_step, g.d_stride,
                        g.m, g.n, g.k};
-    gemm<BLOCK_M, BLOCK_N, BLOCK_K, STAGES, WAVES, ColGroups>(s);
+    gemm<BLOCK_M, BLOCK_N, BLOCK_K, WAVES, ColGroups>(s);
 }
 
 // The per-config wrapper: instantiates the launch kernel with the same
 // parameters; grid, debug print and launch all read the derivation.
-template <int BLOCK_M, int BLOCK_N, int BLOCK_K, int STAGES, int WAVES, int ColGroups>
+template <int BLOCK_M, int BLOCK_N, int BLOCK_K, int WAVES, int ColGroups>
 void launch_wrapper(const GemmParams& g, hipStream_t stream) {
-    using G = Tile<BLOCK_M, BLOCK_N, BLOCK_K, STAGES, WAVES, ColGroups>;
+    using G = Tile<BLOCK_M, BLOCK_N, BLOCK_K, WAVES, ColGroups>;
 
-    static constexpr auto kernel = &launch<BLOCK_M, BLOCK_N, BLOCK_K, STAGES, WAVES, ColGroups>;
+    static constexpr auto kernel = &launch<BLOCK_M, BLOCK_N, BLOCK_K, WAVES, ColGroups>;
     const dim3 grid(static_cast<unsigned>((g.n + G::block_n - 1) / G::block_n),
                     static_cast<unsigned>((g.m + G::block_m - 1) / G::block_m),
                     static_cast<unsigned>(g.batch));
@@ -563,10 +334,10 @@ void launch_wrapper(const GemmParams& g, hipStream_t stream) {
         if (hipFuncGetAttributes(&attributes, reinterpret_cast<const void*>(kernel)) ==
             hipSuccess) {
             std::printf(
-                "dense gemm: block=%dx%dx%d stages=%d thread=%dx%dx%d waves=%d "
+                "dense gemm: block=%dx%dx%d thread=%dx%dx%d waves=%d "
                 "grid=%dx2 pad=%d/%d regs=%d lds=%zu B threads=%d grid=(%u,%u,%u)\n",
                 G::block_m, G::block_n, G::block_k,
-                G::stages, G::thread_m, G::thread_n,
+                G::thread_m, G::thread_n,
                 G::thread_k, G::waves, G::col_groups,
                 kAPad, kPad, attributes.numRegs,
                 static_cast<size_t>(attributes.sharedSizeBytes),
@@ -584,8 +355,8 @@ void launch_wrapper(const GemmParams& g, hipStream_t stream) {
 // Python block arguments only pick the slot.
 using Launcher = void (*)(const gemm::GemmParams&, hipStream_t);
 #define GEMM_SLOT(i) &gemm::launch_wrapper<gemm::kTiles[i].block_m, \
-    gemm::kTiles[i].block_n, gemm::kTiles[i].block_k, gemm::kTiles[i].stages, \
-    gemm::kTiles[i].waves, gemm::kTiles[i].col_groups>
+    gemm::kTiles[i].block_n, gemm::kTiles[i].block_k, gemm::kTiles[i].waves, \
+    gemm::kTiles[i].col_groups>
 constexpr Launcher kLaunchers[gemm::kTileCount] = {
     GEMM_SLOT(0), GEMM_SLOT(1), GEMM_SLOT(2), GEMM_SLOT(3),
 };
@@ -677,6 +448,12 @@ Tensor gemm(Tensor a, Tensor b, Tensor c, Tensor d,
         TORCH_CHECK(false, "no compiled dense GEMM tile for block=", block_m,
                     "x", block_n, "x", block_k, "; compiled:", compiled);
     }
+    const auto& t = gemm::kTiles[which];
+    TORCH_CHECK(m % t.block_m == 0 && n % t.block_n == 0 &&
+                td.layout.strides[0] % 4 == 0,
+                "the direct store needs m and n to be multiples of the tile "
+                "(block=", t.block_m, "x", t.block_n,
+                ") and a 4-float aligned d stride; got m=", m, ", n=", n);
     gemm::kLaunchers[which](g, stream);
     launch_check();
     return d;

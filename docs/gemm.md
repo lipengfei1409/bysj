@@ -9,10 +9,10 @@ SIMT 配置）推导出的剩余优化点。模型侧的背景与逐元素链在
 
 ## 1. 现状：核结构与旋钮
 
-五级切分：矩阵 → block tile → K stage（SMEM 双缓冲）→ wave tile（寄存器）→
+五级切分：矩阵 → block tile → K stage（SMEM 单缓冲）→ wave tile（寄存器）→
 fragment（DUMMA）。编译集由 kTiles 表定义：每项用 block_m x block_n x block_k
 的 define 标识（`GEMM_TILE_128x64x16` / `GEMM_TILE_128x64x32` /
-`GEMM_TILE_64x64x32` / `GEMM_TILE_128x128x8`），stages/waves/col_groups 由表
+`GEMM_TILE_64x64x32` / `GEMM_TILE_128x128x8`），waves/col_groups 由表
 内部确定；binding 只暴露 block_m/block_n/block_k（-1 取第一项），未编译的
 block 组合被拒绝并打印已编译集合；加新 tile = 加一个 define + 一行表项重编译
 （Tile 的 static_assert 会拦下超 64 KB LDS 预算的形状）。历史实测过的
@@ -27,11 +27,20 @@ tile 菜单（装载比与 SMEM 数字仍作选型参考）：
 
 - 装载比 = 每条 mma 摊到的同步 LDS fragment 装载次数 = (rh+g)/(rh·g)。
 - 旋钮：kTiles 表（每 tile 一行：define 的 block 三元组 + 内定的
-  stages/waves/col_groups，加行即加实例）与文件顶部的 pad 常量（`kPad`/`kAPad`，
+  waves/col_groups，加行即加实例）与文件顶部的 pad 常量（`kPad`/`kAPad`，
   SMEM 行以 float 计）；debug 打印 `-DDEBUG`。
-- 已落地的结构性改动：`stage_c` 删除（strip 复用 A stage 或独立缓冲）、per-wave
-  edge 策略（整段越界的波跳过装载与 mma）、fragment 寄存器双缓冲（配对流水线，
-  set 索引为字面量）、128×128 tile 的二维波网格（COL_GROUPS 参数）。
+- 已落地的结构性改动：`stage_c` 删除（strip 复用 A stage 或独立缓冲）、128×128 tile
+  的二维波网格（col_groups 内定）。fragment 寄存器双缓冲（配对流水线）与 wave_live
+  越界波跳过在 12-02 的重写中拆除。循环序现为 m → n → k：c 装载、A/B 装载与 store 全在
+  m、n 循环内（c 起累加器 d=a*b+c、k 走完即落盘），k 最内层计算、沿 K 逐 slab 走（LDS
+  一次装不下整条 K）。代价是每个 (m,n) 各自重装整块 slab——装载流量与 barrier 数
+  ×(row_halves×groups)（128×64 tile 4×、128×128 tile 8×），这是《CUDA 指南》阶梯里
+  共享内存分块的直排档；k 外层共享装载（原 blk 结构，装一次全 (m,n) 用）是高一级，
+  要吞吐时升回去。store 只留 direct（12-02）：边缘谓词、out_slab、strip 全删，入口守卫
+  m/n 必须是所选 tile 的倍数、d 行距 4 float 对齐——3000 行族（3000 非 128 倍数）从此
+  被拒，要跑它们需恢复边缘路径或换 tile；k 仍任意（stager 补零）。顺带修掉直存地址漏
+  `wave_col0` 的潜伏 bug（cg=1 时恒为 0 无影响；128×128（cg=2）此前会写错列，该路径
+  从未被精度测试覆盖）。
 
 ## 2. 实测矩阵（2026-11-30，DCU）
 
@@ -243,14 +252,14 @@ SIMD 64 KB，4 波/SIMD 在 90 regs 下成立（23 KB ≤ 64 KB）。
 | 点 | 机制 | 预期 |
 | --- | --- | --- |
 | A 侧 stride 18（`kAPad = 2`，改源码重编译） | 行起点 16 个 bank 全不同（gcd(18,32)=2）vs 现在的 8 个；A 行仍 8B 对齐，du_load 的 b64 装载不破；代价是 A staging 写从 1×float4 变 2×float2 | bank conflict 15.67% 显著回落；比值赢则留、平则弃（精度门 14 项兜底） |
-| 128×128 tile（kTiles 第 4 项 {128,128,8,2,8,2}，已编入） | stage AI 21.3 → 32.8 flop/B；8 波 4×2 二维网格（CUTLASS 默认 WarpShape 32×64 的直译）；SMEM 28.7 KB → 2 块/CU 不变 | 主形状 0.495× → 0.6 到 0.7×，若利用率持平 |
+| 128×128 tile（kTiles 第 4 项 {128,128,8,8,2}，已编入） | stage AI 21.3 → 32.8 flop/B；8 波 4×2 二维网格（CUTLASS 默认 WarpShape 32×64 的直译）；SMEM 28.7 KB → 2 块/CU 不变 | 主形状 0.495× → 0.6 到 0.7×，若利用率持平 |
 | 128x64 的 waves=4（改 kTiles 表重编译） | 装载比 1.25 → 0.75，占用 16 → 8 波/CU | 两端已测，中间点补全曲线 |
 
 ### 5.2 未实现，推导出的新点
 
 | # | 点 | 机制 | 前提与代价 |
 | --- | --- | --- | --- |
-| 1 | 形状分派启发式 | launch 内按 (M, N, K) 选 tile 与波形状。K 深度规则实现过（waves = k>=384 ? 8 : 4），已收敛为 kTiles 表内定 stages/waves/col_groups（分派 = 改表重编译）；tile 维度（128×128 对哪些形状赢）待 128×128 的 preset 数据 | tile 维度待测 |
+| 1 | 形状分派启发式 | launch 内按 (M, N, K) 选 tile 与波形状。K 深度规则实现过（waves = k>=384 ? 8 : 4），已收敛为 kTiles 表内定 waves/col_groups（分派 = 改表重编译）；tile 维度（128×128 对哪些形状赢）待 128×128 的 preset 数据 | tile 维度待测 |
 | 2 | epilogue 融合进 slot 段 | 累加器落地前附加逐通道 scale / bias / 残差（CUTLASS epilogue visitor 的思路）：slot GEMM 后的缩放 pass（每块 37 到 74 MB 往返）被吸收 | DPA4 槽位段确认融合形态后做；需要 kernel 加一个 epilogue 参数 |
 | 3 | 3000 行族的 split-K | M=3000、N=384 时 grid 只有 144 块，装不满机器；K=384 分 4 份到 2288 块，用部分和归约（原子加或二阶段）换占用 | 归约的正确性成本；这些调用单次 0.06 到 0.2 ms，收益取决于归因 |
 | 4 | 128×128 tile 的 3-stage SMEM 流水 | KT=8 时 20.7 KB/2 stages，3 stages 31 KB 仍 2 块/CU；全局预取加深一拍 | 只在该 tile 上有意义 |
