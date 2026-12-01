@@ -1,6 +1,7 @@
 """PyTorch reference implementations for explicit testing and comparison."""
 
 from .gie import gie_zonal_scatter_reference, zonal_scatter_reference
+from .linear import linear
 from .rmsnorm import rmsnorm
 from .so2_conv import (
     so2_conv_kernel_order,
@@ -16,6 +17,7 @@ from .segment import (
 __all__ = [
     "force_assembly_reference",
     "gie_zonal_scatter_reference",
+    "linear",
     "rmsnorm",
     "segment_softmax_reference",
     "segment_sum_reference",

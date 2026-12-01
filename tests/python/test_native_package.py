@@ -39,6 +39,8 @@ class NativePackageTests(unittest.TestCase):
                 "grid_pair",
                 "grid_pair_available",
                 "group_by_source",
+        "linear",
+        "linear_available",
         "monomial_runs",
         "monomial_runs_available",
         "monomial_runs_backward",
