@@ -602,17 +602,11 @@ __device__ __forceinline__ void dense_body(const DenseGemm& g) {
 //: CUTLASS-default-shaped 128x128 tile (8 warps in a 4x2 grid, each wave 32
 //: rows x 64 cols, KT=8 so the shallow stage holds two blocks per CU -- stage
 //: arithmetic intensity 32.8 flop/B against 21.3 for the 128x64 tile).
-//: `DPA4_DENSE_TILE` and `DPA4_DENSE_WAVES` pick at launch time.
-//:
-//: The block sizes live in namespace-scope constants: `__launch_bounds__` and
-//: `hipLaunchKernelGGL` both split their arguments on commas, so a
-//: `Tile<...>::threads` template argument written inline would break parsing
-//: (the second DCU build caught exactly that).
 //: The compiled configuration registry.  One row per instantiation -- the CU
 //: tile, the thread-tile grid, what one wave owns, the fragment load ratio
 //: (synchronous LDS fragment loads per mma), and the SMEM both stage pairs
-//: occupy.  All five compile; `select_config` picks per launch, env overrides
-//: win.
+//: occupy.  All five compile; `select_config` picks per launch from the shape
+//: alone -- the A/B levers are compile-time (-D), not environment variables.
 //:
 //:   kernel                  CU tile   wave grid   wave tile   ratio   SMEM
 //:   dense_kernel_128x64_w8   128x64    8x1 strip   16x64       1.25    28.5 KB
@@ -672,44 +666,41 @@ dense_kernel_128x128_w8(const DenseGemm g) {
 //:   gfx936 note  the wave rule is gfx928-calibrated; the gfx936 A/B battery
 //:                is the pending check.
 //:
-//: Env overrides: DPA4_DENSE_TILE (64|128), DPA4_DENSE_WAVES (8|4|2, 64-tile),
-//: DPA4_DENSE_GRID (2 -> the champion grid, 8-wave 64-tile).
-struct DenseLaunchConfig {
+//: No runtime knobs: launch reads nothing but the shape.  The A/B levers that
+//: used to be environment variables are compile-time defaults now -- pass
+//: -DDPA4_DENSE_GRID2=1 / -DDPA4_DENSE_TILE128=1 to build the other default.
+#ifndef DPA4_DENSE_GRID2
+#define DPA4_DENSE_GRID2 0
+#endif
+#ifndef DPA4_DENSE_TILE128
+#define DPA4_DENSE_TILE128 0
+#endif
+
+struct LaunchConfig {
     int tile;       //: the CU tile's N extent: 64 or 128
     int waves;      //: the thread-tile strip: 8, 4 or 2
     int grid_mode;  //: 1 (strip) or 2 (2x2 grid), 8-wave 64-tile only
 };
 
-inline DenseLaunchConfig select_config(const DenseGemm& g) {
-    DenseLaunchConfig config{64, g.k >= 384 ? 8 : 4, 1};
-    if (const char* env = std::getenv("DPA4_DENSE_TILE")) {
-        if (std::atoi(env) == 128) {
-            config.tile = 128;
-        }
-    }
-    if (const char* env = std::getenv("DPA4_DENSE_WAVES")) {
-        const int parsed = std::atoi(env);
-        if ((parsed == 2 || parsed == 4 || parsed == 8) && config.tile == 64) {
-            config.waves = parsed;
-        }
-    }
-    if (const char* env = std::getenv("DPA4_DENSE_GRID")) {
-        if (std::atoi(env) == 2 && config.tile == 64 && config.waves == 8) {
-            config.grid_mode = 2;
-        }
+inline LaunchConfig select_config(const DenseGemm& g) {
+    LaunchConfig config{64, g.k >= 384 ? 8 : 4,
+                        DPA4_DENSE_GRID2 ? 2 : 1};
+    if (DPA4_DENSE_TILE128) {
+        config.tile = 128;
     }
     return config;
 }
 
 //: The launch function the torch entry point below calls.  `stream` defaults
-//: to the null stream; the entry point passes the ambient torch stream.
+//: to the null stream; the entry point passes the ambient torch stream.  The
+//: debug print (config, registers, SMEM) is compile-time: build with -DDEBUG.
 inline void launch(const DenseGemm& g, hipStream_t stream = 0) {
-    const DenseLaunchConfig config = select_config(g);
+    const LaunchConfig config = select_config(g);
     const int tile = config.tile;
     const int waves = config.waves;
-    const dim3 grid(static_cast<unsigned>((g.n + tile - 1) / tile),
-                    static_cast<unsigned>((g.m + 127) / 128));
-    if (std::getenv("DPA4_DEBUG_GEMM") != nullptr) {
+    const dim3 grid(static_cast<unsigned>((g.n + tile - 1) / tile), static_cast<unsigned>((g.m + 127) / 128));
+#ifdef DEBUG
+    {
         hipFuncAttributes attributes{};
         const void* kernel =
             tile == 128 ? reinterpret_cast<const void*>(&dense_kernel_128x128_w8)
@@ -729,6 +720,7 @@ inline void launch(const DenseGemm& g, hipStream_t stream = 0) {
             std::fflush(stdout);
         }
     }
+#endif
     if (tile == 128) {
         hipLaunchKernelGGL(dense_kernel_128x128_w8, grid, Cfg128::threads, 0, stream, g);
     } else if (waves == 8 && config.grid_mode == 2) {
@@ -784,8 +776,7 @@ Tensor gemm_dense_hip(Tensor a, Tensor b, Tensor c, Tensor d) {
               a.size(1), " and ", b.size(0));
   const int64_t m = a.size(0);
   const int64_t n = b.size(1);
-  TORCH_CHECK(m > 0 && n > 0 && a.size(1) > 0,
-              "the dense GEMM operands are not consistent");
+  TORCH_CHECK(m > 0 && n > 0 && a.size(1) > 0, "the dense GEMM operands are not consistent");
   TORCH_CHECK(c.size(0) == m && c.size(1) == n, "expected C (M,N) to match A and B");
   TORCH_CHECK(d.size(0) == m && d.size(1) == n, "expected D (M,N) to match A and B");
   same_device(a, {b, c, d});
