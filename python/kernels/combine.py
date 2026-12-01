@@ -231,9 +231,9 @@ def edge_combine(*terms, coefficients=None):
 
     normalized = [_normalize(factor).contiguous() for factor in flat]
     edges, rows, channels = _shape_of(normalized)
+    modes = [_mode_of(factor, edges, rows, channels) for factor in normalized]
     if channels % 4 != 0:
         return _broadcast_fallback(groups, coefficients)
-    modes = [_mode_of(factor, edges, rows, channels) for factor in normalized]
     term_starts, term_counts, cursor = [], [], 0
     for group in groups:
         term_starts.append(cursor)

@@ -45,17 +45,17 @@ class MonomialOracleTests(unittest.TestCase):
 class BlockDiagonalOracleTests(unittest.TestCase):
     def test_one_block_is_a_plain_matmul(self):
         x = torch.randn(6, 4)
-        w = torch.randn(1, 4, 4)
+        w = torch.randn(16)
         offsets = torch.tensor([0, 4], dtype=torch.int64)
         torch.testing.assert_close(
-            blockdiag_gemm_reference(x, w, offsets), x @ w[0].t()
+            blockdiag_gemm_reference(x, w, offsets), x @ w.view(4, 4).t()
         )
 
     def test_blocks_do_not_talk(self):
         # A zero block must contribute nothing, whatever sits beside it.
         x = torch.ones(3, 6)
-        weights = torch.zeros(2, 3, 3)
-        weights[0] = torch.eye(3)
+        weights = torch.zeros(18)
+        weights[:9] = torch.eye(3).reshape(-1)
         offsets = torch.tensor([0, 3, 6], dtype=torch.int64)
         out = blockdiag_gemm_reference(x, weights, offsets)
         torch.testing.assert_close(out[:, :3], x[:, :3])
@@ -91,7 +91,7 @@ class SurfaceTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             monomial_runs(q, exps, torch.zeros(3, 3))
 
-        weights = torch.zeros(2, 3, 3)
+        weights = torch.zeros(18)
         offsets = torch.tensor([0, 3, 6], dtype=torch.int64)
         with self.assertRaises(ValueError):
             blockdiag_gemm(torch.randn(4, 5), weights, offsets)

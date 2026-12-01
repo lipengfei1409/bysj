@@ -146,10 +146,23 @@ class EdgeCombineHostTests(unittest.TestCase):
         full = torch.randn(4, 3, 8)
         with self.assertRaises(ValueError):
             combine.edge_combine(full, torch.randn(4, 2, 8))
+        # a mode-less shape is refused even when the width would fall back
         with self.assertRaises(ValueError):
-            combine.edge_combine(torch.randn(4, 3, 6))  # channels not a multiple of 4
+            combine.edge_combine(full, torch.randn(4, 2, 6))
         with self.assertRaises(ValueError):
             combine.edge_combine(full, full, full, full, full)  # more than four
+
+    def test_odd_channel_widths_take_the_broadcast_fallback(self):
+        # A width that is not a multiple of 4 cannot feed the float4 kernel;
+        # the op computes it with the reference's exact broadcast sequence
+        # instead of refusing -- bitwise the same numbers.
+        odd = torch.randn(4, 3, 6)
+        torch.testing.assert_close(combine.edge_combine(odd), odd)
+        pair_factors = (torch.randn(4, 3, 6), torch.randn(4, 1, 6))
+        torch.testing.assert_close(
+            combine.edge_combine(*pair_factors, coefficients=(1.0, -2.0)),
+            edge_combine_reference(pair_factors, (1.0, -2.0)),
+        )
 
 
 if __name__ == "__main__":
