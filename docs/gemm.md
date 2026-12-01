@@ -53,6 +53,16 @@ fragment（DUMMA）。四个实例同时编译，运行时按环境变量选择�
 | node-mix-384 | 15.58（7.94） | 4.29 | 0.275× | 0.372× |
 | node-mix-576 | 7.72（4.10） | 2.15 | 0.278× | 0.275× |
 
+P1（2×2 网格，`DPA4_DENSE_GRID=2`）首测（12-01，15-TF 档，同轮同状态对比）：
+
+| 网格 | TF | 比值 | regs | LDS |
+| --- | ---: | ---: | ---: | ---: |
+| 1×8（默认） | 7.08 | 0.463× | 90 | 29184 B |
+| **2×2（g2）** | 7.39 | **0.484×** | 90 | 29184 B |
+
+**+4.5%**，regs/LDS 不变——champion 拓扑方向验证，但量级说明大头在 P2（swizzle +
+loader）；g2 保持默认关闭，待 P2 后一并定去留。
+
 判读：机器整体 ~1.8×；dense 绝对值 1.6–1.7×，跟机器走但增幅略输 rocBLAS。三条动作含义：
 一是主形状 0.456×（构建版本以 `DPA4_DEBUG_GEMM` 的 `pad=` 打印为准，APAD A/B 要背靠背补）；
 二是 w8/w4 分派在新盒需复核一次（env 覆盖即可，不重编）；三是 **3000 行族掉到 0.275×**——
@@ -253,8 +263,8 @@ K=384 的 split-K（块数已够）。
 
 | 阶段 | 内容 | 判据 |
 | --- | --- | --- |
-| P0 | gemm_isa `-S` 表：census + du_load 的 ds_read 宽度与 lane 映射解码 | 拿到 vendor 映射（P2 的输入） |
-| P1 | 2×2 网格实例 `dense_kernel_128x64_w8g2`（`DPA4_DENSE_GRID=2`，已落码）：装载比 1.25→1.00，同 fragment/LDS | 主形状 A/B（env 切换免重编）；比值与 hipprof 冲突率 |
+| P0 | gemm_isa `-S` 表：census + du_load 的 ds_read 宽度与 lane 映射解码 | 拿到 vendor 映射（P2 的输入）。工具侧终通：5 个 kernel label 直出；切片改为「kernel 标签之间」——列 0 还有 `; %bb.` 与 `.LBB` 标记，「下一列 0 行」切法会清空全部区间 |
+| P1 | 2×2 网格实例 `dense_kernel_128x64_w8g2`（`DPA4_DENSE_GRID=2`，已落码）：装载比 1.25→1.00，同 fragment/LDS | **已测：+4.5%（0.463→0.484×，同 15-TF 档），regs/LDS 不变**；g2 默认关闭，待 P2 后定去留 |
 | P2 | 路线 A loader：绕过 du_load_matrix_sync，per-lane 写 `frag.x[]` + 自推导 swizzle（staging 写与 fragment 读两侧，编译期开关） | 精度门 14 项；冲突率 → ~0；主形状比值 |
 | P3 | B 侧按需：champion 的 B 不 swizzle（[4,16] 读 4 连续 n 天然无冲突），先核对本核 B 形态再决定 | 仅当 P2 后 B 侧仍见冲突 |
 | P4 | KT=32 / 流水深度复评（champion BK=32 s2），然后 slot 移植（持久化框架的 GEMM 内层） | LDS 预算与占用复核 |

@@ -210,24 +210,26 @@ def asm_symbols(text: str) -> list[str]:
     return sorted({name for name in names if _KERNEL_RE.search(name)})
 
 
-def slice_asm(text: str, symbol: str) -> str:
-    """The .s region from the kernel's column-0 label to the next one.
+def asm_symbol_spans(text: str, symbols: list[str]) -> list[tuple[str, str]]:
+    """Kernel regions out of a clang -S assembly: from each kernel's
+    column-0 label to the NEXT KERNEL's label.
 
-    In a clang .s every directive and instruction is tab-indented and only
-    labels sit at column 0, so the function body runs from its label to the
-    next column-0 line."""
-    match = re.search(rf"^{re.escape(symbol)}:", text, re.M)
-    if not match:
-        return ""
-    tail = text[match.start():]
-    first_break = tail.find("\n")
-    if first_break < 0:
-        return tail
-    # search only AFTER the label's own line: `^` also matches position 0,
-    # which would otherwise match the label's second character
-    nxt = re.search(r"^\S", tail[first_break:], re.M)
-    end = first_break + (nxt.start() if nxt else len(tail) - first_break)
-    return tail[:end]
+    The naive "next column-0 line" cut empties every region on amdgcn:
+    LLVM writes basic-block markers (`; %bb.0:`) and block labels
+    (`.LBB0_2:`) at column 0 as well, so the first cut produced the
+    all-zero ISA table.  Between-kernel-label slicing is the only cut
+    that holds."""
+    marks: list[tuple[int, str]] = []
+    for symbol in symbols:
+        match = re.search(rf"^{re.escape(symbol)}:", text, re.M)
+        if match:
+            marks.append((match.start(), symbol))
+    marks.sort()
+    spans: list[tuple[str, str]] = []
+    for index, (pos, symbol) in enumerate(marks):
+        end = marks[index + 1][0] if index + 1 < len(marks) else len(text)
+        spans.append((symbol, text[pos:end]))
+    return spans
 
 
 def unbundle_artifact(toolchain: dict[str, str], workdir: str,
@@ -331,7 +333,7 @@ def main(argv: list[str] | None = None) -> int:
     with tempfile.TemporaryDirectory(prefix="gemm-isa-") as workdir:
         text = ""
         symbols: list[str] = []
-        slicer = slice_disassembly
+        from_asm = False
 
         # Route 1: straight to amdgcn assembly.  No objdump, no nm, no
         # unbundling -- this is the route that works on a box whose GNU
@@ -342,7 +344,7 @@ def main(argv: list[str] | None = None) -> int:
             text = open(asm_path, errors="replace").read()
             symbols = asm_symbols(text)
             if symbols:
-                slicer = slice_asm
+                from_asm = True
                 print(f"device assembly via {os.path.basename(asm_compiler)}: "
                       f"{len(symbols)} kernel label(s)")
 
@@ -381,8 +383,13 @@ def main(argv: list[str] | None = None) -> int:
         header = f"  {'kernel':40s} {'insns':>7s} " + \
             " ".join(f"{label:>12s}" for _, label in _BUCKETS)
         print(header)
+        if from_asm:
+            regions = dict(asm_symbol_spans(text, symbols))
+        else:
+            regions = {symbol: slice_disassembly(text, symbol)
+                       for symbol in symbols}
         for symbol in symbols:
-            region = slicer(text, symbol)
+            region = regions.get(symbol, "")
             if not region:
                 continue
             numbers = stats(region)
@@ -396,7 +403,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"\nfull disassembly: {args.dump}")
 
         spilled = [symbol for symbol in symbols
-                   if "scratch" in slicer(text, symbol).lower()]
+                   if "scratch" in regions.get(symbol, "").lower()]
         if spilled:
             print(f"\nSCRATCH (register spill) in: {', '.join(spilled)}")
         else:
