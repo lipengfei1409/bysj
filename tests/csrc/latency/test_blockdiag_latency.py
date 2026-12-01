@@ -61,7 +61,8 @@ class BlockDiagonalLatencyTests(unittest.TestCase):
 
     def test_gemm_against_slice_and_bmm(self):
         torch.manual_seed(0)
-        weights = torch.stack([torch.randn(s, s) for s in _SIZES]).to("cuda")
+        blocks = [torch.randn(s, s) for s in _SIZES]
+        weights = torch.cat([block.reshape(-1) for block in blocks]).to("cuda")
         offsets = torch.tensor(
             [0] + list(torch.cumsum(torch.tensor(_SIZES), 0).tolist()),
             dtype=torch.int64,
@@ -72,9 +73,12 @@ class BlockDiagonalLatencyTests(unittest.TestCase):
 
         def dense():
             parts = []
+            cursor = 0
             for b, size in enumerate(_SIZES):
                 start = int(offsets[b])
-                parts.append(x[:, start : start + size] @ weights[b].t())
+                block = weights[cursor:cursor + size * size].view(size, size)
+                cursor += size * size
+                parts.append(x[:, start : start + size] @ block.t())
             return torch.cat(parts, dim=1)
 
         fused_ms = _median_ms(lambda: blockdiag_gemm(x, weights, offsets))

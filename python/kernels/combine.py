@@ -171,11 +171,33 @@ class _EdgeCombineFunction(torch.autograd.Function):
         return (*grads, None, None, None, None, None)
 
 
+def _broadcast_fallback(groups, coefficients):
+    """The reference's op sequence with plain broadcasting.
+
+    The HIP kernel vectorizes the channel axis in float4 groups, so it only
+    takes widths that are multiples of 4.  A broadcast mix without any
+    channel-carrying factor (per_row/per_edge alone) collapses the width to 1
+    -- legitimate math the kernel cannot feed.  This path runs the exact op
+    sequence ``edge_combine_reference`` runs, so the numbers are bit-identical
+    and autograd flows through the torch ops.
+    """
+    out = None
+    for group, coefficient in zip(groups, coefficients):
+        product = group[0]
+        for factor in group[1:]:
+            product = product * factor
+        piece = product if coefficient == 1.0 else product * coefficient
+        out = piece if out is None else out + piece
+    return out
+
+
 def edge_combine(*terms, coefficients=None):
     """Return ``sum_t coef_t * prod_f factor_{t,f}`` in one edge-stream pass.
 
     Each term is a float32 DCU tensor or a tuple of them (a product); at most
     four terms over at most eight factors. Coefficients default to all ones.
+    Channel widths that are not multiples of 4 run through a broadcast
+    fallback instead of the kernel.
     """
     if not terms:
         raise ValueError("edge combine needs at least one term")
@@ -210,7 +232,7 @@ def edge_combine(*terms, coefficients=None):
     normalized = [_normalize(factor).contiguous() for factor in flat]
     edges, rows, channels = _shape_of(normalized)
     if channels % 4 != 0:
-        raise ValueError("edge combine channels must be a multiple of 4")
+        return _broadcast_fallback(groups, coefficients)
     modes = [_mode_of(factor, edges, rows, channels) for factor in normalized]
     term_starts, term_counts, cursor = [], [], 0
     for group in groups:

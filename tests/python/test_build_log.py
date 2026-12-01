@@ -82,13 +82,15 @@ class BuildLogTests(unittest.TestCase):
             self.assertEqual([a for a in splitter.split(value) if a],
                              ["gfx906", "gfx928"], value)
 
-    def test_the_arch_defaults_to_the_deployment_card(self) -> None:
-        # gfx928 is what the model runs on; a dev box may have an older card, and
-        # a build for the deployment target is the normal case.
+    def test_the_arch_follows_the_card_unless_env_overrides(self) -> None:
+        # Pods moved between gfx928 and gfx936 mid-project: the detected card
+        # wins when PYTORCH_ROCM_ARCH is unset, the headless default is the
+        # gfx928 deployment card, and an explicit env always wins.
         source = (ROOT / "setup.py").read_text()
         self.assertIn('DEFAULT_ARCH = "gfx928"', source)
-        self.assertIn('ARCH = os.environ.get("PYTORCH_ROCM_ARCH") or DEFAULT_ARCH',
-                      source)
+        self.assertIn(
+            'ARCH = os.environ.get("PYTORCH_ROCM_ARCH") or _DEVICE or DEFAULT_ARCH',
+            source)
         self.assertNotIn('if not _ARCH_ENV:', source)
 
     def test_the_vendor_header_is_patched_instead_of_the_linker(self) -> None:
@@ -184,14 +186,13 @@ class BuildLogTests(unittest.TestCase):
         self.assertIn("would remove", tool)
 
     def test_the_engine_comparison_is_two_engines_by_default(self) -> None:
-        # The default question is "how far is the ordinary kernel from the library", so
-        # rocBLAS and dense; the instruction-stream engines are opt-in because they
-        # measure a different design.
+        # The default question is "how far is the ordinary kernel from the
+        # library": rocBLAS and dense, and nothing else -- the megakernel
+        # engines were removed with the dmk line.
         tool = (ROOT / "tools" / "compare_gemm.py").read_text()
         self.assertIn('engines: list[tuple[str, object]] = [("rocBLAS"', tool)
         self.assertIn('engines.append(("dense"', tool)
-        self.assertIn('if args.with_persistent:', tool)
-        self.assertNotIn('engines.append(("scheduled"', tool.split("if args.with_persistent")[0])
+        self.assertNotIn("with_persistent", tool)
         self.assertIn("not in this build", tool)
         self.assertIn("sys.path.insert(0, str(ROOT / \"python\"))", tool)
 
@@ -267,9 +268,10 @@ class BuildLogTests(unittest.TestCase):
 
     def test_the_effective_arch_is_printed(self) -> None:
         # One line at the top of every build, because "which arch did this compile
-        # for" was ambiguous for several rounds and is the first thing to check.
+        # for" was ambiguous for several rounds and is the first thing to check;
+        # the provenance field says where the choice came from.
         source = (ROOT / "setup.py").read_text()
-        self.assertIn('print(f"arch: building for {ARCH}"', source)
+        self.assertIn('print(f"arch: building for {ARCH} ({provenance})"', source)
         self.assertIn('if __name__ == "__main__":', source)
         self.assertIn("EXPLICIT_ARCH = bool(os.environ.get(\"PYTORCH_ROCM_ARCH\"))",
                       source)

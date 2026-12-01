@@ -134,17 +134,15 @@ struct BlockPlan {
 };
 
 BlockPlan plan(Tensor& weights, const Tensor& offsets, const Tensor& x) {
-  TORCH_CHECK(weights.dim() == 3 && weights.size(1) == weights.size(2),
-              "each diagonal block must be (size, size)");
+  TORCH_CHECK(weights.dim() == 1,
+              "the weights are one flat row-major (size, size) chunk per block");
   TORCH_CHECK(offsets.scalar_type() == torch::kLong && offsets.dim() == 1,
               "block offsets must be an int64 (blocks + 1) vector");
-  TORCH_CHECK(offsets.numel() == weights.size(0) + 1,
-              "offsets must hold one more entry than there are blocks");
   const long last_offset = offsets[offsets.numel() - 1].item<long>();
   TORCH_CHECK(x.dim() == 2 && x.size(1) == last_offset,
               "the activation width must match the last offset");
   f32(weights);
-  const auto count = weights.size(0);
+  const auto count = offsets.numel() - 1;
   BlockPlan p;
   // `.item()` per block is a sync; there are two blocks in the model, so the
   // cost is irrelevant and the alternative (a device-side scan) buys nothing.
@@ -152,13 +150,19 @@ BlockPlan plan(Tensor& weights, const Tensor& offsets, const Tensor& x) {
   p.pointers.resize(count);
   p.offsets.resize(count + 1);
   p.sizes.resize(count);
+  long stored = 0;
   for (int64_t b = 0; b < count; ++b) {
-    p.pointers[b] = weights.data_ptr<float>() + b * weights.size(1) * weights.size(2);
-    p.offsets[b] = offsets[b].item<long>();
-    p.sizes[b] = static_cast<int>(weights.size(1));
-    TORCH_CHECK(weights.size(1) == offsets[b + 1].item<long>() - offsets[b].item<long>(),
-                "block ", b, " width does not match its offsets");
+    const long begin = offsets[b].item<long>();
+    const long width = offsets[b + 1].item<long>() - begin;
+    TORCH_CHECK(width > 0, "block ", b, " has a non-positive width");
+    p.pointers[b] = weights.data_ptr<float>() + stored;
+    p.offsets[b] = begin;
+    p.sizes[b] = static_cast<int>(width);
+    stored += width * width;
   }
+  TORCH_CHECK(weights.numel() == stored,
+              "the flat weight storage holds ", weights.numel(),
+              " elements but the blocks' real widths need ", stored);
   p.offsets[count] = p.total_rows;
   auto device = weights.device();
   p.pointers_t = torch::from_blob(p.pointers.data(), {count},
