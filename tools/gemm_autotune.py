@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
-"""Sweep the dense GEMM's tile configs from Python and report the winner.
+"""Sweep the dense GEMM's tile parameters from Python and report the winner.
 
     python3 tools/gemm_autotune.py --shape 144000x384x384 --iterations 20
     python3 tools/gemm_autotune.py --preset dpa4
 
-Every tile is timed through the same entry the model calls -- the gemm op's
-tile argument (default / w8 / w4) -- with rocBLAS as the baseline row.  The
-default row runs the K-depth rule baked into the kernel (k >= 384 -> 8 waves,
-else 4), so default vs the explicit tiles is exactly the A/B the rule needs.
+Every parameter set is timed through the same entry the model calls -- the
+gemm op's block_m/block_n/block_k/stages/waves/col_groups arguments -- with
+rocBLAS as the baseline row.  The "default" row passes nothing, so its waves
+follow the calibrated K-depth rule baked into the entry (k >= 384 -> 8, else
+4).  Only parameter sets that have a compiled launch_wrapper instantiation
+run; the rest print the rejection the op returned.
 """
 from __future__ import annotations
 
@@ -22,7 +24,12 @@ import torch  # noqa: E402
 
 from kernels.native import _extension  # noqa: E402
 
-TILES = ("default", "w8", "w4")
+# (label, tile-parameter dict); {} means "the entry's defaults".
+SWEEP = (
+    ("default", {}),
+    ("waves=8", {"waves": 8}),
+    ("waves=4", {"waves": 4}),
+)
 
 DPA4_SHAPES = (
     ("slot-rows-384", 144000, 384, 384),
@@ -56,24 +63,23 @@ def _run(shapes, args, gemm) -> int:
         flops = 2 * m * n * k
 
         rows = [("rocBLAS", _time(lambda: a @ b, args.iterations))]
-        for tile in args.tiles:
+        for label, params in args.sweep:
             try:
-                rows.append((tile, _time(lambda: gemm(a, b, c, d, tile=tile),
-                                         args.iterations)))
-            except Exception as error:  # noqa: BLE001 - an absent tile skips
-                print(f"  {name:16s} {tile:8s} skipped: "
+                rows.append((label, _time(lambda: gemm(a, b, c, d, **params),
+                                          args.iterations)))
+            except Exception as error:  # noqa: BLE001 - uncompiled sets skip
+                print(f"  {name:16s} {label:12s} skipped: "
                       f"{type(error).__name__}: {error}")
 
         baseline = rows[0][1]
         print(f"\n{name}  {m}x{n}x{k}  ({flops / 1e9:.2f} GFLOP, "
               f"{args.iterations} iterations)")
-        print(f"  {'tile':8s} {'ms':>9s} {'TFLOP/s':>9s} {'vs rocBLAS':>11s}")
-        for tile, ms in rows:
+        print(f"  {'params':12s} {'ms':>9s} {'TFLOP/s':>9s} {'vs rocBLAS':>11s}")
+        for label, ms in rows:
             tf = flops / (ms * 1e9)
-            print(f"  {tile:8s} {ms:9.3f} {tf:9.2f} "
-                  f"{baseline / ms:10.3f}x")
-        best_tile, best_ms = min(rows[1:], key=lambda row: row[1])
-        print(f"  best tile: {best_tile} ({baseline / best_ms:.3f}x rocBLAS)")
+            print(f"  {label:12s} {ms:9.3f} {tf:9.2f} {baseline / ms:10.3f}x")
+        best_label, best_ms = min(rows[1:], key=lambda row: row[1])
+        print(f"  best: {best_label} ({baseline / best_ms:.3f}x rocBLAS)")
         del a, b, c, d
     return 0
 
@@ -85,18 +91,24 @@ def main(argv=None) -> int:
     parser.add_argument("--preset", action="store_true",
                         help="run the DPA4 shape list instead of --shape")
     parser.add_argument("--iterations", type=int, default=20)
-    parser.add_argument("--tiles", type=str, default=",".join(TILES),
-                        help="comma-separated tile names to sweep")
+    parser.add_argument("--sweep", type=str, default=None,
+                        help="comma-separated labels from the SWEEP list "
+                             "(default, waves=8, waves=4)")
     args = parser.parse_args(argv)
 
     if not torch.cuda.is_available():
         print("this needs a DCU", file=sys.stderr)
         return 2
-    args.tiles = tuple(t.strip() for t in args.tiles.split(",") if t.strip())
+    if args.sweep:
+        wanted = {t.strip() for t in args.sweep.split(",") if t.strip()}
+        sweep = [row for row in SWEEP if row[0] in wanted]
+    else:
+        sweep = SWEEP
     gemm = _extension("gemm").gemm
 
     shapes = DPA4_SHAPES if args.preset else [
         ("custom", *(int(x) for x in args.shape.lower().replace(",", "x").split("x")))]
+    args.sweep = sweep
     return _run(shapes, args, gemm)
 
 

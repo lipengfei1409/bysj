@@ -561,29 +561,12 @@ void launch_wrapper(const GemmParams& g, hipStream_t stream) {
 #endif
     hipLaunchKernelGGL(*kernel, grid, G::threads, 0, stream, g);
 }
-
-// One named wrapper per compiled config: the tile argument selects one.
-inline void launch_wrapper_128x64_w8(const GemmParams& g, hipStream_t stream) {
-    launch_wrapper<128, 64, DPA4_DENSE_KT, 2, 8, 1>(g, stream);
-}
-inline void launch_wrapper_128x64_w4(const GemmParams& g, hipStream_t stream) {
-    launch_wrapper<128, 64, DPA4_DENSE_KT, 2, 4, 1>(g, stream);
-}
-
-// The default tile rule, calibrated on the preset matrices: deep K keeps 8
-// waves (occupancy repays them over the long k loop), shallow K prefers 4 at
-// the halved load ratio.
-inline void launch_default(const GemmParams& g, hipStream_t stream) {
-    if (g.k >= 384) {
-        launch_wrapper_128x64_w8(g, stream);
-    } else {
-        launch_wrapper_128x64_w4(g, stream);
-    }
-}
 }  // namespace gemm
 
 #ifndef __HIP_DEVICE_COMPILE__
-Tensor gemm(Tensor a, Tensor b, Tensor c, Tensor d, const std::string& tile = "default") {
+Tensor gemm(Tensor a, Tensor b, Tensor c, Tensor d,
+            int64_t block_m = -1, int64_t block_n = -1, int64_t block_k = -1,
+            int64_t stages = -1, int64_t waves = -1, int64_t col_groups = -1) {
     f32(a);
     f32(b);
     f32(c);
@@ -623,12 +606,27 @@ Tensor gemm(Tensor a, Tensor b, Tensor c, Tensor d, const std::string& tile = "d
                             static_cast<int>(ta.shape.dims[1])};
 
     hipStream_t stream = at::cuda::getCurrentCUDAStream();
-    if (tile == "w8") {
-        gemm::launch_wrapper_128x64_w8(g, stream);
-    } else if (tile == "w4") {
-        gemm::launch_wrapper_128x64_w4(g, stream);
+    // Every tile parameter comes from Python; -1 means "use the default",
+    // whose waves follow the calibrated K-depth rule (k >= 384 -> 8, else 4).
+    // The given combination is matched against the compiled instantiations.
+    if (block_m < 0) block_m = 128;
+    if (block_n < 0) block_n = 64;
+    if (block_k < 0) block_k = DPA4_DENSE_KT;
+    if (stages < 0) stages = 2;
+    if (waves < 0) waves = g.k >= 384 ? 8 : 4;
+    if (col_groups < 0) col_groups = 1;
+
+    if (block_m == 128 && block_n == 64 && block_k == DPA4_DENSE_KT &&
+        stages == 2 && waves == 8 && col_groups == 1) {
+        gemm::launch_wrapper<128, 64, DPA4_DENSE_KT, 2, 8, 1>(g, stream);
+    } else if (block_m == 128 && block_n == 64 && block_k == DPA4_DENSE_KT &&
+               stages == 2 && waves == 4 && col_groups == 1) {
+        gemm::launch_wrapper<128, 64, DPA4_DENSE_KT, 2, 4, 1>(g, stream);
     } else {
-        gemm::launch_default(g, stream);
+        TORCH_CHECK(false, "no compiled dense GEMM config for block=", block_m,
+                    "x", block_n, "x", block_k, " stages=", stages,
+                    " waves=", waves, " col_groups=", col_groups,
+                    "; compiled: 128x64x", DPA4_DENSE_KT, " s2 w8 c1, s2 w4 c1");
     }
     launch_check();
     return d;
@@ -639,6 +637,8 @@ namespace py = pybind11;
 // The Python binding for this kernel; see the module in include/bindings.h.
 void gemm_bind(pybind11::module& m) {
   m.def("gemm", &gemm, py::arg("a"), py::arg("b"), py::arg("c"), py::arg("d"),
-        py::arg("tile") = "default");
+        py::arg("block_m") = -1, py::arg("block_n") = -1,
+        py::arg("block_k") = -1, py::arg("stages") = -1,
+        py::arg("waves") = -1, py::arg("col_groups") = -1);
 }
 #endif  // __HIP_DEVICE_COMPILE__
