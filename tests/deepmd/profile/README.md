@@ -52,9 +52,7 @@ python3 tests/dcu/fma_probe.py          # DCU：测 ffma 吞吐，折算成融�
 ### 本 checkout 的 DCU 路径
 
 ```bash
-export MODEL=/root/private_data/lipengfei/model/DPA4-OMol/DPA4-Air-OMol25-100M-v20260820.pt
-export NPZ=/root/private_data/lipengfei/test_result/water_spce_3000.npz
-export OUT=/root/private_data/lipengfei/test_result/verify
+source tests/deepmd/profile/dcu_paths.env   # MODEL / NPZ / OUT
 ```
 
 `MODEL` 是 DPA4-Air-OMol25-100M；`NPZ` 是 3000 原子 SPC/E 水盒（181838 条边），
