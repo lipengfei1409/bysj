@@ -172,7 +172,8 @@ kTiles 表按 tile 内部确定，换档 = 改表重编译。
 
 其余形状（交错版）：512³ 0.369×、1024³ 0.536×、2048×512×2048 0.425×，块数装不满
 机器（16、128 块），不作为调优口径。模型 gemm 族合计 344.1 ms / 28.2%（289 次
-mm/bmm，2.78 TFLOP，族均值 8.08 TF）；逐形状归因用 `tools/bmm_attribution.py`。
+mm/bmm，2.78 TFLOP，族均值 8.08 TF）；逐形状归因用 profile 脚本的 `--bmm-attribution`
+（`tests/deepmd/profile/test_dpa4_inference_profile.py dpa4 --bmm-attribution`，归因进 summary）。
 
 ## 3. 资源账
 

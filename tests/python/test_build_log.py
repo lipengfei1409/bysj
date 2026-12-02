@@ -196,14 +196,6 @@ class BuildLogTests(unittest.TestCase):
         self.assertIn("not in this build", tool)
         self.assertIn("sys.path.insert(0, str(ROOT / \"python\"))", tool)
 
-    def test_the_bmm_attribution_tool_exists(self) -> None:
-        # Shapes are known from the device profile; this answers *where* they come from,
-        # which the shipped trace cannot (it has no Python stacks).
-        tool = (ROOT / "tools" / "bmm_attribution.py").read_text()
-        for needle in ("with_stack=True", "record_shapes=True", "deepmd/pt/",
-                       "aten::bmm"):
-            self.assertIn(needle, tool)
-
     def test_the_dense_tile_is_a_source_define(self) -> None:
         # The tile config is one define in gemm.cpp, fed straight into the launch
         # templates; the environment knobs that used to reach hipcc are gone.

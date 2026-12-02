@@ -78,6 +78,47 @@ class ProfileContracts(unittest.TestCase):
         model.eval.assert_called_with("coords", "cell", "types")
         sync.assert_called_once_with("cuda:0")
 
+    def test_bmm_attribution_groups_by_op_shape_and_both_deepmd_backends(self):
+        shape = [[2, 3, 4], [2, 4, 5]]
+        profiler = Mock()
+        profiler.key_averages.return_value = [
+            SimpleNamespace(key="aten::bmm", count=2, input_shapes=shape,
+                            stack=["/site/deepmd/pt/model/so2.py:123"]),
+            SimpleNamespace(key="aten::bmm", count=3, input_shapes=shape,
+                            stack=["/site/deepmd/pt/model/so2.py:123"]),
+            SimpleNamespace(key="aten::bmm", count=1, input_shapes=shape,
+                            stack=["/site/deepmd/pt_expt/model/so3.py:45"]),
+            SimpleNamespace(key="aten::mm", count=1, input_shapes=[[3, 4], [4, 5]],
+                            stack=[]),
+            SimpleNamespace(key="aten::add", count=99),
+        ]
+        report = cli._bmm_attribution(profiler)
+        self.assertEqual(report["calls"], 7)
+        self.assertEqual(report["stacked_calls"], 6)
+        self.assertEqual(len(report["sites"]), 3)
+        self.assertEqual(report["sites"][0]["calls"], 5)
+        self.assertEqual(report["sites"][0]["input_shapes"], shape)
+        self.assertEqual(report["sites"][-1]["source"], "?")
+        json.dumps(report)
+        profiler.key_averages.assert_called_once_with(
+            group_by_input_shape=True, group_by_stack_n=8
+        )
+
+    def test_bmm_attribution_is_opt_in_and_requires_a_profile(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            model = Path(tmp) / "model.pt"
+            model.touch()
+            data = Path(tmp) / "input.npz"
+            np.savez(data, coords=np.zeros((1, 2, 3)), atom_types=np.zeros(2, dtype=np.int32))
+            command = ["dpa4", "--model-file", str(model), "--input-npz", str(data),
+                       "--output-dir", str(Path(tmp) / "out")]
+            self.assertFalse(cli.build_parser().parse_args(command).bmm_attribution)
+            error = io.StringIO()
+            with contextlib.redirect_stderr(error), patch.object(cli, "_run_dpa4") as run:
+                self.assertEqual(cli.main(command + ["--bmm-attribution", "--no-profile"]), 1)
+            run.assert_not_called()
+            self.assertIn("--bmm-attribution requires profiling", error.getvalue())
+
     def test_trace_requires_actual_kernels_and_summarizes_by_rank(self):
         with tempfile.TemporaryDirectory() as tmp:
             trace = Path(tmp) / "rank0.json"
@@ -466,18 +507,24 @@ class ProfileRunners(unittest.TestCase):
             args = cli.build_parser().parse_args([
                 "dpa4", "--model-file", str(model_path), "--input-npz", str(root / "system.npz"),
                 "--output-dir", str(root / "out"), "--fixed-input", "--compile",
+                "--input-type-map", "O,H", "--bmm-attribution",
             ])
             args.cli_command = ["test"]
             model = Mock()
             backend_type = type("DeepEval", (), {"__module__": "deepmd.pt.infer.deep_eval"})
             model.deep_eval = backend_type()
-            model.get_type_map.return_value = ["O", "H"]
+            model.get_type_map.return_value = ["H", "C", "O"]
             model.eval.return_value = (np.zeros(1), np.zeros((2, 3)), np.zeros(9))
             profiler = MagicMock()
             profiler.__enter__.return_value = profiler
             profiler.key_averages.return_value = [SimpleNamespace(
                 key="dpa4/inference.single_energy_force", count=1, self_device_time_total=10,
                 self_cpu_time_total=10, cpu_time_total=10,
+            ), SimpleNamespace(
+                key="aten::bmm", count=2, self_device_time_total=5,
+                self_cpu_time_total=5, cpu_time_total=5,
+                input_shapes=[[2, 3, 4], [2, 4, 5]],
+                stack=["/site/deepmd/pt/model/so2.py:123"],
             )]
             profiler.export_chrome_trace.side_effect = write_trace
             stack.enter_context(patch.object(cli, "_construct_deepmd_model", return_value=model))
@@ -490,12 +537,18 @@ class ProfileRunners(unittest.TestCase):
             stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
             self.assertEqual(cli._run_dpa4(args), 0)
             self.assertEqual(model.eval.call_count, 6)
+            for call in model.eval.call_args_list:
+                np.testing.assert_array_equal(call.args[2], [[2, 2]])
+                self.assertEqual(call.args[2].dtype, np.dtype(np.int32))
             model.close.assert_called_once()
             report = json.loads(next((root / "out").rglob("*summary.json")).read_text())
             self.assertEqual(report["backend"], "pt")
             self.assertEqual(report["operator_source"], "original DeepMD")
             self.assertNotIn("native_ops", report)
             self.assertEqual(report["profiled_inference_calls"], 1)
+            self.assertEqual(report["bmm_attribution"]["calls"], 2)
+            self.assertEqual(report["bmm_attribution"]["stacked_calls"], 2)
+            self.assertEqual(report["bmm_attribution"]["sites"][0]["op"], "aten::bmm")
             self.assertTrue(report["compile_requested"])
             self.assertEqual(report["warmup_calls"], 5)
             self.assertEqual(report["atom_count"], 2)

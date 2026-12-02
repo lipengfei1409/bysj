@@ -20,7 +20,7 @@ This script reports, for one trace:
 
 Usage::
 
-    python tools/chain_runs.py dpa4_inference_trace.json --top 12
+    python tests/deepmd/profile/analysis/chain_runs.py dpa4_inference_trace.json --top 12
 """
 
 from __future__ import annotations

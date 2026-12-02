@@ -279,18 +279,18 @@ python3 tests/deepmd/profile/test_dpa4_inference_profile.py lammps \
 # 注意必须挑掉 .summary.json（工具一次只吃一份 trace）：
 
 # 直推（产出目录形如 $OUT/D1-plus-water3000/dpa4_<ns>/）：
-python3 tools/analyze_trace.py \
+python3 tests/deepmd/profile/analysis/analyze_trace.py \
   $(ls "$OUT/D1-plus-water3000"/dpa4_*/dpa4_inference_trace.json) \
   --json "$OUT/D1-plus-water3000/analysis.json"
 
 # LAMMPS 单卡（单 rank 的 trace 不带 rank 后缀）：
-python3 tools/analyze_trace.py \
+python3 tests/deepmd/profile/analysis/analyze_trace.py \
   $(ls "$OUT/L1-plus-water-single"/lammps-single/run_*/deepmd_profile_*.json \
     | grep -v '\.summary\.json$' | head -1) \
   --json "$OUT/L1-plus-water-single/analysis-rank0.json"
 
 # LAMMPS 4 rank（每 rank 一份；对 rank0 示例，其余 rank 换 _rank0_ 为 _rank1_ 等）：
-python3 tools/analyze_trace.py \
+python3 tests/deepmd/profile/analysis/analyze_trace.py \
   $(ls "$OUT/L2-plus-water-4r"/lammps/run_*/deepmd_profile_*.json \
     | grep -v '\.summary\.json$' | grep _rank0_ | head -1) \
   --json "$OUT/L2-plus-water-4r/analysis-rank0.json"

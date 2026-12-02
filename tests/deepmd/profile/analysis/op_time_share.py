@@ -15,7 +15,7 @@ device timestamps would drop most of the backward.
 
 Usage::
 
-    python tools/op_time_share.py dpa4_inference_trace.json \
+    python tests/deepmd/profile/analysis/op_time_share.py dpa4_inference_trace.json \
         --module 'nn.Module: ModelWrapper_0' --top 25 --json /tmp/share.json
 """
 

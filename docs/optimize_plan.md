@@ -573,8 +573,9 @@ strip。这一节只排 kernel 侧的改法；计时的口径（三引擎与 roc
 
 2048³ 只当效率量尺。模型的 gemm 族在 trace 里是 344.1 ms / 28.2%（289 次 mm/bmm，合计
 2.78 TFLOP，族均值 8.08 TF）；族均值推到 13 TF 一档，每步省约 130 ms，是本节所有杠杆里
-最大的一笔可兑现收益。但族均值混着小形状与 batched 调用，逐形状归因用
-`tools/bmm_attribution.py`，可兑现份额以归因为准。
+最大的一笔可兑现收益。但族均值混着小形状与 batched 调用，逐形状归因用 profile 脚本的
+`--bmm-attribution`（`tests/deepmd/profile/test_dpa4_inference_profile.py dpa4
+--bmm-attribution`），可兑现份额以归因为准。
 
 族里的 2-D 稠密成员（trace einsum 实测，`tools/compare_gemm.py --preset dpa4` 一条命令）：
 

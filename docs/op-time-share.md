@@ -1,10 +1,10 @@
 # 前向 + 反向的算子时间占比（仅模型内部）
 
 本文回答两个问题：**模型自己（`nn.Module: ModelWrapper_0` 内部）在设备上花的时间怎么分布**，
-以及**已经实现的融合分别吃掉了其中的哪几行**。工具：`tools/op_time_share.py`。
+以及**已经实现的融合分别吃掉了其中的哪几行**。工具：`tests/deepmd/profile/analysis/op_time_share.py`。
 
 ```bash
-python tools/op_time_share.py dpa4_inference_trace.json \
+python tests/deepmd/profile/analysis/op_time_share.py dpa4_inference_trace.json \
     --module 'nn.Module: ModelWrapper_0' --top 30 --json /tmp/share.json
 ```
 

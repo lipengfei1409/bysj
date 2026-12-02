@@ -7,7 +7,8 @@ import unittest
 from pathlib import Path
 
 _SPEC = importlib.util.spec_from_file_location(
-    "dpa4_analyze_trace", Path(__file__).resolve().parents[2] / "tools" / "analyze_trace.py"
+    "dpa4_analyze_trace",
+    Path(__file__).resolve().parents[1] / "deepmd" / "profile" / "analysis" / "analyze_trace.py"
 )
 trace_analysis = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(trace_analysis)

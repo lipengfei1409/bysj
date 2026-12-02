@@ -5,6 +5,7 @@ Direct inference defaults to memory-based periodic replication (70% of available
 memory), followed by 5 same-size warmup calls and exactly one recorded eval.
 Use --fixed-input to disable scaling. The direct path calls deepmd.infer.DeepPot
 without importing this project's model adapter or installing native patches.
+--bmm-attribution adds matmul shape/source counts to the same capture and summary.
 --triton-parity first captures a DP_TRITON_INFER=0 dense baseline on the same
 input, then gates the measured run on energy/force/virial agreement and on
 official-Triton kernel hits found in the Chrome trace.
@@ -583,6 +584,34 @@ def _profile_events(profiler) -> tuple[str, list[dict[str, Any]]]:
     return sort_key, rows
 
 
+def _bmm_attribution(profiler):
+    """Attribute captured matmuls by op, input shapes and DeepMD source frame."""
+    sites = {}
+    for event in profiler.key_averages(group_by_input_shape=True, group_by_stack_n=8):
+        if event.key not in ("aten::bmm", "aten::mm", "aten::matmul", "aten::addmm"):
+            continue
+        shapes = tuple(tuple(shape) for shape in (event.input_shapes or []))
+        source = next(
+            (" ".join(str(frame).split()) for frame in (event.stack or [])
+             if "deepmd/pt/" in str(frame) or "deepmd/pt_expt/" in str(frame)),
+            "?",
+        )
+        key = (event.key, shapes, source)
+        row = sites.setdefault(key, {
+            "op": event.key, "input_shapes": [list(shape) for shape in shapes],
+            "source": source, "calls": 0,
+        })
+        row["calls"] += int(event.count)
+    rows = sorted(sites.values(), key=lambda row: row["calls"], reverse=True)
+    return {
+        "sites": rows,
+        "calls": sum(row["calls"] for row in rows),
+        "stacked_calls": sum(row["calls"] for row in rows if row["source"] != "?"),
+        "note": "Counts include nested ATen matmul wrappers, not device launches. "
+                "Missing DeepMD source frames are reported as '?', not inferred.",
+    }
+
+
 def _deepmd_backend_name(model):
     module_name = type(getattr(model, "deep_eval", None)).__module__
     parts = module_name.split(".")
@@ -1006,6 +1035,14 @@ def _run_dpa4(args) -> int:
                 "top_profiler_events": all_events[:40],
                 "trace_file": str(trace_path),
             }
+            if getattr(args, "bmm_attribution", False):
+                attribution = _bmm_attribution(profiler)
+                timing_report["bmm_attribution"] = attribution
+                print("\nBMM attribution: calls | op | input shapes | DeepMD source", flush=True)
+                for row in attribution["sites"][:40]:
+                    print(f"{row['calls']:6d} | {row['op']} | "
+                          f"{row['input_shapes']} | {row['source']}", flush=True)
+                print(attribution["note"], flush=True)
         else:
             iterations = int(args.iterations)
             elapsed_samples_ms = []
@@ -1613,6 +1650,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="skip torch.profiler and measure synchronized inference iterations",
     )
     dpa4.add_argument(
+        "--bmm-attribution", action="store_true",
+        help="include mm/bmm/matmul/addmm shape and DeepMD source attribution "
+             "in the profile summary (cannot combine with --no-profile)",
+    )
+    dpa4.add_argument(
         "--iterations", type=int, default=10,
         help="timed inference calls in --no-profile mode (default 10)",
     )
@@ -1683,6 +1725,8 @@ def main(argv: list[str] | None = None) -> int:
                 raise FileNotFoundError(f"input NPZ does not exist: {args.input_npz}")
             if args.geometry and not args.geometry.is_file():
                 raise FileNotFoundError(f"geometry file does not exist: {args.geometry}")
+            if args.bmm_attribution and args.no_profile:
+                raise ValueError("--bmm-attribution requires profiling; remove --no-profile")
             if args.warmup < 1:
                 raise ValueError("--warmup must be positive")
             if args.max_atoms < 0:

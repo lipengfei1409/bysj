@@ -109,6 +109,7 @@ summary 新增两块内容：
 
 - `triton_parity`：逐输出 `max_abs_diff` / `max_rel_diff` 与判定。容差 `atol` 默认 1e-4、`rtol` 默认 1e-2（`--triton-parity-atol/--triton-parity-rtol` 可改）；level 3 的 fp16x3 路径需要放宽，比如 `--triton-parity-atol 1e-3 --triton-parity-rtol 2e-2`。判定不等价于 `np.allclose` 的逐元素布尔：每个输出都给出最大偏差，方便定位问题在力还是 virial。
 - `triton.trace_evidence`（带 `--profile` 时）：从**已安装的 DeepMD** 的 sezm/dpa1/env_mat Triton 模块收集 JIT kernel 名（不从 trace 里猜，ATen 也有 `*_kernel` 符号），与 Chrome trace 的 device kernel 事件对表，给出命中 kernel 的调用次数与设备耗时。`matched_kernel_count == 0` 且注册表非空时，note 明确写"该次跑的是稠密参考路径"，调优结论作废。
+- `bmm_attribution`（`--bmm-attribution`，需 `--profile`）：把 `aten::bmm/mm/matmul/addmm` 按"op + 输入形状 + DeepMD 栈帧"分组计数。栈帧取含 `deepmd/pt/` 或 `deepmd/pt_expt/` 的第一个 frame；找不到记 `?`，不推断。计数含 ATen 嵌套包装（不是设备 launch 数）。用于把"gemm 族均值"拆成逐形状站点（配套 [docs/gemm.md](../../../docs/gemm.md) 的归因入口）。
 
 不一致时 summary 写 `return_code: 2` 并抛错退出；`run_profile_matrix.py` 据此把场景标为 FAILED，rerun 会重跑而不是跳过。矩阵脚本新增 D3/D4（Air + 官方 Triton + parity）两个场景，`--triton-level` 选级别（默认 2），`--skip-triton` 可去掉。
 
@@ -123,20 +124,20 @@ summary 新增两块内容：
 
 ### 辅助脚本：trace 归因、相邻算子链与作用域内占比
 
-分析工具统一放在项目根的 `tools/`（与 `run_profile_matrix.py` 同处），均只依赖已安装的 DeepMD：
+分析 **trace 文件**的工具放在本目录的 `analysis/` 子目录（`tests/deepmd/profile/analysis/`），均只依赖已安装的 DeepMD；`tools/` 仍留 `fx_graph.py`（打印模块 FX 图，不走 trace）、`verify_fused.py`（融合算子验证阶梯）以及与 profile 无关的构建、GEMM 与探针脚本：
 
 ```bash
 # 1) 把一次 trace 归因到 kernel 家族、roofline 等价量与 cast 分组
-python3 tools/analyze_trace.py /tmp/profile/dpa4_*/dpa4_inference_trace.json \
+python3 tests/deepmd/profile/analysis/analyze_trace.py /tmp/profile/dpa4_*/dpa4_inference_trace.json \
   --json /tmp/lv2.json
 
 # 2) 找可融合的相邻算子链（n-gram），并核对前向/反向分区与总时长
-python3 tools/scan_fusion_patterns.py \
+python3 tests/deepmd/profile/analysis/scan_fusion_patterns.py \
   --trace /path/to/dpa4_inference_trace.json --top 25 --max-len 5 \
   --json docs/fusion-patterns.json
 
 # 3) 只看模型自己的时间：按 nn.Module 作用域统计前向 + 反向的算子占比
-python3 tools/op_time_share.py \
+python3 tests/deepmd/profile/analysis/op_time_share.py \
   /path/to/dpa4_inference_trace.json --module 'nn.Module: ModelWrapper_0' \
   --top 30 --json /tmp/share.json
 ```
