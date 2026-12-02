@@ -214,7 +214,7 @@ __device__ __forceinline__ void load(int rows, int width, int stride,
 template <int BLOCK_M, int BLOCK_N, int BLOCK_K, int WAVES, int ColGroups>
 __device__ __forceinline__ void gemm(const GemmParams& g) {
     using G = Tile<BLOCK_M, BLOCK_N, BLOCK_K, WAVES, ColGroups>;
-    // One SMEM stage per operand: load BLOCK_K into it, consume it, restage.
+    // One BLOCK_M x BLOCK_N output tile, with one shared K slab per operand.
     __shared__ float4 stage_a_buffer[G::stage_a / 4];
     __shared__ float4 stage_b_buffer[G::stage_b / 4];
 
@@ -230,48 +230,51 @@ __device__ __forceinline__ void gemm(const GemmParams& g) {
     const bool a_aligned = g.a_stride % 4 == 0;
     const bool b_aligned = g.b_stride % 4 == 0;
 
-    // `du_mma_sync` writes a destination other than the one it reads, so each
-    // fragment carries a running accumulator `c_frag` and a scratch `d_frag`;
-    // `c_frag` starts at the addend, so `d = a*b + c` folds it in as it goes.
     Accumulator c_frag[G::fragments];
-    Accumulator d_frag[G::fragments];
-    // One fragment pair, reused per k step.
-    AFragment a_fragment;
-    BFragment b_fragment;
-
-    // The compute: m and n walk the wave's output fragments; per pair the
-    // addend loads into the accumulator, the k loop walks K slab by slab --
-    // LDS holds one BLOCK_K slab at a time, so the HBM -> LDS load repeats
-    // per slab -- mma's innermost, and the store lands when the walk is done.
+    AFragment a_fragment[G::row_halves];
+    BFragment b_fragment[G::groups];
     float4 regs_a[G::regs4_a];
     float4 regs_b[G::regs4_b];
+
+    // Load each K slab once, then update every output fragment with it.
+    for (int k0 = 0; k0 < k_total; k0 += G::block_k) {
+        load<G>(G::block_m, G::block_k, G::stride_a, g.a, g.a_stride, m0, k0, g.m, g.k, reinterpret_cast<float*>(stage_a_buffer), regs_a, a_aligned);
+        load<G>(G::block_k, G::block_n, G::stride_b, g.b, g.b_stride, k0, n0, g.k, g.n, reinterpret_cast<float*>(stage_b_buffer), regs_b, b_aligned);
+        __syncthreads();
+#pragma unroll
+        for (int k = 0; k < G::steps; ++k) {
+#pragma unroll
+            for (int m = 0; m < G::row_halves; ++m) {
+                ld_matrix(a_fragment[m], reinterpret_cast<float*>(stage_a_buffer) + (rg * G::rows_per_wave + m * 16) * G::stride_a + k * kKT, static_cast<unsigned>(G::stride_a));
+            }
+#pragma unroll
+            for (int n = 0; n < G::groups; ++n) {
+                ld_matrix(b_fragment[n], reinterpret_cast<float*>(stage_b_buffer) + k * kKT * G::stride_b + wave_col0 + n * 16, static_cast<unsigned>(G::stride_b));
+            }
+#pragma unroll
+            for (int m = 0; m < G::row_halves; ++m) {
+#pragma unroll
+                for (int n = 0; n < G::groups; ++n) {
+                    const int index = m * G::groups + n;
+                    // Load C only before this fragment's first update.
+                    if (k0 == 0 && k == 0) {
+                        ld_matrix(c_frag[index], g.c + (wave_row0 + m * 16) * g.c_stride + n0 + wave_col0 + n * 16,
+                                  static_cast<unsigned>(g.c_stride), native::mem_row_major);
+                    }
+                    mma(c_frag[index], a_fragment[m], b_fragment[n], c_frag[index]);
+                }
+            }
+        }
+        __syncthreads();  // All waves must finish reading before the next slab.
+    }
+
+    // Store the completed output tile directly to D.
 #pragma unroll
     for (int m = 0; m < G::row_halves; ++m) {
 #pragma unroll
         for (int n = 0; n < G::groups; ++n) {
             const int index = m * G::groups + n;
-            // the addend starts the accumulator: d = a*b + c.
-            ld_matrix(c_frag[index], g.c + (wave_row0 + m * 16) * g.c_stride + n0 + wave_col0 + n * 16,
-                      static_cast<unsigned>(g.c_stride), native::mem_row_major);
-            // load m, load n: this pair's k walk.
-            for (int k0 = 0; k0 < k_total; k0 += G::block_k) {
-                load<G>(G::block_m, G::block_k, G::stride_a, g.a, g.a_stride, m0, k0, g.m, g.k, reinterpret_cast<float*>(stage_a_buffer), regs_a, a_aligned);
-                load<G>(G::block_k, G::block_n, G::stride_b, g.b, g.b_stride, k0, n0, g.k, g.n, reinterpret_cast<float*>(stage_b_buffer), regs_b, b_aligned);
-                __syncthreads();
-                // the k loop: the slab's k8 steps, computed innermost.
-#pragma unroll
-                for (int k = 0; k < G::steps; ++k) {
-                    ld_matrix(a_fragment, reinterpret_cast<float*>(stage_a_buffer) + (rg * G::rows_per_wave + m * 16) * G::stride_a + k * kKT, static_cast<unsigned>(G::stride_a));
-                    ld_matrix(b_fragment, reinterpret_cast<float*>(stage_b_buffer) + k * kKT * G::stride_b + wave_col0 + n * 16, static_cast<unsigned>(G::stride_b));
-                    mma(d_frag[index], a_fragment, b_fragment, c_frag[index]);
-                    c_frag[index] = d_frag[index];
-                }
-                __syncthreads();
-            }
-            // the store, in the m, n loops: straight from the accumulator to
-            // HBM -- the entry guarantees m and n are multiples of the tile.
-            store_matrix(g.d + (m0 + rg * G::rows_per_wave + m * 16) * g.d_stride +
-                                 n0 + wave_col0 + n * 16,
+            store_matrix(g.d + (wave_row0 + m * 16) * g.d_stride + n0 + wave_col0 + n * 16,
                          c_frag[index], static_cast<unsigned>(g.d_stride),
                          native::mem_row_major);
         }
