@@ -59,7 +59,10 @@ _TOOL_DIRS = [
     "/opt/rocm/llvm/bin",
 ]
 
-_KERNEL_RE = re.compile(r"dense_kernel|grid_pair_kernel")
+# The dense kernel is the templated gemm::launch<...>; its .s label and nm
+# symbol are the mangled _ZN4gemm6launchI...E.  grid_pair's kernel keeps a
+# plain name.
+_KERNEL_RE = re.compile(r"_ZN4gemm6launchI|grid_pair_kernel")
 
 # instruction buckets by mnemonic substring, in report order.  The width
 # rows (rd/wr b128/b64/b32) are substrings of the totals, reported on
@@ -401,7 +404,7 @@ def main(argv: list[str] | None = None) -> int:
                                     capture_output=True, text=True)
             text = result.stdout
             symbols = kernel_symbols(dev_obj, toolchain["nm"]) or \
-                sorted(set(re.findall(r"<(\S*(?:dense_kernel|grid_pair_kernel)\S*)>:", text)))
+                sorted(set(re.findall(r"<(\S*(?:_ZN4gemm6launchI|grid_pair_kernel)\S*)>:", text)))
 
         if not symbols:
             print("no kernel symbols found on any route")

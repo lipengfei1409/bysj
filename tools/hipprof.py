@@ -19,7 +19,7 @@ conflicts when hipprof reports them.
 
 Usage:
   python3 tools/hipprof.py -- python3 tools/compare_gemm.py --preset dpa4 --iterations 5
-  python3 tools/hipprof.py --pmc --kernel-name dense_kernel -- python3 bench.py
+  python3 tools/hipprof.py --pmc --kernel-name launch -- python3 bench.py
   python3 tools/hipprof.py --pmc-read -- python3 bench.py
   python3 tools/hipprof.py --stats -- python3 bench.py
   python3 tools/hipprof.py --pmc --json /tmp/dense_pmc.json -- python3 bench.py

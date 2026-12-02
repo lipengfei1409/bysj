@@ -334,7 +334,7 @@ K=384 的 split-K（块数已够）。
 
 ```bash
 python3 tools/hipprof.py -- python3 tools/compare_gemm.py --preset dpa4 --iterations 5
-python3 tools/hipprof.py --pmc --kernel-name dense_kernel -- \
+python3 tools/hipprof.py --pmc --kernel-name launch -- \
   python3 tools/compare_gemm.py --shape 144000x384x384 --iterations 5
 python3 tools/hipprof.py --pmc --json /tmp/dense_pmc.json -- \
   python3 tools/compare_gemm.py --shape 144000x384x384 --iterations 5
@@ -357,7 +357,7 @@ hipprof --pmc 的逐 kernel 指标（手册表 2.1/2.2）与判读：
 | vgpr count / scratch size | 静态寄存器与溢出；scratch > 0 即溢出，解释静默变慢 |
 | --pmc-read / --pmc-write | 追加 L2 读/写请求数与字节（B 片直读实验的 L2 账用） |
 
-`--kernel-name dense_kernel` 滤掉 rocBLAS 等无关核；`--pmc-type 3` 出 CSV。
+`--kernel-name launch` 滤掉 rocBLAS 等无关核（按 mangled 名子串匹配 gemm::launch<...>）；`--pmc-type 3` 出 CSV。
 静态侧的指令混合（mfma/ds_read/scratch 计数）用 `tools/gemm_isa.py`，与这里的
 动态数字互补：静态回答发了什么指令，动态回答实际等在哪。2026-11-30 修通三处：
 其一，unbundler 的 `-targets` 不再猜（`hipv4-gfx928` 这类短串被 bundler 判
