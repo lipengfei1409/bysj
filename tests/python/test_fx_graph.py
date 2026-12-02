@@ -16,7 +16,7 @@ from pathlib import Path
 import torch
 
 ROOT = Path(__file__).resolve().parents[2]
-TOOL = ROOT / "tests" / "deepmd" / "profile" / "fx_graph.py"
+TOOL = ROOT / "tools" / "fx_graph.py"
 
 
 def _module():

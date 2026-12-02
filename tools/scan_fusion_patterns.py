@@ -40,7 +40,7 @@ because the formula above is applied uniformly.
 
 Usage::
 
-    python3 myproject/tests/deepmd/profile/scan_fusion_patterns.py \
+    python3 myproject/tools/scan_fusion_patterns.py \
         --trace dpa4_inference_trace.json \
         --top 25 --max-len 5 \
         --json myproject/docs/fusion-patterns.json
@@ -830,7 +830,7 @@ def analyze(
 
     report: Dict[str, Any] = {
         "trace_path": str(trace_path.resolve()),
-        "generator": "myproject/tests/deepmd/profile/scan_fusion_patterns.py",
+        "generator": "myproject/tools/scan_fusion_patterns.py",
         "units": {"duration": "ms", "traffic": "bytes", "bandwidth": "GB/s"},
         "assumptions": {
             "effective_bandwidth_bytes_per_s": EFFECTIVE_BANDWIDTH_BYTES_PER_S,

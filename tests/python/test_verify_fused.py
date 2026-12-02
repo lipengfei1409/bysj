@@ -9,13 +9,14 @@ from __future__ import annotations
 
 import contextlib
 import io
-import sys
+import importlib.util
 import unittest
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-
-import verify_fused  # noqa: E402
+_TOOLS = Path(__file__).resolve().parents[2] / "tools"
+_SPEC = importlib.util.spec_from_file_location("verify_fused", _TOOLS / "verify_fused.py")
+verify_fused = importlib.util.module_from_spec(_SPEC)
+_SPEC.loader.exec_module(verify_fused)
 
 
 class PlanTests(unittest.TestCase):

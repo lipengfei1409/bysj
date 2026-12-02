@@ -17,7 +17,7 @@ needs three things it does not answer:
 
 Usage::
 
-    python tests/deepmd/profile/analyze_trace.py \
+    python tools/analyze_trace.py \
         /tmp/wk/np_lv2c0/dpa4_*/dpa4_inference_trace.json --json /tmp/wk/lv2.json
 
 Duration caveat: summed event durations overlap and are not the inference

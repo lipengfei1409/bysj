@@ -60,7 +60,7 @@ Python 封装 `python/kernels/segment.py`，torch 参考实现 `python/reference
 
 ### 3.2 按算子族
 
-下表由 `tests/deepmd/profile/scan_fusion_patterns.py` 从 trace 独立生成（`docs/fusion-patterns.json` 的 `families`）：
+下表由 `tools/scan_fusion_patterns.py` 从 trace 独立生成（`docs/fusion-patterns.json` 的 `families`）：
 
 | 族 | 设备时间 | launch | 占比 | 主要算子（时间 / 调用数） |
 | --- | --- | --- | --- | --- |
@@ -421,12 +421,12 @@ DP_TRITON_INFER=0 python3 tests/deepmd/profile/test_dpa4_inference_profile.py dp
 
 ## 10. 附录：相邻算子模式扫描
 
-`tests/deepmd/profile/scan_fusion_patterns.py` 把 trace 的 launch 序列按"cpu_op 名 + 形状"切成 n-gram，
+`tools/scan_fusion_patterns.py` 把 trace 的 launch 序列按"cpu_op 名 + 形状"切成 n-gram，
 统计每条链的出现次数、总时间、可寻址字节与在 630 GB/s 下的下界，用来挑 C4 的 top 链。
 命令：
 
 ```bash
-python3 tests/deepmd/profile/scan_fusion_patterns.py \
+python3 tools/scan_fusion_patterns.py \
   --trace ../dpa4_inference_trace.json --top 25 --max-len 5 \
   --json docs/fusion-patterns.json
 ```

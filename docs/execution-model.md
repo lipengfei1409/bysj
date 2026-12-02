@@ -97,14 +97,14 @@ head gate，且 "none of the per-edge intermediates reach device memory"
 `so2_conv_fwd_c64_l3.cu` 单特化 hipify 出来，拿一次真实 conv 与稠密组合做 A/B；
 若 < 0.6 再谈移植，否则 C7 直接砍掉。
 
-## 4.7 用 FX 图看模块（`tests/deepmd/profile/fx_graph.py`）
+## 4.7 用 FX 图看模块（`tools/fx_graph.py`）
 
 一个脚本，一张目标表，`--target` 选要打印的模块：
 
 ```bash
-python tests/deepmd/profile/fx_graph.py --list-targets
-python tests/deepmd/profile/fx_graph.py --model-file "$MODEL" --target model --summary
-python tests/deepmd/profile/fx_graph.py --model-file "$MODEL" --target so2_conv --index 0
+python tools/fx_graph.py --list-targets
+python tools/fx_graph.py --model-file "$MODEL" --target model --summary
+python tools/fx_graph.py --model-file "$MODEL" --target so2_conv --index 0
 ```
 
 | target | 是什么 | 怎么追踪 |

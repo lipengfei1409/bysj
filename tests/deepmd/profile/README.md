@@ -4,7 +4,7 @@
 
 ## 附带的水体系输入
 
-已提供 [water_spce_4500.npz](water_spce_4500.npz)，由相邻 LAMMPS 仓库的 `examples/rdf-adf/data.spce` 转换而来。包含 **4,500 个原子／1,500 个水分子**，输入文件的类型顺序为 `O,H`（O=0，H=1）；直接推理会读取旁边 metadata 的 `type_map`，并按实际模型类型顺序重映射，因此也可用于包含 O/H 的多元素 OMol 模型。它是自动扩胞的基础输入，不限制最终 profiling 原子数。
+已提供 [water_spce_4500.npz](water_spce_4500.npz)，由相邻 LAMMPS 仓库的 `examples/rdf-adf/data.spce` 转换而来。包含 **4,500 个原子／1,500 个水分子**，输入文件的类型顺序为 `O,H`（O=0，H=1）；直接推理可用 `--input-type-map O,H` 显式声明（或使用 generate-data 产物内嵌的 `type_map`），按实际模型类型顺序重映射，因此也可用于包含 O/H 的多元素 OMol 模型。它是自动扩胞的基础输入，不限制最终 profiling 原子数。
 
 | 数组 | 形状 | 类型 |
 | --- | --- | --- |
@@ -12,7 +12,7 @@
 | `atom_types` | `(1, 4500)` | int32 |
 | `cells` | `(1, 9)` | float64 |
 
-周期盒边长为 `35.50635 × 35.50635 × 35.44719 Å`。转换使用 full-style 的真实 xyz 列，忽略尾部 image flags；平移盒原点到零并周期折回，不改变周期几何。来源校验和、转换步骤及 O–H 距离检查记录在 [metadata](water_spce_4500.metadata.json)。NPZ 只保存模型需要的几何与类型，不含键角拓扑、电荷和速度；LAMMPS 仍直接读取原始 `data.spce`。
+周期盒边长为 `35.50635 × 35.50635 × 35.44719 Å`。转换使用 full-style 的真实 xyz 列，忽略尾部 image flags；平移盒原点到零并周期折回，不改变周期几何。来源 `lammps/examples/rdf-adf/data.spce`（sha256 `8d29107…490101`，转换后 NPZ sha256 `f703c41…ca0f9d`）；最小像 O–H 键长 0.99992–1.00002 Å，与 SPC/E 平衡键长一致。NPZ 只保存模型需要的几何与类型，不含键角拓扑、电荷和速度；LAMMPS 仍直接读取原始 `data.spce`。
 
 如需固定 36,000 原子的 NPZ，可从项目根目录生成：
 
@@ -52,10 +52,12 @@ python3 tests/dcu/fma_probe.py          # DCU：测 ffma 吞吐，折算成融�
 ### 本 checkout 的 DCU 路径
 
 ```bash
-source tests/deepmd/profile/dcu_paths.env   # MODEL / NPZ / OUT
+export MODEL=/root/private_data/lipengfei/model/DPA4-OMol/DPA4-Air-OMol25-100M-v20260820.pt
+export NPZ=/root/private_data/lipengfei/test_result/water_spce_3000.npz
+export OUT=/root/private_data/lipengfei/test_result/verify
 ```
 
-`MODEL` 是 DPA4-Air-OMol25-100M，`NPZ` 是 3000 原子 SPC/E 水盒（181838 条边），
+`MODEL` 是 DPA4-Air-OMol25-100M；`NPZ` 是 3000 原子 SPC/E 水盒（181838 条边），
 与 `docs/op-time-share.md` 的 trace 同形；`OUT` 是验证产物目录。
 
 ## 1. 单卡 DeepMD 单次推理
@@ -121,18 +123,20 @@ summary 新增两块内容：
 
 ### 辅助脚本：trace 归因、相邻算子链与作用域内占比
 
+分析工具统一放在项目根的 `tools/`（与 `run_profile_matrix.py` 同处），均只依赖已安装的 DeepMD：
+
 ```bash
 # 1) 把一次 trace 归因到 kernel 家族、roofline 等价量与 cast 分组
-python3 tests/deepmd/profile/analyze_trace.py /tmp/profile/dpa4_*/dpa4_inference_trace.json \
+python3 tools/analyze_trace.py /tmp/profile/dpa4_*/dpa4_inference_trace.json \
   --json /tmp/lv2.json
 
 # 2) 找可融合的相邻算子链（n-gram），并核对前向/反向分区与总时长
-python3 tests/deepmd/profile/scan_fusion_patterns.py \
+python3 tools/scan_fusion_patterns.py \
   --trace /path/to/dpa4_inference_trace.json --top 25 --max-len 5 \
   --json docs/fusion-patterns.json
 
 # 3) 只看模型自己的时间：按 nn.Module 作用域统计前向 + 反向的算子占比
-python3 tests/deepmd/profile/op_time_share.py \
+python3 tools/op_time_share.py \
   /path/to/dpa4_inference_trace.json --module 'nn.Module: ModelWrapper_0' \
   --top 30 --json /tmp/share.json
 ```
@@ -170,7 +174,7 @@ model.close()
 PY
 ```
 
-`backend` 为 `deepmd.pt.infer.deep_eval` 时使用旧 `pt` 路径；为 `deepmd.pt_expt.infer.deep_eval` 时使用 `pt_expt` 路径。`pt_expt` 的 `lower_input_kind=graph` 对应 `neighbor_graph_method` 构图配置，`nlist` 对应 `nlist_backend`；旧 `pt` 路径可能不提供这个元数据。上面的 `deepmd package` 用来核对当前进程导入的安装位置。成功完成 profiling 后，summary 的 `backend` 字段也会记录实际后端。若遇到 `Failed to load libcuda.so`，参见 [HIP/DCU 邻居搜索排查](TROUBLESHOOTING.md)。
+`backend` 为 `deepmd.pt.infer.deep_eval` 时使用旧 `pt` 路径；为 `deepmd.pt_expt.infer.deep_eval` 时使用 `pt_expt` 路径。`pt_expt` 的 `lower_input_kind=graph` 对应 `neighbor_graph_method` 构图配置，`nlist` 对应 `nlist_backend`；旧 `pt` 路径可能不提供这个元数据。上面的 `deepmd package` 用来核对当前进程导入的安装位置。成功完成 profiling 后，summary 的 `backend` 字段也会记录实际后端。若遇到 `Failed to load libcuda.so`，参见下文"排查"。
 
 ## 2. 单卡 LAMMPS 稳态模拟
 
@@ -228,3 +232,59 @@ python3 -m unittest discover -s tests/deepmd -p 'test*.py' -v
 ```
 
 CPU 检查不证明 HIP、实际模型或 MPI 已通过。设备验收需运行上述三个命令，确认每个 rank 使用不同 GPU、窗口有 10 个模型范围、无非有限能量/力或 lost atoms，并检查轨迹移动。
+
+## 排查：HIP/DCU 推理报 `Failed to load libcuda.so`
+
+直接 profiling 出现 `RuntimeError: failed to compute neighbors: Failed to load libcuda.so` 时，日志和源码指向 **vesin 的 NVIDIA CUDA 邻居搜索被用于 HIP/DCU tensor**：这里的 `libcuda.so` 是 NVIDIA Driver API，不是 DTK 的 HIP 动态库。调 `--memory-fraction` 无效；不要把 HIP 库软链成 `libcuda.so`，也不要拿 CUDA stub 库充当驱动。
+
+源码证据（相邻 deepmd-kit）：
+
+- `pt_expt/utils/vesin_neighbor_list.py::is_vesin_torch_available` 只检查 `import vesin.torch`，不验证 HIP 执行能力；`vesin_graph_builder.py::vesin_search_ijs` 把 HIP 设备上的 `positions`、`box` 直接传给 `vesin.torch.NeighborList.compute`。
+- `pt_expt/utils/graph_builder.py::resolve_auto_graph_builder` 在 `device.type == 'cuda'` 且 nvalchemiops 可导入时选 `nv`，否则单帧且 vesin 可导入时选 `vesin`；HIP tensor 的设备名同样是 `cuda`。两个选择器都只看导入成功，不看设备执行能力。
+- 旧 `pt` 路径 `sezm_model.py::_select_neighbor_builder` 同样会选 nv 或 vesin；其 `use_self_built_nlist()` 返回 True，外层 `nlist_backend` 被忽略。
+- vesin 官方绑定把 `device.is_cuda()` 映射为 CUDA 实现，依赖的 gpu-lite 标注 CUDA 支持、HIP 仅在计划中。
+
+### 服务器最小验证（先脱离 DeepMD 和模型）
+
+在出错容器、同一 Python 环境执行；两个设备各起一个进程，避免一次原生崩溃影响另一个测试：
+
+```bash
+source /opt/dtk/env.sh
+for probe_device in cpu cuda:0; do
+  PROBE_DEVICE="$probe_device" python3 -X faulthandler - <<'PY'
+import importlib.metadata, os, torch
+device = os.environ['PROBE_DEVICE']
+print('torch:', torch.__version__, 'hip:', torch.version.hip, 'device:', device, flush=True)
+for package in ('deepmd-kit', 'vesin', 'vesin-torch', 'nvalchemi-toolkit-ops'):
+    try:
+        print(package, importlib.metadata.version(package), flush=True)
+    except importlib.metadata.PackageNotFoundError:
+        print(package, 'not installed', flush=True)
+points = torch.tensor([[0., 0., 0.], [1., 0., 0.]], dtype=torch.float64, device=device)
+if device != 'cpu':
+    print('device name:', torch.cuda.get_device_name(points.device), flush=True)
+import vesin.torch
+nl = vesin.torch.NeighborList(cutoff=2.0, full_list=True)
+i, j, shifts = nl.compute(points=points,
+                          box=10 * torch.eye(3, dtype=torch.float64, device=device),
+                          periodic=True, quantities='ijS')
+print('neighbors:', i.cpu().tolist(), j.cpu().tolist(), flush=True)
+PY
+done
+```
+
+预期：CPU 的有向邻居为 0→1、1→0；HIP 上普通 tensor 运算成功而 vesin.compute 复现 libcuda 报错，即隔离到 vesin 的设备实现。CPU 也失败时先查 vesin/torch ABI，不套用此结论。
+
+### 按模型路径处理
+
+| 实际路径 | 可行处理 | 注意事项 |
+| --- | --- | --- |
+| `pt_expt`，`lower_input_kind=graph` | 构造时传 `neighbor_graph_method='ase'`；已编译相应 DeepMD CPU op 时也可 `'cell'` | CPU 构图、图传回 HIP，模型仍在 DCU 执行；ASE 必须已安装 |
+| `pt_expt`，nlist 路径 | 构造时传 `nlist_backend='native'` | dense 邻居搜索可能耗用大量主机内存，先固定基础输入规模 |
+| 旧 `pt` SeZM 自建邻居 | 在 DeepMD 内部修邻居选择/搜索，或用经验证的 graph 导出模型 | 外层 `nlist_backend='native'` 被忽略，解决不了内部 vesin/nv 调用 |
+
+手动验证第一种路径时改 `_construct_deepmd_model` 的构造（`neighbor_graph_method='ase'`），随后原命令加 `--fixed-input` 先验证 4500 原子完整推理。CLI 没有 `--neighbor-graph-method` / `--nlist-backend` 参数；不要给 graph 模型同时传 `nlist_backend='native'`（DeepMD 会拒绝）。长期修复落点是 DeepMD 共享的 `vesin_search_ijs`：无 HIP 实现时明确把坐标/盒移到 CPU 搜索、`i,j,S` 返回原设备，且选择器按设备执行能力筛 `nv`；该方案含 CPU 搜索与传输，不能宣称全程 GPU 构图。
+
+### Segmentation fault 判断
+
+Python 打印 `profile failed` 之后才收到 SIGSEGV 时：UCX 的 `ucs_handle_error` 是信号处理栈，不能证明 UCX 致因。先看上面的无 DeepMD 最小实验是否同样崩溃：同样崩溃则围绕 vesin/其运行库取 native 栈（gdb `run` + `thread apply all bt full`；`faulthandler` 只补 Python 栈）；只完整模型进程崩溃再查 DeepMD 引入的其他库。不要以关 UCX 信号处理、屏蔽异常或 `os._exit()` 当修复。设备验收要求完整 eval 成功、能量/力有限、边集与 CPU 参考一致。

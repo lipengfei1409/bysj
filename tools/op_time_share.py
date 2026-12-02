@@ -15,7 +15,7 @@ device timestamps would drop most of the backward.
 
 Usage::
 
-    python tests/deepmd/profile/op_time_share.py dpa4_inference_trace.json \
+    python tools/op_time_share.py dpa4_inference_trace.json \
         --module 'nn.Module: ModelWrapper_0' --top 25 --json /tmp/share.json
 """
 
@@ -36,7 +36,7 @@ DEFAULT_MODULE = "nn.Module: ModelWrapper_0"
 def _load_scan_module():
     """Import ``scan_fusion_patterns`` by path.
 
-    The profile directory is not a package (the CLI is run as a file), so the
+    The tools directory is not a package (the CLIs are run as files), so the
     join helpers are loaded by path instead of a normal import.
     """
     spec = importlib.util.spec_from_file_location("_dpa4_scan", _SCAN_PATH)

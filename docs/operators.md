@@ -138,9 +138,9 @@ L4 已判定"不值得继续投入"，算子保留作 CSR 基建。
 
 ```bash
 cd ~/private_data/lipengfei/bysj/myproject
-python3 tests/deepmd/profile/verify_fused.py --dry-run        # 只打印会跑什么，任何机器
-python3 tests/deepmd/profile/verify_fused.py --stage host     # 主机契约，30 秒
-python3 tests/deepmd/profile/verify_fused.py --stage all      # DCU 上全跑
+python3 tools/verify_fused.py --dry-run        # 只打印会跑什么，任何机器
+python3 tools/verify_fused.py --stage host     # 主机契约，30 秒
+python3 tools/verify_fused.py --stage all      # DCU 上全跑
 ```
 
 它按 `host → build → acc → lat → ope2e → par` 顺序执行（与你敲 `--stage` 的顺序无关），

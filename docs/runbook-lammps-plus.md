@@ -1,6 +1,6 @@
 # RUNBOOK：LAMMPS+DeepMD 单机/单机多卡 profiling（DPA4-Plus，水 + bcc Fe 双体系）
 
-**本文档自包含**：Fe 体系与模板由 §2 的内嵌脚本当场生成，其余只依赖服务器上已有的东西（myproject checkout、相邻 lammps 仓库、DPA4-OMol 模型、`/opt` 下二进制）。从头到尾按节执行即可。所有命令从服务器上 **myproject 项目根目录**发出（与 `README.md` 其余场景同约定）。
+**本文档自包含**：Fe 体系与模板由 §2 的内嵌脚本当场生成，其余只依赖服务器上已有的东西（myproject checkout、相邻 lammps 仓库、DPA4-OMol 模型、`/opt` 下二进制）。从头到尾按节执行即可。所有命令从服务器上 **myproject 项目根目录**发出（与 `tests/deepmd/profile/README.md` 其余场景同约定）。
 
 回答两个问题：**SO(2) 卷积的 megakernel 应该怎么做（span 边界、驻留预算、要不要 launch 合并与通信重叠），以及适不适合做**。
 
@@ -63,7 +63,7 @@ ls "$WATER3000" "$MODEL_DIR/DPA4-Plus-OMol25-100M-v20260820.pt" \
    "$MODEL_DIR/DPA4-Air-OMol25-100M-v20260820.pt"
 ```
 
-预检不过的处置：直推模式若报 `Failed to load libcuda.so` 见 `TROUBLESHOOTING.md`（不阻塞 LAMMPS 场景）；设备名不是 `K500SM_AI`（pod 换过）时给直推命令加 `--expected-dcu-name ''`；`device_count()` 不足 4 时把 4-rank 场景的 `--gpu-ids/--world-size` 降成实际卡数。
+预检不过的处置：直推模式若报 `Failed to load libcuda.so` 见 `tests/deepmd/profile/README.md` 的排查节（不阻塞 LAMMPS 场景）；设备名不是 `K500SM_AI`（pod 换过）时给直推命令加 `--expected-dcu-name ''`；`device_count()` 不足 4 时把 4-rank 场景的 `--gpu-ids/--world-size` 降成实际卡数。
 
 ## 1. 冻结 .pt2（Plus 与 Air）并验证 with-comm artifact
 
@@ -279,18 +279,18 @@ python3 tests/deepmd/profile/test_dpa4_inference_profile.py lammps \
 # 注意必须挑掉 .summary.json（工具一次只吃一份 trace）：
 
 # 直推（产出目录形如 $OUT/D1-plus-water3000/dpa4_<ns>/）：
-python3 tests/deepmd/profile/analyze_trace.py \
+python3 tools/analyze_trace.py \
   $(ls "$OUT/D1-plus-water3000"/dpa4_*/dpa4_inference_trace.json) \
   --json "$OUT/D1-plus-water3000/analysis.json"
 
 # LAMMPS 单卡（单 rank 的 trace 不带 rank 后缀）：
-python3 tests/deepmd/profile/analyze_trace.py \
+python3 tools/analyze_trace.py \
   $(ls "$OUT/L1-plus-water-single"/lammps-single/run_*/deepmd_profile_*.json \
     | grep -v '\.summary\.json$' | head -1) \
   --json "$OUT/L1-plus-water-single/analysis-rank0.json"
 
 # LAMMPS 4 rank（每 rank 一份；对 rank0 示例，其余 rank 换 _rank0_ 为 _rank1_ 等）：
-python3 tests/deepmd/profile/analyze_trace.py \
+python3 tools/analyze_trace.py \
   $(ls "$OUT/L2-plus-water-4r"/lammps/run_*/deepmd_profile_*.json \
     | grep -v '\.summary\.json$' | grep _rank0_ | head -1) \
   --json "$OUT/L2-plus-water-4r/analysis-rank0.json"
@@ -324,7 +324,7 @@ tar czf "$OUT-results.tar.gz" -C "$(dirname "$OUT")" "$(basename "$OUT")"
 
 | 症状 | 处置 |
 | --- | --- |
-| 直推报 `Failed to load libcuda.so` | 见 `TROUBLESHOOTING.md`；不阻塞 LAMMPS 场景（走 `.pt2` C++ 路径） |
+| 直推报 `Failed to load libcuda.so` | 见 `tests/deepmd/profile/README.md` 的排查节；不阻塞 LAMMPS 场景（走 `.pt2` C++ 路径） |
 | 设备名不是 K500SM_AI | 直推命令加 `--expected-dcu-name ''` |
 | `dp freeze` 找不到命令/参数名 | `python3 -m deepmd.pt.entrypoint.main freeze -m ... -o ...` |
 | freeze 出的 .pt2 无 with-comm | SeZM 应自动生成；贴 freeze 全日志回来 |

@@ -88,7 +88,7 @@
 
 ## 6. 待验证清单（填 🟡 → ✅）
 
-一键跑：`python3 tests/deepmd/profile/verify_fused.py --stage all`
+一键跑：`python3 tools/verify_fused.py --stage all`
 （判据与原始命令见 [`operators.md`](operators.md) §4）。这里只留"看什么数"：
 
 | 步骤 | 命令（详见 operators.md §4） | 期望 |

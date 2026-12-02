@@ -23,13 +23,13 @@ measures stock DeepMD only, so operator-level evidence ends at ``ope2e`` and
 Usage::
 
     # what would run?
-    python tests/deepmd/profile/verify_fused.py --dry-run
+    python tools/verify_fused.py --dry-run
 
     # the cheap rungs on any host
-    python tests/deepmd/profile/verify_fused.py --stage host
+    python tools/verify_fused.py --stage host
 
     # the full ladder on a DCU
-    python tests/deepmd/profile/verify_fused.py --stage all
+    python tools/verify_fused.py --stage all
 """
 
 from __future__ import annotations

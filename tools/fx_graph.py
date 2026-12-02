@@ -2,10 +2,10 @@
 
 One script, a registry of targets, everything traced on CPU by default:
 
-    python tests/deepmd/profile/fx_graph.py --list-targets
-    python tests/deepmd/profile/fx_graph.py --model-file "$MODEL" --target model
-    python tests/deepmd/profile/fx_graph.py --model-file "$MODEL" --target so2_conv
-    python tests/deepmd/profile/fx_graph.py --model-file "$MODEL" --target so2_conv \\
+    python tools/fx_graph.py --list-targets
+    python tools/fx_graph.py --model-file "$MODEL" --target model
+    python tools/fx_graph.py --model-file "$MODEL" --target so2_conv
+    python tools/fx_graph.py --model-file "$MODEL" --target so2_conv \\
         --device cuda --trace-device cuda
 
 Targets
