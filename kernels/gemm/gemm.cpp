@@ -159,64 +159,16 @@ struct Tile {
 //: read by every wave (reuse = the wave count), so B is the part of SMEM that
 //: earns its keep and A is pure loader constraint (section 9.3).
 
-// load: this thread's share of one slab.  The float4 slots are partitioned
-// block-strided (slot = threadIdx.x + chunk * threads), so every float4 has
-// exactly one owner and nothing is loaded twice; each slot goes HBM -> regs
-// -> the padded LDS stage.  An edge float4 that does not fit the tensor or
-// the 16 B row alignment falls back element-wise and zero-fills.  The call
-// site loads A's (block_m, block_k) slab and B's (block_k, block_n) slab.
-template <class G, int Regs4>
-__device__ __forceinline__ void load(int rows, int width, int stride,
-                                      const float* src, int src_stride,
-                                      int first_row, int first_col,
-                                      int row_limit, int col_limit,
-                                      float* stage, float4 (&regs)[Regs4],
-                                      bool aligned) {
-    constexpr int kVec = 4;
-    const int cols4 = width / kVec;       // float4 per row
-    const int slots4 = rows * cols4;      // total float4
-    const int stride4 = stride / kVec;    // padded stride in float4
-#pragma unroll
-    for (int chunk = 0; chunk < (slots4 + G::threads - 1) / G::threads; ++chunk) {
-        const int slot = static_cast<int>(threadIdx.x) + chunk * G::threads;
-        if (slot >= slots4) break;
-        const int row = slot / cols4;
-        const int col4 = slot % cols4;
-        const int absolute_row = first_row + row;
-        const int absolute_col = first_col + col4 * kVec;
-        const bool row_ok = absolute_row < row_limit;
-        const bool col_ok = absolute_col + kVec <= col_limit;
-        if (row_ok && col_ok && aligned) {
-            regs[chunk] = *reinterpret_cast<const float4*>(src + absolute_row * src_stride + absolute_col);
-        } else {
-            float f[kVec];
-#pragma unroll
-            for (int i = 0; i < kVec; ++i) {
-                const int ac = absolute_col + i;
-                f[i] = (row_ok && ac < col_limit) ? src[absolute_row * src_stride + ac] : 0.0f;
-            }
-            regs[chunk] = make_float4(f[0], f[1], f[2], f[3]);
-        }
-        if (stride % 4 == 0) {
-            reinterpret_cast<float4*>(stage)[row * stride4 + col4] = regs[chunk];
-        } else {
-            //: An odd-width stride (kAPad = 2) keeps only 8 B row alignment,
-            //: so the staged float4 lands as two 8 B writes.
-            float2* halves = reinterpret_cast<float2*>(stage + row * stride + col4 * kVec);
-            halves[0] = make_float2(regs[chunk].x, regs[chunk].y);
-            halves[1] = make_float2(regs[chunk].z, regs[chunk].w);
-        }
-    }
-}
-
 // All tile parameters are gemm's own template parameters; Tile derives the
 // rest (strides, fragment counts, stage sizes) from them.
 template <int BLOCK_M, int BLOCK_N, int BLOCK_K, int WAVES, int ColGroups>
 __device__ __forceinline__ void gemm(const GemmParams& g) {
     using G = Tile<BLOCK_M, BLOCK_N, BLOCK_K, WAVES, ColGroups>;
-    // One BLOCK_M x BLOCK_N output tile, with one shared K slab per operand.
-    __shared__ float4 stage_a_buffer[G::stage_a / 4];
-    __shared__ float4 stage_b_buffer[G::stage_b / 4];
+    constexpr int kStages = 2;
+    static_assert(kStages * G::lds_bytes <= 64 * 1024,
+                  "the double-buffered stages exceed the 64 KB CU budget");
+    __shared__ float4 stage_a_buffer[kStages][G::stage_a / 4];
+    __shared__ float4 stage_b_buffer[kStages][G::stage_b / 4];
 
     const int wave = static_cast<int>(threadIdx.x / kWaveSize);
     const int rg = wave / G::col_groups;
@@ -226,9 +178,10 @@ __device__ __forceinline__ void gemm(const GemmParams& g) {
     const int n0 = blockIdx.x * G::block_n;
     const int k_total = g.k;
     const int wave_row0 = m0 + rg * G::rows_per_wave;
-    //: float4 staging needs a 16 B-aligned row stride; an odd stride falls back to scalar.
-    const bool a_aligned = g.a_stride % 4 == 0;
-    const bool b_aligned = g.b_stride % 4 == 0;
+    const bool a_aligned = g.a_stride % 4 == 0 &&
+                          reinterpret_cast<std::uintptr_t>(g.a) % 16 == 0;
+    const bool b_aligned = g.b_stride % 4 == 0 &&
+                          reinterpret_cast<std::uintptr_t>(g.b) % 16 == 0;
 
     Accumulator c_frag[G::fragments];
     AFragment a_fragment[G::row_halves];
@@ -236,27 +189,84 @@ __device__ __forceinline__ void gemm(const GemmParams& g) {
     float4 regs_a[G::regs4_a];
     float4 regs_b[G::regs4_b];
 
-    // Load each K slab once, then update every output fragment with it.
+    // Fetch this thread's slab into registers without touching LDS.
+    auto fetch = [&](int rows, int width, const float* src, int src_stride,
+                     int first_row, int first_col, int row_limit, int col_limit,
+                     auto& regs, bool aligned) {
+        const int cols4 = width / 4;
+        const int slots4 = rows * cols4;
+#pragma unroll
+        for (int chunk = 0; chunk < (slots4 + G::threads - 1) / G::threads; ++chunk) {
+            const int slot = static_cast<int>(threadIdx.x) + chunk * G::threads;
+            if (slot >= slots4) break;
+            const int row = first_row + slot / cols4;
+            const int col = first_col + (slot % cols4) * 4;
+            if (row < row_limit && col + 4 <= col_limit && aligned) {
+                regs[chunk] = *reinterpret_cast<const float4*>(src + row * src_stride + col);
+            } else {
+                float f[4];
+#pragma unroll
+                for (int i = 0; i < 4; ++i)
+                    f[i] = (row < row_limit && col + i < col_limit)
+                               ? src[row * src_stride + col + i] : 0.0f;
+                regs[chunk] = make_float4(f[0], f[1], f[2], f[3]);
+            }
+        }
+    };
+
+    // Publish prefetched registers to the inactive LDS stage.
+    auto publish = [&](int rows, int width, int stride, float* stage,
+                       const auto& regs) {
+        const int cols4 = width / 4;
+        const int slots4 = rows * cols4;
+#pragma unroll
+        for (int chunk = 0; chunk < (slots4 + G::threads - 1) / G::threads; ++chunk) {
+            const int slot = static_cast<int>(threadIdx.x) + chunk * G::threads;
+            if (slot >= slots4) break;
+            const int row = slot / cols4;
+            const int col4 = slot % cols4;
+            if (stride % 4 == 0) {
+                reinterpret_cast<float4*>(stage)[row * (stride / 4) + col4] = regs[chunk];
+            } else {
+                float2* halves = reinterpret_cast<float2*>(stage + row * stride + col4 * 4);
+                halves[0] = make_float2(regs[chunk].x, regs[chunk].y);
+                halves[1] = make_float2(regs[chunk].z, regs[chunk].w);
+            }
+        }
+    };
+
+    // Prologue: use the same fetch/publish path as the steady-state pipeline.
+    fetch(G::block_m, G::block_k, g.a, g.a_stride, m0, 0, g.m, g.k, regs_a, a_aligned);
+    fetch(G::block_k, G::block_n, g.b, g.b_stride, 0, n0, g.k, g.n, regs_b, b_aligned);
+    publish(G::block_m, G::block_k, G::stride_a, reinterpret_cast<float*>(stage_a_buffer[0]), regs_a);
+    publish(G::block_k, G::block_n, G::stride_b, reinterpret_cast<float*>(stage_b_buffer[0]), regs_b);
+    __syncthreads();
+
+    int read_stage = 0;
     for (int k0 = 0; k0 < k_total; k0 += G::block_k) {
-        load<G>(G::block_m, G::block_k, G::stride_a, g.a, g.a_stride, m0, k0, g.m, g.k, reinterpret_cast<float*>(stage_a_buffer), regs_a, a_aligned);
-        load<G>(G::block_k, G::block_n, G::stride_b, g.b, g.b_stride, k0, n0, g.k, g.n, reinterpret_cast<float*>(stage_b_buffer), regs_b, b_aligned);
-        __syncthreads();
+        const int next_k0 = k0 + G::block_k;
+        const bool has_next = next_k0 < k_total;
+        if (has_next) {
+            fetch(G::block_m, G::block_k, g.a, g.a_stride, m0, next_k0, g.m, g.k, regs_a, a_aligned);
+            fetch(G::block_k, G::block_n, g.b, g.b_stride, next_k0, n0, g.k, g.n, regs_b, b_aligned);
+        }
+
+        // Consume the current slab while the next global reads are in flight.
 #pragma unroll
         for (int k = 0; k < G::steps; ++k) {
 #pragma unroll
             for (int m = 0; m < G::row_halves; ++m) {
-                ld_matrix(a_fragment[m], reinterpret_cast<float*>(stage_a_buffer) + (rg * G::rows_per_wave + m * 16) * G::stride_a + k * kKT, static_cast<unsigned>(G::stride_a));
+                ld_matrix(a_fragment[m], reinterpret_cast<float*>(stage_a_buffer[read_stage]) + (rg * G::rows_per_wave + m * 16) * G::stride_a + k * kKT, static_cast<unsigned>(G::stride_a));
             }
 #pragma unroll
             for (int n = 0; n < G::groups; ++n) {
-                ld_matrix(b_fragment[n], reinterpret_cast<float*>(stage_b_buffer) + k * kKT * G::stride_b + wave_col0 + n * 16, static_cast<unsigned>(G::stride_b));
+                ld_matrix(b_fragment[n], reinterpret_cast<float*>(stage_b_buffer[read_stage]) + k * kKT * G::stride_b + wave_col0 + n * 16, static_cast<unsigned>(G::stride_b));
             }
 #pragma unroll
             for (int m = 0; m < G::row_halves; ++m) {
 #pragma unroll
                 for (int n = 0; n < G::groups; ++n) {
                     const int index = m * G::groups + n;
-                    // Load C only before this fragment's first update.
                     if (k0 == 0 && k == 0) {
                         ld_matrix(c_frag[index], g.c + (wave_row0 + m * 16) * g.c_stride + n0 + wave_col0 + n * 16,
                                   static_cast<unsigned>(g.c_stride), native::mem_row_major);
@@ -265,10 +275,18 @@ __device__ __forceinline__ void gemm(const GemmParams& g) {
                 }
             }
         }
-        __syncthreads();  // All waves must finish reading before the next slab.
+
+        if (has_next) {
+            const int write_stage = read_stage ^ 1;
+            publish(G::block_m, G::block_k, G::stride_a, reinterpret_cast<float*>(stage_a_buffer[write_stage]), regs_a);
+            publish(G::block_k, G::block_n, G::stride_b, reinterpret_cast<float*>(stage_b_buffer[write_stage]), regs_b);
+            // Both the old readers and the new writers must finish before swapping.
+            __syncthreads();
+            read_stage = write_stage;
+        }
     }
 
-    // Store the completed output tile directly to D.
+    // Epilogue: completed accumulators go straight to D.
 #pragma unroll
     for (int m = 0; m < G::row_halves; ++m) {
 #pragma unroll
