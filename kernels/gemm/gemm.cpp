@@ -318,14 +318,16 @@ template <int BLOCK_M, int BLOCK_N, int BLOCK_K, int WAVES, int ColGroups>
 void launch_wrapper(const GemmParams& g, hipStream_t stream) {
     using G = Tile<BLOCK_M, BLOCK_N, BLOCK_K, WAVES, ColGroups>;
 
-    static constexpr auto kernel = &launch<BLOCK_M, BLOCK_N, BLOCK_K, WAVES, ColGroups>;
     const dim3 grid(static_cast<unsigned>((g.n + G::block_n - 1) / G::block_n),
                     static_cast<unsigned>((g.m + G::block_m - 1) / G::block_m),
                     static_cast<unsigned>(g.batch));
 #ifdef DEBUG
     {
         hipFuncAttributes attributes{};
-        if (hipFuncGetAttributes(&attributes, reinterpret_cast<const void*>(kernel)) ==
+        if (hipFuncGetAttributes(
+                &attributes,
+                reinterpret_cast<const void*>(
+                    &launch<BLOCK_M, BLOCK_N, BLOCK_K, WAVES, ColGroups>)) ==
             hipSuccess) {
             std::printf(
                 "dense gemm: block=%dx%dx%d thread=%dx%dx%d waves=%d "
@@ -340,7 +342,13 @@ void launch_wrapper(const GemmParams& g, hipStream_t stream) {
         }
     }
 #endif
-    hipLaunchKernelGGL(*kernel, grid, G::threads, 0, stream, g);
+    //: Launch the kernel symbol itself: a function-pointer launch (constexpr
+    //: `auto kernel = &launch<...>`) skips host-side symbol registration and
+    //: fails at runtime with "Cannot find Symbol".  The parenthesized
+    //: template-id is one macro argument, so the launch macro's comma
+    //: splitting cannot touch the template parameter list.
+    hipLaunchKernelGGL((launch<BLOCK_M, BLOCK_N, BLOCK_K, WAVES, ColGroups>),
+                       grid, G::threads, 0, stream, g);
 }
 }  // namespace gemm
 
