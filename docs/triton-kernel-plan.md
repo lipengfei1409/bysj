@@ -166,27 +166,32 @@ P3 端到端：同帧跑 `DP_TRITON_INFER=0/1/2`，各配 rocprofv3 或 torch.pr
 5. ChannelLinear/FocusLinear 包装（依赖 4）。launch 变体和 F 次 launch。验收：对 einsum
    1e-5 内。
 
-### 6.2 多卡与通算融合
+### 6.2 LAMMPS + DeepMD 的多卡：通信、计算与融合
 
-单卡 80 CU 还没跑满（fp16 rocBLAS 294 TF，TileLang 52 TF），多卡的收益会先被单卡
-利用率吃掉，所以放在最后。
+多卡指的是 LAMMPS + DeepMD 的 MD 运行。LAMMPS 用 MPI 域分解，每个 rank 拿一个子域加
+一层 ghost 原子，在自己的卡上跑一份完整的 DPA4 推理。模型内部没有跨卡 collective。
 
-切分三档：
+每步的计算：LAMMPS 做积分和近邻列表。DeepMD pair style 在 host 侧组装坐标（local 加
+ghost）、类型和盒，调 C++ 接口在设备上跑 descriptor 和 fitting，回填能量和每个原子的
+力。`comm_reverse = numb_models * 3` 让 LAMMPS 把 ghost 上的力汇总回 owner。
 
-- 数据并行：零通信，先测 1、2、4 卡的吞吐线性度。适合批量推理。
-- 通道并行（TP）：linear 和 SO2 block GEMM 按 C 切，每层一次 all-reduce。DPA4 的矩阵
-  窄（K/N 在 64 到 384），all-reduce 延迟占比会高，单卡显存够时不做。
-- 边并行（EP）：按边切分，每层交换 halo 节点特征（点对点）。适合超大体系，边界特征量
-  随切分数增长。
+每步的通信：forward comm 在 pair 计算前把 ghost 坐标发给邻居 rank，同步等待；reverse
+comm 把 ghost 力传回累加；近邻列表重建时还有 border 和 exchange；thermo 偶尔有全局
+能量的 Allreduce。跨卡都是 MPI 点对点，没有模型分片。
 
-通算融合的做法：
+出发点：模型是局部的（cutoff 6 Å），每个 rank 只需要 local 加一层 ghost 就能独立算
+能量和力，所以多卡直接复用 LAMMPS 的域分解，deepmd 不实现跨 rank 归约；ghost 力的汇总
+交给 LAMMPS 现成的 reverse comm。代价是每步有两个同步点（等 ghost 坐标、等力回传），
+强扩展的利润取决于每 rank 原子数相对 ghost 层的比例。
 
-- 多 stream：RCCL collective 放独立 stream，host 不等，计算 stream 上的 Triton kernel
-  继续跑。
-- 切块流水：all-reduce 按 chunk 拆，和下一个 GEMM 的 K 循环交错，算完一块发一块。
-- 边并行的 halo 交换和 interior 计算重叠：先发边界特征，再算内部。
-- Triton 没有 collective 原语，融合只能落在 stream 和 chunk 层；kernel 内融合需要
-  CUDA 扩展（RCCL 加自定义 kernel）或 P2P 读写。
+融合切入点，按收益排：
 
-验收：rocprofv3 时间轴看 comm 和 compute 的重叠率；数据并行 2 卡 ≥1.8×、4 卡 ≥3.4×；
-TP 的 all-reduce 占比低于 20%。
+1. 设备缓冲直通和 GPU-aware MPI。现在坐标和力在 host 组装，每步两次全量拷贝；改成在
+   设备缓冲上收发是第一步。
+2. 非阻塞 ghost 交换。Isend/Irecv 先发出去，先算邻域全在本地的原子，再处理依赖 ghost
+   的部分。
+3. 力回传和下一步 forward 交换流水。主循环里两者相邻，可以放在独立流上重叠。
+4. 通信合并和增量。小体系每 rank 原子少时，减少 MPI 次数比重叠更划算。
+
+验收：rocprofv3 加 MPI 计时，看每步 comm 占比和重叠率；强扩展扫 1、2、4、8 卡，每 rank
+原子数取几档。
