@@ -196,6 +196,19 @@ SO(2) 卷积输入处刷新 ghost 行（`exchange_ghost_features`，落到
 - 反向的梯度交换让 `autograd.grad` 的力能跨 rank 累加，不用另写力的归约。
 - `comm_dict` 直接复用 LAMMPS 已有的 border 元数据，deepmd 不重建邻居表。
 
+通信特点：
+
+- 点对点，没有 collective（只有 thermo 的全局能量 Allreduce）。邻居图是域分解的 stencil，
+  不是全连接。
+- 同步点多且固定。每步有 forward comm、每个 block 一次特征交换、reverse comm、每个
+  block 一次梯度交换；n_blocks=3 时每步约 8 次同步。
+- 延迟主导。单次交换是 ghost 数乘特征行大小（Air 配置每行 16×64×4 B = 4 KB），消息小、
+  次数多；每 rank 计算在亚毫秒到毫秒级，几次同步的延迟和它同阶。
+- 消息随切分和边界变化。切得越细，邻居 rank 越多、单条消息越小，ghost 占比按表面体积
+  比上升；原子迁移和近邻表重建时交换量波动。
+- host 和 device 两条路径。坐标和力在 host 组装，ghost 行在设备上交换。
+- 交换不做变换。全局帧系数按行拷贝，数值精确。
+
 融合切入点，按收益排：
 
 1. 非阻塞的 block 内交换。卷积的目标原子里，邻域全在本地的那部分不依赖 ghost 行，可以
