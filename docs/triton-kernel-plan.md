@@ -168,30 +168,42 @@ P3 端到端：同帧跑 `DP_TRITON_INFER=0/1/2`，各配 rocprofv3 或 torch.pr
 
 ### 6.2 LAMMPS + DeepMD 的多卡：通信、计算与融合
 
-多卡指的是 LAMMPS + DeepMD 的 MD 运行。LAMMPS 用 MPI 域分解，每个 rank 拿一个子域加
-一层 ghost 原子，在自己的卡上跑一份完整的 DPA4 推理。模型内部没有跨卡 collective。
+多卡是 LAMMPS 的 MPI 域分解，每个 rank 拿一个子域加 ghost 原子，跑一份完整的 DPA4
+推理。DPA4 的 descriptor 是消息传递的，SO(2) 卷积要读源原子的特征，所以除了 ghost
+坐标和力，模型内部还要交换 ghost 特征。模型里没有 collective，只有点对点。
 
-每步的计算：LAMMPS 做积分和近邻列表。DeepMD pair style 在 host 侧组装坐标（local 加
-ghost）、类型和盒，调 C++ 接口在设备上跑 descriptor 和 fitting，回填能量和每个原子的
-力。`comm_reverse = numb_models * 3` 让 LAMMPS 把 ghost 上的力汇总回 owner。
+每步的计算：LAMMPS 做积分和近邻列表。pair style 在 host 侧组装 local 加 ghost 的坐标、
+类型，并把 LAMMPS 的 border 元数据做成 `comm_dict`（`send_list`、`send_proc`、
+`recv_proc`、`communicator`、`nlocal`、`nghost`）。模型在每个 interaction block 的
+SO(2) 卷积输入处刷新 ghost 行（`exchange_ghost_features`，落到
+`torch.ops.deepmd_export.border_op`），最后算能量和所有原子的力。
+`comm_reverse = numb_models * 3` 让 LAMMPS 把 ghost 力汇总回 owner。
 
-每步的通信：forward comm 在 pair 计算前把 ghost 坐标发给邻居 rank，同步等待；reverse
-comm 把 ghost 力传回累加；近邻列表重建时还有 border 和 exchange；thermo 偶尔有全局
-能量的 Allreduce。跨卡都是 MPI 点对点，没有模型分片。
+每步的通信：
+- LAMMPS host 侧：forward comm 发 ghost 坐标，同步等待；reverse comm 汇总 ghost 力；
+  近邻表重建时 border 和 exchange；thermo 偶尔一次全局能量 Allreduce。
+- 模型侧：每个 interaction block 一次 ghost 特征 border 交换，反向一次对应的梯度交换。
+  n_blocks=3 时每步前向 3 次、反向 3 次点对点交换。
+- 单 rank 时 ghost 特征通过 LAMMPS atom map 从本地 owner 行 gather，没有 MPI；多 rank
+  要用带 comm 的 artifact（with-comm build），否则多 rank 会显式报错，不会静默跳过
+  ghost 交换。
 
-出发点：模型是局部的（cutoff 6 Å），每个 rank 只需要 local 加一层 ghost 就能独立算
-能量和力，所以多卡直接复用 LAMMPS 的域分解，deepmd 不实现跨 rank 归约；ghost 力的汇总
-交给 LAMMPS 现成的 reverse comm。代价是每步有两个同步点（等 ghost 坐标、等力回传），
-强扩展的利润取决于每 rank 原子数相对 ghost 层的比例。
+出发点：
+- 节点特征是全局坐标系下的 SO(3) 系数，ghost 和 owner 的表示相同，按行拷贝就是精确的，
+  不需要旋转对齐。
+- 交换放在 SO(2) 卷积输入，也就是 descriptor 里唯一的跨节点操作，消息读取处 ghost 行
+  一定正确，交换次数压到每 block 一次；attention/residual 的历史可以在本地重建。
+- 反向的梯度交换让 `autograd.grad` 的力能跨 rank 累加，不用另写力的归约。
+- `comm_dict` 直接复用 LAMMPS 已有的 border 元数据，deepmd 不重建邻居表。
 
 融合切入点，按收益排：
 
-1. 设备缓冲直通和 GPU-aware MPI。现在坐标和力在 host 组装，每步两次全量拷贝；改成在
-   设备缓冲上收发是第一步。
-2. 非阻塞 ghost 交换。Isend/Irecv 先发出去，先算邻域全在本地的原子，再处理依赖 ghost
-   的部分。
-3. 力回传和下一步 forward 交换流水。主循环里两者相邻，可以放在独立流上重叠。
-4. 通信合并和增量。小体系每 rank 原子少时，减少 MPI 次数比重叠更划算。
+1. 非阻塞的 block 内交换。卷积的目标原子里，邻域全在本地的那部分不依赖 ghost 行，可以
+   先算，等 ghost 行到达再算边界原子。
+2. 反向梯度交换与力回填、反传的局部部分重叠，摊薄交换延迟。
+3. 设备缓冲直通和 GPU-aware MPI。ghost 行交换现在要先 `contiguous`；坐标和力仍在 host
+   组装。
+4. 消息合并。单 rank 的 map gather 和多 rank 的 `send_list` 各自合并，减少点对点消息数。
 
 验收：rocprofv3 加 MPI 计时，看每步 comm 占比和重叠率；强扩展扫 1、2、4、8 卡，每 rank
 原子数取几档。
