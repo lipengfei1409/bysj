@@ -373,7 +373,11 @@ scratch_(load|store) 指令（旧子串匹配把每核 metadata 里的 ScratchSi
 了 4 条/核的假溢出，与 hipprof 的 scratch=0 矛盾）；统计改逐行取操作码全名
 匹配，成对 LDS 访问（ds_read2_b32、ds_write2_b64 及 st64 变体）单列成
 rd2/wr2 桶，不再混进单个 b32 的宽度计数——回归钉在
-tests/python/test_gemm_isa_stats.py。
+tests/python/test_gemm_isa_stats.py。2026-12-03 工具泛化：`--source` 从两个
+固定枚举改为「shorthand 或任意 HIP 源文件路径」，kernel 识别改结构判据——
+.s 里入口以 `s_endpgm` 收尾、普通设备函数以 `s_setpc_b64` 返回，任何程序
+无需再维护符号名单（`dense_kernel` 那次名单过期教训的根治）；`--kernel REGEX`
+可选过滤；unbundler 的产物搜索按源文件相对路径推导。
 
 ## 7. 复现
 

@@ -7,6 +7,7 @@ because the b32 substring matched them as single reads.  A future edit
 to the bucket table or the parser cannot quietly bring either back.
 """
 
+
 from __future__ import annotations
 
 import importlib.util
@@ -80,6 +81,49 @@ class GemmIsaStatsTests(unittest.TestCase):
         ])
         self.assertEqual(self.tool.stats(spilled)["scratch"], 2)
         self.assertEqual(self.tool.stats(spilled)["instructions"], 2)
+
+
+_MULTI = """
+	.globl	kernel_a
+kernel_a:
+        v_mma_f32_16x16x8_f32 v[0:3], v[4:5], v[6:7], v[0:3]
+        s_endpgm
+	.globl	helper_b
+helper_b:
+        v_add_f32 v0, v1, v2
+        s_setpc_b64 s[30:31]
+"""
+
+
+class GemmIsaKernelDetectionTests(unittest.TestCase):
+    """The tool is source-agnostic now: kernels are told apart from plain
+    device functions structurally (s_endpgm vs a return), never by a
+    hand-maintained symbol list."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tool = _tool()
+
+    def test_kernel_detection_is_structural(self):
+        symbols = self.tool.asm_symbols(_MULTI)
+        self.assertEqual(symbols, ["helper_b", "kernel_a"])
+        spans = dict(self.tool.asm_symbol_spans(_MULTI, symbols))
+        kernels = [s for s in symbols if self.tool.is_kernel_region(spans[s])]
+        self.assertEqual(kernels, ["kernel_a"])
+
+    def test_is_kernel_region_needs_endpgm(self):
+        self.assertTrue(self.tool.is_kernel_region("s_endpgm"))
+        self.assertTrue(self.tool.is_kernel_region("\ts_endpgm\n"))
+        self.assertFalse(self.tool.is_kernel_region("\ts_setpc_b64 s[30:31]\n"))
+        self.assertFalse(self.tool.is_kernel_region("v_mad_f32 v0, v1, v2, v0"))
+
+    def test_source_resolution_takes_any_file(self):
+        self.assertTrue(self.tool.resolve_source("gemm").endswith("gemm.cpp"))
+        self.assertTrue(self.tool.resolve_source("grid_pair")
+                        .endswith("grid_pair.cpp"))
+        self.assertEqual(self.tool.resolve_source(str(Path(__file__).absolute())),
+                         str(Path(__file__).absolute()))
+        self.assertIsNone(self.tool.resolve_source("no/such/file.cpp"))
 
 
 if __name__ == "__main__":

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Disassemble the gfx928 ISA of our gemm / grid_pair kernels, statically.
+"""Disassemble the gfx928 ISA of any HIP kernel source, statically.
 
 Answers the inner-loop questions without a profiler: how many mfma the
 compiler emitted, how many synchronous LDS reads (ds_read) each burst
@@ -30,6 +30,8 @@ Stages:
 Usage:
   python3 tools/gemm_isa.py                       # gemm.cpp, stats table
   python3 tools/gemm_isa.py --source grid_pair
+  python3 tools/gemm_isa.py --source kernels/other/other.cpp   # any HIP source
+  python3 tools/gemm_isa.py --source /abs/path/prog.cpp --kernel 'regex'
   python3 tools/gemm_isa.py --dump /tmp/gemm.isa  # full disassembly to a file
 """
 
@@ -59,10 +61,19 @@ _TOOL_DIRS = [
     "/opt/rocm/llvm/bin",
 ]
 
-# The dense kernel is the templated gemm::launch<...>; its .s label and nm
-# symbol are the mangled _ZN4gemm6launchI...E.  grid_pair's kernel keeps a
-# plain name.
-_KERNEL_RE = re.compile(r"_ZN4gemm6launchI|grid_pair_kernel")
+# A kernel is identified structurally, not by name: in amdgcn .s text an
+# entry point ends with s_endpgm, while a plain device function returns
+# with s_setpc_b64.  No per-project symbol list can go stale this way.
+def is_kernel_region(region: str) -> bool:
+    return re.search(r"^\s*s_endpgm\b", region, re.M) is not None
+
+
+def resolve_source(value: str) -> str | None:
+    """A --source value is either one of the shorthands above or the path of
+    any readable HIP source file."""
+    if value in SOURCES:
+        return SOURCES[value]
+    return value if os.path.isfile(value) else None
 
 # (key, display label, full mnemonic pattern).  These count static
 # instructions, not executed traffic.  Paired LDS accesses have their own
@@ -241,9 +252,11 @@ def build_device_asm(source: str, out_asm: str, toolchain: dict[str, str],
 
 
 def asm_symbols(text: str) -> list[str]:
-    """Kernel symbols out of a .s text: the .globl declarations."""
+    """Function symbols out of a .s text: the .globl declarations.  This
+    includes device helpers that survived inlining; is_kernel_region
+    filters them afterwards."""
     names = re.findall(r"(?:\.globl|\.global|\.weak)\s+([_a-zA-Z][\w.]*)", text)
-    return sorted({name for name in names if _KERNEL_RE.search(name)})
+    return sorted(set(names))
 
 
 def asm_symbol_spans(text: str, symbols: list[str]) -> list[tuple[str, str]]:
@@ -284,9 +297,17 @@ def unbundle_artifact(toolchain: dict[str, str], workdir: str,
     if not bundler:
         return None
     if artifacts is None:
-        artifacts = sorted(glob.glob(os.path.join(_ROOT, "build", "temp*",
-                                                  "kernels", "gemm", "*.o")))
-        artifacts += sorted(glob.glob(os.path.join(_ROOT, "kernels", "gemm", "*.o")))
+        folder = os.path.dirname(source) if source else ""
+        patterns = [os.path.join(folder, "*.o")] if folder else []
+        try:
+            rel = os.path.relpath(folder, _ROOT)
+        except ValueError:
+            rel = ""
+        if rel and not rel.startswith(".."):
+            patterns.insert(0, os.path.join(_ROOT, "build", "temp*", rel, "*.o"))
+        artifacts = []
+        for pattern in patterns:
+            artifacts += sorted(glob.glob(pattern))
     print(f"  unbundler trying {len(artifacts)} artifact(s): "
           f"{', '.join(os.path.basename(a) for a in artifacts) or 'none found'}",
           flush=True)
@@ -320,7 +341,7 @@ def kernel_symbols(obj: str, nm: str | None) -> list[str]:
         # objdump -t fallback
         result = subprocess.run([sys.executable, "-c", "pass"], capture_output=True, text=True)
         names = []
-    return sorted({name for name in names if _KERNEL_RE.search(name)})
+    return sorted(set(names))
 
 
 def slice_disassembly(text: str, symbol: str) -> str:
@@ -361,13 +382,21 @@ def stats(region: str) -> dict[str, int]:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--source", default="gemm", choices=sorted(SOURCES),
-                        help="which kernel source to disassemble")
+    parser.add_argument("--source", default="gemm",
+                        help="kernel shorthand (%s) or the path of any HIP "
+                             "source file" % ", ".join(sorted(SOURCES)))
+    parser.add_argument("--kernel", default=None, metavar="REGEX",
+                        help="only analyze kernel symbols matching this regex "
+                             "(default: every kernel)")
     parser.add_argument("--dump", metavar="PATH",
                         help="write the full per-kernel disassembly to a file")
     args = parser.parse_args(argv)
 
-    source = SOURCES[args.source]
+    source = resolve_source(args.source)
+    if source is None:
+        print(f"unknown --source {args.source!r}: not one of "
+              f"{', '.join(sorted(SOURCES))} and not a readable file")
+        return 2
     arch = target_arch()
     toolchain = {
         "hipcc": find_tool(["hipcc"]),
@@ -402,7 +431,7 @@ def main(argv: list[str] | None = None) -> int:
             if symbols:
                 from_asm = True
                 print(f"device assembly via {os.path.basename(asm_compiler)}: "
-                      f"{len(symbols)} kernel label(s)")
+                      f"{len(symbols)} symbol label(s)")
 
         if not symbols:
             # Route 2: object route -- unbundle a built artifact or compile
@@ -429,23 +458,35 @@ def main(argv: list[str] | None = None) -> int:
                                     capture_output=True, text=True)
             text = result.stdout
             symbols = kernel_symbols(dev_obj, toolchain["nm"]) or \
-                sorted(set(re.findall(r"<(\S*(?:_ZN4gemm6launchI|grid_pair_kernel)\S*)>:", text)))
+                sorted(set(re.findall(r"<([_a-zA-Z][\w.]*)>:", text)))
 
         if not symbols:
-            print("no kernel symbols found on any route")
+            print("no symbols found on any route")
             return 2
 
-        dump_handle = open(args.dump, "w") if args.dump else None
-        print(f"\n{args.source}: {len(symbols)} kernel(s)")
-        header = f"  {'kernel':40s} {'insns':>7s} " + \
-            " ".join(f"{label:>12s}" for _key, label, _pattern in _BUCKETS)
-        print(header)
         if from_asm:
             regions = dict(asm_symbol_spans(text, symbols))
         else:
             regions = {symbol: slice_disassembly(text, symbol)
                        for symbol in symbols}
-        for symbol in symbols:
+        # Structural kernel filter first (s_endpgm), then the optional
+        # --kernel regex.  Name lists went stale once already.
+        selected = [symbol for symbol in symbols
+                    if is_kernel_region(regions.get(symbol, ""))]
+        if args.kernel:
+            pattern = re.compile(args.kernel)
+            selected = [symbol for symbol in selected if pattern.search(symbol)]
+        if not selected:
+            print("no kernel entry points found "
+                  "(no symbol region ends with s_endpgm)")
+            return 2
+
+        dump_handle = open(args.dump, "w") if args.dump else None
+        print(f"\n{args.source}: {len(selected)} kernel(s)")
+        header = f"  {'kernel':40s} {'insns':>7s} " + \
+            " ".join(f"{label:>12s}" for _key, label, _pattern in _BUCKETS)
+        print(header)
+        for symbol in selected:
             region = regions.get(symbol, "")
             if not region:
                 continue
@@ -463,7 +504,7 @@ def main(argv: list[str] | None = None) -> int:
         #: Spills are real scratch_(load|store) instructions; the region text
         #: also carries ScratchSize metadata that substring matching misread
         #: as a spill in every kernel (the 4-per-kernel false alarm).
-        spilled = [symbol for symbol in symbols
+        spilled = [symbol for symbol in selected
                    if stats(regions.get(symbol, ""))["scratch"] > 0]
         if spilled:
             print(f"\nSCRATCH (register spill) in: {', '.join(spilled)}")
