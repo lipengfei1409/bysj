@@ -356,7 +356,7 @@ constexpr Launcher kLaunchers[gemm::kTileCount] = {
 };
 #undef GEMM_SLOT
 
-Tensor gemm(Tensor a, Tensor b, Tensor c, Tensor d,
+Tensor gemm_forward(Tensor a, Tensor b, Tensor c, Tensor d,
             int64_t block_m = -1, int64_t block_n = -1, int64_t block_k = -1) {
     f32(a);
     f32(b);
@@ -448,7 +448,7 @@ Tensor gemm(Tensor a, Tensor b, Tensor c, Tensor d,
                 "the direct store needs m and n to be multiples of the tile "
                 "(block=", t.block_m, "x", t.block_n,
                 ") and a 4-float aligned d stride; got m=", m, ", n=", n);
-    gemm::kLaunchers[which](g, stream);
+    ::kLaunchers[which](g, stream);
     launch_check();
     return d;
 }
@@ -457,7 +457,7 @@ namespace py = pybind11;
 
 // The Python binding for this kernel; see the module in include/bindings.h.
 void gemm_bind(pybind11::module& m) {
-  m.def("gemm", &gemm, py::arg("a"), py::arg("b"), py::arg("c"), py::arg("d"),
+  m.def("gemm", &gemm_forward, py::arg("a"), py::arg("b"), py::arg("c"), py::arg("d"),
         py::arg("block_m") = -1, py::arg("block_n") = -1, py::arg("block_k") = -1);
 }
 #endif  // __HIP_DEVICE_COMPILE__

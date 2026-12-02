@@ -84,6 +84,7 @@ def _check_batched(batch: int, m: int, n: int, k: int, seed: int = 0,
     a = torch.randn(batch, m, k, device="cuda")
     b = torch.randn(batch, k, n, device="cuda")
     c = torch.zeros(batch, m, n, device="cuda")
+    d = torch.empty_like(c)
     d = _extension("gemm").gemm(a, b, c, d)
     torch.cuda.synchronize()
     expected = torch.baddbmm(c, a, b)

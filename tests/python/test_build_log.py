@@ -255,6 +255,14 @@ class BuildLogTests(unittest.TestCase):
         self.assertNotIn("DENSE_KNOBS", source)
         self.assertNotIn("DPA4_DENSE_", source)
 
+    def test_dense_binding_uses_a_distinct_host_entry(self) -> None:
+        dense = (ROOT / "kernels" / "gemm" / "gemm.cpp").read_text()
+        self.assertIn("Tensor gemm_forward(", dense)
+        self.assertIn('m.def("gemm", &gemm_forward,', dense)
+        self.assertIn("::kLaunchers[which](g, stream);", dense)
+        self.assertNotIn("gemm::kLaunchers", dense)
+        self.assertNotRegex(dense, r"\bTensor\s+gemm\s*\(")
+
     def test_the_runner_can_add_the_device_suites(self) -> None:
         # One command for "everything that can run here": the device suites skip
         # themselves on a host, so the flag is safe either way.
