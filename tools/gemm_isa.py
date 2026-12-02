@@ -64,26 +64,35 @@ _TOOL_DIRS = [
 # plain name.
 _KERNEL_RE = re.compile(r"_ZN4gemm6launchI|grid_pair_kernel")
 
-# instruction buckets by mnemonic substring, in report order.  The width
-# rows (rd/wr b128/b64/b32) are substrings of the totals, reported on
-# purpose: the total is the traffic, the widths are the access quality.
+# (key, display label, full mnemonic pattern).  These count static
+# instructions, not executed traffic.  Paired LDS accesses have their own
+# columns: ds_read2_b32 is not a single ds_read_b32, and st64 is a stride
+# variant rather than a different element width.
 _BUCKETS = [
-    ("mfma", "mfma"),
-    ("v_mma", "v mma"),
-    ("ds_read", "lds read"),
-    ("ds_read_b128", "rd b128"),
-    ("ds_read_b64", "rd b64"),
-    ("ds_read_b32", "rd b32"),
-    ("ds_write", "lds write"),
-    ("ds_write_b128", "wr b128"),
-    ("ds_write_b64", "wr b64"),
-    ("ds_write_b32", "wr b32"),
-    ("global_load", "global ld"),
-    ("global_load_dwordx4", "gl x4"),
-    ("buffer_load", "buffer load"),
-    ("s_barrier", "barrier"),
-    ("scratch", "scratch (spill!)"),
+    ("mfma", "mfma", r"v_mfma\w*"),
+    ("v_mma", "v mma", r"v_mma\w*"),
+    ("ds_read", "lds read", r"ds_read\w*"),
+    ("ds_read_b128", "rd b128", r"ds_read_b128"),
+    ("ds_read_b64", "rd b64", r"ds_read_b64"),
+    ("ds_read_b32", "rd b32", r"ds_read_b32"),
+    ("ds_read2_b32", "rd2 b32", r"ds_read2(?:st64)?_b32"),
+    ("ds_read2_b64", "rd2 b64", r"ds_read2(?:st64)?_b64"),
+    ("ds_write", "lds write", r"ds_write\w*"),
+    ("ds_write_b128", "wr b128", r"ds_write_b128"),
+    ("ds_write_b64", "wr b64", r"ds_write_b64"),
+    ("ds_write_b32", "wr b32", r"ds_write_b32"),
+    ("ds_write2_b32", "wr2 b32", r"ds_write2(?:st64)?_b32"),
+    ("ds_write2_b64", "wr2 b64", r"ds_write2(?:st64)?_b64"),
+    ("global_load", "global ld", r"global_load\w*"),
+    ("global_load_dwordx4", "gl x4", r"global_load_(?:dwordx4|b128)"),
+    ("buffer_load", "buffer load", r"buffer_load\w*"),
+    ("s_barrier", "barrier", r"s_barrier"),
+    ("scratch", "scratch ops", r"scratch_(?:load|store)\w*"),
 ]
+
+_OPCODE_RE = re.compile(
+    r"((?:s|v|ds|global|flat|buffer|tbuffer|scratch|image)_[a-z0-9_]+|exp)"
+    r"(?=\s|$)")
 
 
 def find_tool(names: list[str]) -> str | None:
@@ -324,14 +333,30 @@ def slice_disassembly(text: str, symbol: str) -> str:
 
 
 def stats(region: str) -> dict[str, int]:
-    lower = region.lower()
-    # keyed by TOKEN: the table row indexes numbers[token]; labels are
-    # display-only (the header).  Keying by label instead made every
-    # successful route crash on the first row -- a latent bug that only
-    # fired once a route finally produced a region.
-    out = {token: lower.count(token) for token, _ in _BUCKETS}
-    out["instructions"] = len(re.findall(r"^\s+[a-z][a-z0-9_.]*\s", region, re.M))
-    return out
+    """Opcode-level counts over one kernel's asm text.
+
+    The old substring counts over the whole region matched the word
+    "scratch" inside metadata (the 4-per-kernel ScratchSize lines) and
+    could not tell ds_read2 pairs from single b32 reads.  Now every line
+    is stripped of its comment, skipped unless it starts with a real
+    opcode, and bucketed by full-mnemonic match -- a count in the total
+    AND its width bucket, the way the table is meant to be read.  Keys
+    are bucket keys; labels are display-only."""
+    counts = {key: 0 for key, _label, _pattern in _BUCKETS}
+    counts["instructions"] = 0
+    for raw in region.splitlines():
+        line = raw.split(";", 1)[0].strip()
+        if not line or line.startswith(".") or line.endswith(":"):
+            continue
+        match = _OPCODE_RE.match(line)
+        if not match:
+            continue
+        opcode = match.group(1)
+        counts["instructions"] += 1
+        for key, _label, pattern in _BUCKETS:
+            if re.fullmatch(pattern, opcode):
+                counts[key] += 1
+    return counts
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -413,7 +438,7 @@ def main(argv: list[str] | None = None) -> int:
         dump_handle = open(args.dump, "w") if args.dump else None
         print(f"\n{args.source}: {len(symbols)} kernel(s)")
         header = f"  {'kernel':40s} {'insns':>7s} " + \
-            " ".join(f"{label:>12s}" for _, label in _BUCKETS)
+            " ".join(f"{label:>12s}" for _key, label, _pattern in _BUCKETS)
         print(header)
         if from_asm:
             regions = dict(asm_symbol_spans(text, symbols))
@@ -427,15 +452,19 @@ def main(argv: list[str] | None = None) -> int:
             numbers = stats(region)
             short = symbol.replace("_ZN4gemm", "").replace("_ZN9grid_pair", "")[:40]
             print(f"  {short:40s} {numbers['instructions']:7d} "
-                  + " ".join(f"{numbers[token]:12d}" for token, _ in _BUCKETS))
+                  + " ".join(f"{numbers[token]:12d}"
+                             for token, _label, _pattern in _BUCKETS))
             if dump_handle:
                 dump_handle.write(f"=== {symbol} ===\n{region}\n\n")
         if dump_handle:
             dump_handle.close()
             print(f"\nfull disassembly: {args.dump}")
 
+        #: Spills are real scratch_(load|store) instructions; the region text
+        #: also carries ScratchSize metadata that substring matching misread
+        #: as a spill in every kernel (the 4-per-kernel false alarm).
         spilled = [symbol for symbol in symbols
-                   if "scratch" in regions.get(symbol, "").lower()]
+                   if stats(regions.get(symbol, ""))["scratch"] > 0]
         if spilled:
             print(f"\nSCRATCH (register spill) in: {', '.join(spilled)}")
         else:

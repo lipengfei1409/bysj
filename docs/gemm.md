@@ -368,7 +368,12 @@ host-only 头（torch 全家 + cusparse.h 依赖）挡在 `__HIP_DEVICE_COMPILE_
 device-only 编译不再需要 torch 头树；其三，统计表加宽度列——ds_read / ds_write
 的 b128/b64/b32 分桶与 global x4，正是 A 装载质量要看的数字。顺带修了编译
 全失败时 `basename(None)` 的崩溃。unbundle 出的产物比源码旧时会警告（分析
-的是旧代码）。
+的是旧代码）。2026-12-02 再修两处计数器误读：`scratch` 改为只数真实
+scratch_(load|store) 指令（旧子串匹配把每核 metadata 里的 ScratchSize 行当成
+了 4 条/核的假溢出，与 hipprof 的 scratch=0 矛盾）；统计改逐行取操作码全名
+匹配，成对 LDS 访问（ds_read2_b32、ds_write2_b64 及 st64 变体）单列成
+rd2/wr2 桶，不再混进单个 b32 的宽度计数——回归钉在
+tests/python/test_gemm_isa_stats.py。
 
 ## 7. 复现
 
