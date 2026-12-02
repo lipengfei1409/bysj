@@ -159,68 +159,54 @@ struct Tile {
 //: read by every wave (reuse = the wave count), so B is the part of SMEM that
 //: earns its keep and A is pure loader constraint (section 9.3).
 
-//: Read a k-block into registers (`store == false`) or write it into the padded stage
-//: (`store == true`), as float4.
-//:
-//: The two directions are inverses, so they share one float4 -> (row, col) walk over A
-//: and B.  The only scalar work left is an edge float4 that does not fit the tensor or
-//: the 16 B row alignment, which falls back element-wise.
-template <class G>
-__device__ __forceinline__ void stage_block(bool store, const GemmParams& g, int m0,
-                                            int n0, int k0, float* a_stage,
-                                            float* b_stage,
-                                            float4 (&regs_a)[G::regs4_a],
-                                            float4 (&regs_b)[G::regs4_b],
-                                            bool a_aligned, bool b_aligned) {
-    auto walk = [&](int rows, int width, int stride, float* dst, const float* src,
-                    int src_stride, int first_row, int first_col,
-                    int row_limit, int col_limit, bool aligned, auto& regs) {
-        constexpr int kVec = 4;
-        const int cols4 = width / kVec;       // float4 per row
-        const int slots4 = rows * cols4;      // total float4
-        const int stride4 = stride / kVec;    // padded stride in float4
+// load: this thread's share of one slab.  The float4 slots are partitioned
+// block-strided (slot = threadIdx.x + chunk * threads), so every float4 has
+// exactly one owner and nothing is loaded twice; each slot goes HBM -> regs
+// -> the padded LDS stage.  An edge float4 that does not fit the tensor or
+// the 16 B row alignment falls back element-wise and zero-fills.  The call
+// site loads A's (block_m, block_k) slab and B's (block_k, block_n) slab.
+template <class G, int Regs4>
+__device__ __forceinline__ void load(int rows, int width, int stride,
+                                      const float* src, int src_stride,
+                                      int first_row, int first_col,
+                                      int row_limit, int col_limit,
+                                      float* stage, float4 (&regs)[Regs4],
+                                      bool aligned) {
+    constexpr int kVec = 4;
+    const int cols4 = width / kVec;       // float4 per row
+    const int slots4 = rows * cols4;      // total float4
+    const int stride4 = stride / kVec;    // padded stride in float4
 #pragma unroll
-        for (int chunk = 0; chunk < (slots4 + G::threads - 1) / G::threads; ++chunk) {
-            const int slot = static_cast<int>(threadIdx.x) + chunk * G::threads;
-            if (slot >= slots4) break;
-            const int row = slot / cols4;
-            const int col4 = slot % cols4;
-            const int absolute_row = first_row + row;
-            const int absolute_col = first_col + col4 * kVec;
-            const bool row_ok = absolute_row < row_limit;
-            const bool col_ok = absolute_col + kVec <= col_limit;
-            if (store) {
-                if (stride % 4 == 0) {
-                    reinterpret_cast<float4*>(dst)[row * stride4 + col4] =
-                        regs[chunk];
-                } else {
-                    //: An odd-width stride (kAPad = 2) keeps only 8 B row
-                    //: alignment, so each staged float4 lands as two 8 B writes.
-                    float2* halves = reinterpret_cast<float2*>(
-                        dst + row * stride + col4 * kVec);
-                    halves[0] = make_float2(regs[chunk].x, regs[chunk].y);
-                    halves[1] = make_float2(regs[chunk].z, regs[chunk].w);
-                }
-            } else if (row_ok && col_ok && aligned) {
-                regs[chunk] = *reinterpret_cast<const float4*>(
-                    src + absolute_row * src_stride + absolute_col);
-            } else {
-                float f[kVec];
+    for (int chunk = 0; chunk < (slots4 + G::threads - 1) / G::threads; ++chunk) {
+        const int slot = static_cast<int>(threadIdx.x) + chunk * G::threads;
+        if (slot >= slots4) break;
+        const int row = slot / cols4;
+        const int col4 = slot % cols4;
+        const int absolute_row = first_row + row;
+        const int absolute_col = first_col + col4 * kVec;
+        const bool row_ok = absolute_row < row_limit;
+        const bool col_ok = absolute_col + kVec <= col_limit;
+        if (row_ok && col_ok && aligned) {
+            regs[chunk] = *reinterpret_cast<const float4*>(src + absolute_row * src_stride + absolute_col);
+        } else {
+            float f[kVec];
 #pragma unroll
-                for (int i = 0; i < kVec; ++i) {
-                    const int ac = absolute_col + i;
-                    f[i] = (row_ok && ac < col_limit)
-                               ? src[absolute_row * src_stride + ac]
-                               : 0.0f;
-                }
-                regs[chunk] = make_float4(f[0], f[1], f[2], f[3]);
+            for (int i = 0; i < kVec; ++i) {
+                const int ac = absolute_col + i;
+                f[i] = (row_ok && ac < col_limit) ? src[absolute_row * src_stride + ac] : 0.0f;
             }
+            regs[chunk] = make_float4(f[0], f[1], f[2], f[3]);
         }
-    };
-    walk(G::block_m, G::block_k, G::stride_a, a_stage, g.a, g.a_stride, m0, k0, g.m, g.k, a_aligned,
-         regs_a);
-    walk(G::block_k, G::block_n, G::stride_b, b_stage, g.b, g.b_stride, k0, n0, g.k, g.n, b_aligned,
-         regs_b);
+        if (stride % 4 == 0) {
+            reinterpret_cast<float4*>(stage)[row * stride4 + col4] = regs[chunk];
+        } else {
+            //: An odd-width stride (kAPad = 2) keeps only 8 B row alignment,
+            //: so the staged float4 lands as two 8 B writes.
+            float2* halves = reinterpret_cast<float2*>(stage + row * stride + col4 * kVec);
+            halves[0] = make_float2(regs[chunk].x, regs[chunk].y);
+            halves[1] = make_float2(regs[chunk].z, regs[chunk].w);
+        }
+    }
 }
 
 // All tile parameters are gemm's own template parameters; Tile derives the
@@ -265,31 +251,18 @@ __device__ __forceinline__ void gemm(const GemmParams& g) {
         for (int n = 0; n < G::groups; ++n) {
             const int index = m * G::groups + n;
             // the addend starts the accumulator: d = a*b + c.
-            ld_matrix(c_frag[index],
-                      g.c + (wave_row0 + m * 16) * g.c_stride +
-                          n0 + wave_col0 + n * 16,
+            ld_matrix(c_frag[index], g.c + (wave_row0 + m * 16) * g.c_stride + n0 + wave_col0 + n * 16,
                       static_cast<unsigned>(g.c_stride), native::mem_row_major);
             // load m, load n: this pair's k walk.
             for (int k0 = 0; k0 < k_total; k0 += G::block_k) {
-                stage_block<G>(false, g, m0, n0, k0, nullptr, nullptr,
-                               regs_a, regs_b, a_aligned, b_aligned);
-                stage_block<G>(true, g, m0, n0, k0,
-                               reinterpret_cast<float*>(stage_a_buffer),
-                               reinterpret_cast<float*>(stage_b_buffer),
-                               regs_a, regs_b, a_aligned, b_aligned);
+                load<G>(G::block_m, G::block_k, G::stride_a, g.a, g.a_stride, m0, k0, g.m, g.k, reinterpret_cast<float*>(stage_a_buffer), regs_a, a_aligned);
+                load<G>(G::block_k, G::block_n, G::stride_b, g.b, g.b_stride, k0, n0, g.k, g.n, reinterpret_cast<float*>(stage_b_buffer), regs_b, b_aligned);
                 __syncthreads();
                 // the k loop: the slab's k8 steps, computed innermost.
 #pragma unroll
                 for (int k = 0; k < G::steps; ++k) {
-                    ld_matrix(a_fragment,
-                              reinterpret_cast<float*>(stage_a_buffer) +
-                                  (rg * G::rows_per_wave + m * 16) * G::stride_a +
-                                  k * kKT,
-                              static_cast<unsigned>(G::stride_a));
-                    ld_matrix(b_fragment,
-                              reinterpret_cast<float*>(stage_b_buffer) +
-                                  k * kKT * G::stride_b + wave_col0 + n * 16,
-                              static_cast<unsigned>(G::stride_b));
+                    ld_matrix(a_fragment, reinterpret_cast<float*>(stage_a_buffer) + (rg * G::rows_per_wave + m * 16) * G::stride_a + k * kKT, static_cast<unsigned>(G::stride_a));
+                    ld_matrix(b_fragment, reinterpret_cast<float*>(stage_b_buffer) + k * kKT * G::stride_b + wave_col0 + n * 16, static_cast<unsigned>(G::stride_b));
                     mma(d_frag[index], a_fragment, b_fragment, c_frag[index]);
                     c_frag[index] = d_frag[index];
                 }
