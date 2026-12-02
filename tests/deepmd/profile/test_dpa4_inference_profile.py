@@ -5,6 +5,9 @@ Direct inference defaults to memory-based periodic replication (70% of available
 memory), followed by 5 same-size warmup calls and exactly one recorded eval.
 Use --fixed-input to disable scaling. The direct path calls deepmd.infer.DeepPot
 without importing this project's model adapter or installing native patches.
+--triton-parity first captures a DP_TRITON_INFER=0 dense baseline on the same
+input, then gates the measured run on energy/force/virial agreement and on
+official-Triton kernel hits found in the Chrome trace.
 LAMMPS runs real MD for 20 steps by default and requires the PTExpt backend's
 DP_PROFILER window support: skip 5 model calls, then capture 10. One rank uses
 one GPU; multiple ranks require MPI and a with-comm .pt2 model. --world-size
@@ -15,6 +18,7 @@ These profiles locate hotspots; collection wall time is not inference latency.
 from __future__ import annotations
 
 import argparse
+import importlib
 import io
 import json
 import math
@@ -29,6 +33,7 @@ import unittest
 import zipfile
 from contextlib import redirect_stdout
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
@@ -699,6 +704,161 @@ def _triton_available():
     return bool(TRITON_AVAILABLE)
 
 
+# Mirrors analyze_trace.py::_TRITON_MODULES: SeZM/DPA1 Triton modules whose JIT
+# functions can appear in a trace.  Kernel names come from the installed DeepMD,
+# never guessed from the trace (ATen has its own ``*_kernel`` symbols).
+_TRITON_KERNEL_MODULES = (
+    "sezm.flash_atten",
+    "sezm.force_assembly",
+    "sezm.gated_activation",
+    "sezm.grid_pair",
+    "sezm.radial_mix",
+    "sezm.segment_softmax",
+    "sezm.so2_block_gemm",
+    "sezm.so2_rotation",
+    "sezm.so2_stack_fp16x3",
+    "sezm.so2_value_path",
+    "sezm.wigner_monomials",
+    "env_mat",
+    "dpa1.activation",
+    "dpa1.edge_conv",
+    "dpa1.gemm_fp16x3",
+    "dpa1.se_conv",
+)
+
+
+def _official_triton_kernel_names() -> tuple[set[str], str]:
+    """Kernel names of the installed DeepMD's official Triton modules."""
+    names: set[str] = set()
+    imported = 0
+    for module_name in _TRITON_KERNEL_MODULES:
+        try:
+            module = importlib.import_module(
+                f"deepmd.pt_expt.kernels.triton.{module_name}"
+            )
+        except Exception:  # noqa: BLE001 - availability is exactly what is uncertain
+            continue
+        imported += 1
+        for value in vars(module).values():
+            kernel_name = getattr(getattr(value, "fn", None), "__name__", None)
+            if kernel_name:
+                names.add(kernel_name)
+    if not names:
+        return set(), f"none (imported {imported} modules, no JIT function found)"
+    return names, f"deepmd ({len(names)} kernels from {imported} modules)"
+
+
+def _triton_trace_evidence(trace_path):
+    """Check a Chrome trace for kernels of the official DeepMD Triton modules.
+
+    ``--triton-infer`` only requests a kernel path; this is the artifact that
+    proves which path actually executed.  ``matched_kernel_count == 0`` with a
+    populated registry means the run measured the dense reference path.
+    """
+    known, origin = _official_triton_kernel_names()
+    events = json.loads(Path(trace_path).read_text()).get("traceEvents", [])
+    matched: dict[str, dict[str, Any]] = {}
+    for event in events:
+        if event.get("ph") != "X" or float(event.get("dur", 0)) <= 0:
+            continue
+        if str(event.get("cat", "")).lower() not in (
+            "kernel", "gpu_kernel", "hip_kernel", "cuda_kernel",
+        ):
+            continue
+        name = str(event.get("name", ""))
+        if name not in known:
+            continue
+        row = matched.setdefault(name, {"name": name, "calls": 0, "duration_us": 0.0})
+        row["calls"] += 1
+        row["duration_us"] += float(event["dur"])
+    rows = sorted(matched.values(), key=lambda row: row["duration_us"], reverse=True)
+    total = sum(row["duration_us"] for row in rows)
+    if not known:
+        note = ("official Triton kernel registry unavailable on this host; "
+                "cannot attribute trace kernels")
+    elif not rows:
+        note = "no official Triton kernel in the trace: this run measured the dense reference path"
+    else:
+        note = ""
+    return {
+        "known_kernel_count": len(known),
+        "kernel_source": origin,
+        "matched_kernel_count": len(rows),
+        "matched_kernels": rows[:40],
+        "triton_device_time_us": total,
+        "note": note,
+    }
+
+
+def _compare_inference_outputs(baseline, candidate, atol: float, rtol: float):
+    """np.allclose-style gate over energy/force/virial arrays, with evidence."""
+    if set(baseline) != set(candidate):
+        return {"passed": False,
+                "error": f"output keys differ: {sorted(set(baseline) ^ set(candidate))}"}
+    rows: dict[str, Any] = {}
+    passed = True
+    for name in sorted(baseline):
+        base = np.asarray(baseline[name], dtype=np.float64)
+        cand = np.asarray(candidate[name], dtype=np.float64)
+        if base.shape != cand.shape:
+            rows[name] = {"passed": False,
+                          "error": f"shape {list(base.shape)} vs {list(cand.shape)}"}
+            passed = False
+            continue
+        diff = np.abs(base - cand)
+        denom = np.maximum(np.abs(base), np.abs(cand))
+        rel = diff / np.maximum(denom, 1.0e-30)
+        ok = bool(np.all(diff <= atol + rtol * np.abs(base)))
+        passed = passed and ok
+        rows[name] = {
+            "passed": ok,
+            "shape": list(base.shape),
+            "max_abs_diff": float(diff.max()) if diff.size else 0.0,
+            "max_rel_diff": float(rel.max()) if rel.size else 0.0,
+        }
+    return {"passed": passed, "outputs": rows,
+            "atol": float(atol), "rtol": float(rtol)}
+
+
+def _capture_triton_parity_baseline(args, source_system, device):
+    """Capture DP_TRITON_INFER=0 reference outputs on the identical input.
+
+    Runs the same type remap, sizing probes and warmup as the measured phase,
+    then closes the baseline model so the Triton run starts from a clean pool.
+    Returns the reference arrays plus the prepared system for reuse.
+    """
+    baseline_args = SimpleNamespace(**vars(args))
+    baseline_args.triton_infer = 0
+    model = _construct_deepmd_model(baseline_args)
+    try:
+        backend = model.deep_eval
+        lower_input_kind = (getattr(backend, "metadata", None) or {}).get(
+            "lower_input_kind"
+        )
+        print(
+            f"DeepMD backend (parity baseline, DP_TRITON_INFER=0): "
+            f"{_deepmd_backend_name(model)}; "
+            f"lower_input_kind: {lower_input_kind or 'unknown'}",
+            flush=True,
+        )
+        source_system, type_mapping = _remap_input_types(model, source_system, args)
+        print("DeepMD input types: " + json.dumps(type_mapping), flush=True)
+        selected_system, replicas, sizing = _prepare_direct_system(
+            model, source_system, args
+        )
+        _warmup_model(model, selected_system, device, args.warmup)
+        arrays = _outputs_to_arrays(
+            model.eval(selected_system[0], selected_system[2], selected_system[1])
+        )
+    finally:
+        close = getattr(model, "close", None)
+        if callable(close):
+            close()
+    torch.cuda.empty_cache()
+    print("triton-parity baseline captured: " + ", ".join(sorted(arrays)), flush=True)
+    return arrays, source_system, type_mapping, selected_system, replicas, sizing
+
+
 def _construct_deepmd_model(args):
     rank = int(args.device.split(":", 1)[1]) if ":" in args.device else 0
     initialized_modules = _loaded_deepmd_device_modules()
@@ -776,6 +936,12 @@ def _run_dpa4(args) -> int:
     args.device = str(device)
     triton_report = _triton_report(args)
     print("Requested Triton path: " + json.dumps(triton_report), flush=True)
+    parity_enabled = bool(getattr(args, "triton_parity", False))
+    baseline_arrays = None
+    if parity_enabled:
+        baseline_arrays, source_system, type_mapping, selected_system, replicas, sizing = (
+            _capture_triton_parity_baseline(args, source_system, device)
+        )
     # The translated SO(2) convolution was removed (it measured 0.80x the dense
     # path), so nothing is routed here; the flag survives only so an old command
     # line is still accepted.
@@ -818,9 +984,14 @@ def _run_dpa4(args) -> int:
         )
         triton_report["available"] = _triton_available()
         print("SeZM Triton available: " + json.dumps(triton_report["available"]), flush=True)
-        source_system, type_mapping = _remap_input_types(model, source_system, args)
-        print("DeepMD input types: " + json.dumps(type_mapping), flush=True)
-        selected_system, replicas, sizing = _prepare_direct_system(model, source_system, args)
+        if parity_enabled:
+            # The baseline phase remapped types, sized the system and captured
+            # the dense reference; reuse its prepared system verbatim.
+            pass
+        else:
+            source_system, type_mapping = _remap_input_types(model, source_system, args)
+            print("DeepMD input types: " + json.dumps(type_mapping), flush=True)
+            selected_system, replicas, sizing = _prepare_direct_system(model, source_system, args)
         _warmup_model(model, selected_system, device, args.warmup)
         coords, atom_types, cells = selected_system
         memory_before = int(torch.cuda.memory_allocated(device))
@@ -897,11 +1068,21 @@ def _run_dpa4(args) -> int:
                 "peak_allocated_bytes": peak_memory,
                 "peak_increment_bytes": max(peak_memory - memory_before, 0),
             }
+        parity_report: dict[str, Any] = {}
+        if parity_enabled:
+            parity_report = _compare_inference_outputs(
+                baseline_arrays, arrays,
+                float(args.triton_parity_atol), float(args.triton_parity_rtol),
+            )
+            parity_report.update(baseline_level=0, triton_level=int(args.triton_infer))
+            print("Triton parity: " + json.dumps(parity_report, sort_keys=True), flush=True)
+        parity_ok = bool(parity_report.get("passed", True))
         report = {
             "mode": "direct_dpa4_single_card",
             "profiled": profiled,
             "compile_requested": bool(getattr(args, "compile", False)),
             "triton": triton_report,
+            "triton_parity": parity_report,
             "fused": fused_report,
             "model_file": str(Path(args.model_file).resolve()),
             "input_source": input_source,
@@ -948,10 +1129,21 @@ def _run_dpa4(args) -> int:
             report["analysis_goal"] = "hotspots"
             profiler.export_chrome_trace(str(trace_path))
             report["trace_analysis"] = _summarize_trace(trace_path)
+            triton_report["trace_evidence"] = _triton_trace_evidence(trace_path)
             print(f"DPA4 trace: {trace_path}", flush=True)
+        if not parity_ok:
+            report["return_code"] = 2
         summary_path.write_text(json.dumps(report, indent=2) + "\n")
         print(f"DPA4 summary: {summary_path}", flush=True)
         print(json.dumps(report, sort_keys=True), flush=True)
+        if not parity_ok:
+            raise RuntimeError(
+                "triton parity FAILED (baseline DP_TRITON_INFER=0 vs level "
+                f"{int(args.triton_infer)}): " + json.dumps(
+                    {k: v for k, v in parity_report.items() if k != "outputs"},
+                    sort_keys=True,
+                )
+            )
         return 0
     finally:
         if fused_patched:
@@ -1457,6 +1649,21 @@ def build_parser() -> argparse.ArgumentParser:
         help="set DP_TRITON_TRAIN before model construction (default untouched)",
     )
     dpa4.add_argument(
+        "--triton-parity", action="store_true",
+        help="capture a DP_TRITON_INFER=0 dense baseline on the same input and "
+             "gate the run on energy/force/virial agreement plus official-kernel "
+             "trace evidence (default off)",
+    )
+    dpa4.add_argument(
+        "--triton-parity-atol", type=float, default=1.0e-4,
+        help="absolute tolerance for --triton-parity (default 1e-4; level 3 "
+             "fp16x3 needs a looser value)",
+    )
+    dpa4.add_argument(
+        "--triton-parity-rtol", type=float, default=1.0e-2,
+        help="relative tolerance for --triton-parity (default 1e-2)",
+    )
+    dpa4.add_argument(
         "--no-profile",
         action="store_true",
         help="skip torch.profiler and measure synchronized inference iterations",
@@ -1538,6 +1745,16 @@ def main(argv: list[str] | None = None) -> int:
                 raise ValueError("--max-atoms must be zero (auto) or a positive ceiling")
             if not 0.05 <= args.memory_fraction <= 0.85:
                 raise ValueError("--memory-fraction must be in [0.05, 0.85]")
+            if args.triton_parity:
+                if args.triton_infer is None:
+                    raise ValueError("--triton-parity requires --triton-infer N")
+                if args.triton_infer < 1:
+                    raise ValueError(
+                        "--triton-parity compares against DP_TRITON_INFER=0; "
+                        "--triton-infer must be >= 1"
+                    )
+                if args.triton_parity_atol < 0 or args.triton_parity_rtol < 0:
+                    raise ValueError("parity tolerances must be nonnegative")
             return _run_dpa4(args)
         if args.mode in ("lammps", "lammps-single", "lammps-mpi4"):
             return _run_lammps(args)

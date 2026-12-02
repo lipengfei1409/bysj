@@ -90,6 +90,26 @@ python3 tests/deepmd/profile/test_dpa4_inference_profile.py dpa4 \
 - `DP_TRITON_CONFIG_LOG=1` 让每次 launch 配置解析打印一行 `[dp-triton-config]`（含设备表名、来源与最终配置）。设备名没有内置表时会静默回落到保守默认，这一行是唯一能把"没调优"和"调优过"分开的证据。
 - LAMMPS 子命令不接受这两个开关：它们只影响直接推理路径。
 
+### 官方 kernel 的数值校验与 trace 证据（`--triton-parity`）
+
+`--triton-infer` 只是请求一条 kernel 路径，两件事它证明不了：结果和稠密参考一致、trace 里的 kernel 真的来自官方 DeepMD Triton 模块。`--triton-parity` 补上这两条硬证据：
+
+```bash
+python3 tests/deepmd/profile/test_dpa4_inference_profile.py dpa4 \
+  --model-file /models/air.pt --input-npz tests/deepmd/profile/water_spce_4500.npz \
+  --fixed-input --triton-infer 2 --triton-parity \
+  --device cuda:0 --expected-dcu-name '' --output-dir /root/private_data/lipengfei/test_result/triton2-parity
+```
+
+执行顺序：先用 `DP_TRITON_INFER=0` 构造同一模型，完成类型重映射、autosizing 与 warmup，跑一次基线并记录能量/力/virial，然后关闭基线模型、清空缓存；再按 `--triton-infer` 构造测量模型，复用同一个已备好的系统做 warmup 与计时。两条腿吃完全相同的输入，数值差异只来自 kernel 路径本身。
+
+summary 新增两块内容：
+
+- `triton_parity`：逐输出 `max_abs_diff` / `max_rel_diff` 与判定。容差 `atol` 默认 1e-4、`rtol` 默认 1e-2（`--triton-parity-atol/--triton-parity-rtol` 可改）；level 3 的 fp16x3 路径需要放宽，比如 `--triton-parity-atol 1e-3 --triton-parity-rtol 2e-2`。判定不等价于 `np.allclose` 的逐元素布尔：每个输出都给出最大偏差，方便定位问题在力还是 virial。
+- `triton.trace_evidence`（带 `--profile` 时）：从**已安装的 DeepMD** 的 sezm/dpa1/env_mat Triton 模块收集 JIT kernel 名（不从 trace 里猜，ATen 也有 `*_kernel` 符号），与 Chrome trace 的 device kernel 事件对表，给出命中 kernel 的调用次数与设备耗时。`matched_kernel_count == 0` 且注册表非空时，note 明确写"该次跑的是稠密参考路径"，调优结论作废。
+
+不一致时 summary 写 `return_code: 2` 并抛错退出；`run_profile_matrix.py` 据此把场景标为 FAILED，rerun 会重跑而不是跳过。矩阵脚本新增 D3/D4（Air + 官方 Triton + parity）两个场景，`--triton-level` 选级别（默认 2），`--skip-triton` 可去掉。
+
 ### 融合算子：`--fused` 与两次运行的对比
 
 下面两组推理运行及其对比结果写到 `/root/private_data/lipengfei/test_result` 下（运行产物，不入库）；

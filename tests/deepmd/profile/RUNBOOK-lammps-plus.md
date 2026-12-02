@@ -10,6 +10,8 @@
 | --- | --- | --- | --- | --- | --- |
 | D1 | Plus | 水 | 直推（单卡） | 3 000 原子 / 181 838 边 | 与已有 Air 直推 trace 完全同形 → 变体轴对照 |
 | D2 | Plus | bcc Fe | 直推（单卡） | 3 456 原子 / 221 184 边 | 体系轴基线；Fe 进 LAMMPS 前的有限性门 |
+| D3 | Air | 水 | 直推 + 官方 Triton + parity | 同 D1 | 官方 Triton kernel 的数值校验与 trace 命中证据（level 2） |
+| D4 | Air | bcc Fe | 直推 + 官方 Triton + parity | 同 D2 | 同上，金属体系；Fe 进 LAMMPS 前的 Triton 有限性门 |
 | L1 | Plus | 水 | LAMMPS 单卡 | 4 500×8 = 36 000 | 单卡 MD 语境热点 |
 | L2 | Plus | 水 | LAMMPS 4 rank | 36 000（9 000/rank） | 多卡收缩：E/4、launch 份额、with-comm 通信 |
 | L3 | Plus | bcc Fe | LAMMPS 单卡 | 3 456×8 = 27 648 | 金属体系热点 |
@@ -181,6 +183,33 @@ python3 tests/deepmd/profile/test_dpa4_inference_profile.py dpa4 \
 ```
 
 验收：各产出 `dpa4_inference_<ns>/dpa4_inference_trace.json` + `dpa4_inference_profile_summary.json`；summary 的 `backend` 字段记录实际后端（旧 trace 为 `pt`）；D2 后检查 summary 的 outputs：能量/力为有限值再进 §4/§5。直推失败（`libcuda` / vesin）**不阻塞** LAMMPS 场景——LAMMPS 走 `.pt2` 的 C++ 路径，不经过 Python 邻居搜索。
+
+## 3b. 官方 Triton 直推 + parity 门（D3、D4）
+
+`run_profile_matrix.py` 默认把这两个场景排在 D1/D2 之后（`--skip-triton` 可去掉，`--triton-level` 选级别，默认 2）。手动执行时在 D1/D2 的命令上加 `--triton-infer 2 --triton-parity`，模型换 Air：
+
+```bash
+# D3: Air + 水 3000（与旧 Air trace 同形，但走官方 Triton kernel）
+python3 tests/deepmd/profile/test_dpa4_inference_profile.py dpa4 \
+  --model-file "$MODEL_DIR/DPA4-Air-OMol25-100M-v20260820.pt" \
+  --input-npz "$WATER3000" --fixed-input --device cuda:0 \
+  --triton-infer 2 --triton-parity \
+  --output-dir "$OUT/D3-air-triton-water3000"
+
+# D4: Air + Fe 3456 —— parity 通过 + 能量/力有限才进 LAMMPS 的 Triton 语境
+python3 tests/deepmd/profile/test_dpa4_inference_profile.py dpa4 \
+  --model-file "$MODEL_DIR/DPA4-Air-OMol25-100M-v20260820.pt" \
+  --input-npz tests/deepmd/profile/fe_bcc.npz --fixed-input --device cuda:0 \
+  --triton-infer 2 --triton-parity \
+  --output-dir "$OUT/D4-air-triton-fe3456"
+```
+
+验收（在 D1/D2 的基础上加两条）：
+
+1. **数值门**：summary 的 `triton_parity.passed == true`。它先按 `DP_TRITON_INFER=0` 跑稠密基线，再按 level 2 重跑同一输入，逐输出对比能量/力/virial。判定失败时 summary 写 `return_code: 2`、进程退出非零，矩阵标 FAILED。gfx936 上 level 2 是 fp32 路径，容差 1e-4/1e-2 足够；若换 `--triton-level 3`（fp16x3），放宽到 `--triton-parity-atol 1e-3 --triton-parity-rtol 2e-2` 重新判定。
+2. **路径证据**：summary 的 `triton.trace_evidence.matched_kernel_count > 0`（命中的是已安装 DeepMD 的 sezm/dpa1/env_mat Triton kernel 名）。为 0 时说明该次跑的是稠密参考路径——此时 `triton_parity` 必然通过（两边是同一实现），但不能据此对 Triton 下任何性能结论。
+
+`--triton-parity` 的基线腿会多吃一次模型构造 + warmup + 推理的显存与时间，D3/D4 每个比 D1/D2 慢约一倍属正常。
 
 ## 4. LAMMPS 单卡（L1 水、L3 Fe）
 

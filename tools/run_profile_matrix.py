@@ -4,7 +4,8 @@
 Runs the whole profiling matrix on the DCU server, in runbook order:
 
     preflight -> freeze .pt2 (Plus / Air, with-comm verified) -> generate the
-    bcc Fe system + template -> D1/D2 direct inference -> L1..L4 LAMMPS
+    bcc Fe system + template -> D1/D2 Plus direct inference -> D3/D4 Air
+    official-Triton parity direct inference -> L1..L4 LAMMPS
     single-card / 4-rank (Plus) -> L5/L6 Air control -> per-trace analysis
     -> pack everything into one tar.gz.
 
@@ -98,6 +99,17 @@ def build_scenarios(cfg) -> list[Scenario]:
                                   model=cfg.plus_pt, npz=Path(cfg.water3000), device=0))
         scenarios.append(Scenario("D2-plus-fe3456", "dpa4",
                                   model=cfg.plus_pt, npz=FE_NPZ, device=0))
+    if not cfg.skip_triton:
+        # Official-Triton runs with the dense parity gate: each summary records
+        # triton_parity (energy/force/virial vs DP_TRITON_INFER=0) and
+        # triton.trace_evidence (official kernel hits in the trace).
+        parity = dict(triton_infer=cfg.triton_level, triton_parity=True)
+        scenarios.append(Scenario("D3-air-triton-water3000", "dpa4",
+                                  model=cfg.air_pt, npz=Path(cfg.water3000), device=0,
+                                  **parity))
+        scenarios.append(Scenario("D4-air-triton-fe3456", "dpa4",
+                                  model=cfg.air_pt, npz=FE_NPZ, device=0,
+                                  **parity))
     if not cfg.skip_lammps:
         common = dict(replicate=cfg.replicate, steps=cfg.steps,
                       skip=cfg.profile_skip, calls=cfg.profile_calls)
@@ -133,6 +145,8 @@ def scenario_argv(sc: Scenario, cfg, out_dir: Path) -> list[str]:
         argv += ["--model-file", str(sc.model), "--input-npz", str(sc.npz),
                   "--fixed-input", "--device", f"cuda:{sc.device}",
                   "--output-dir", str(out_dir)]
+        if getattr(sc, "triton_infer", None) is not None:
+            argv += ["--triton-infer", str(sc.triton_infer), "--triton-parity"]
         return argv
     argv += ["--model-file", str(sc.model), "--data-file", str(sc.data),
              "--lammps-input", str(sc.template), "--lammps-exe", cfg.lammps_exe,
@@ -231,6 +245,9 @@ def preflight(cfg) -> None:
             raise SystemExit(f"preflight: MPI launcher missing: {cfg.mpi_exe}")
     if not cfg.skip_direct:
         missing += [p for p in [cfg.plus_pt, Path(cfg.water3000)] if not Path(p).exists()]
+    if not cfg.skip_triton:
+        # D3 uses the water3000 NPZ, D4 the generated Fe system; both need Air.
+        missing += [p for p in [cfg.air_pt, Path(cfg.water3000)] if not Path(p).exists()]
     if not (cfg.skip_lammps or cfg.skip_air):
         missing += [p for p in [cfg.air_pt] if not Path(p).exists()]
     if missing:
@@ -387,7 +404,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--model-dir", default=DEFAULT_MODEL_DIR)
     p.add_argument("--out", default=DEFAULT_OUT, help="output root (manifest lives here)")
     p.add_argument("--water3000", default=DEFAULT_WATER3000,
-                   help="3000-atom water NPZ used by D1 (old Air trace input)")
+                   help="3000-atom water NPZ used by D1 and D3 (old Air trace input)")
     p.add_argument("--lammps-exe", default=DEFAULT_LMP_EXE)
     p.add_argument("--mpi-exe", default=DEFAULT_MPI_EXE)
     p.add_argument("--gpu-ids", default="0,1,2,3",
@@ -397,6 +414,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--profile-skip", dest="profile_skip", type=int, default=5)
     p.add_argument("--profile-calls", dest="profile_calls", type=int, default=10)
     p.add_argument("--skip-direct", action="store_true", help="drop D1/D2")
+    p.add_argument("--skip-triton", action="store_true", help="drop D3/D4 official-Triton parity runs")
+    p.add_argument("--triton-level", type=int, default=2, choices=(1, 2, 3),
+                   help="DP_TRITON_INFER level for D3/D4 (default 2)")
     p.add_argument("--skip-lammps", action="store_true", help="drop L1..L6")
     p.add_argument("--skip-air", action="store_true", help="drop L5/L6 control")
     p.add_argument("--no-analysis", dest="analysis", action="store_false")

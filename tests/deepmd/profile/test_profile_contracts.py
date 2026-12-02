@@ -1,5 +1,7 @@
 """Host-side regression tests for the three profiling scenarios."""
+import contextlib
 import importlib.util
+import io
 import json
 import tempfile
 import unittest
@@ -332,3 +334,87 @@ class ProfileContracts(unittest.TestCase):
             self.assertEqual(np.count_nonzero(remapped[1] == 3), 3000)
             self.assertEqual(np.count_nonzero(remapped[1] == 0), 6000)
             self.assertEqual(report["input_type_map"], ["O", "H"])
+
+    def test_triton_parity_switch_defaults_and_requirements(self):
+        args = cli.build_parser().parse_args([
+            "dpa4", "--model-file", "m.pt", "--input-npz", "s.npz",
+            "--output-dir", "out",
+        ])
+        self.assertFalse(args.triton_parity)
+        self.assertEqual(args.triton_parity_atol, 1.0e-4)
+        self.assertEqual(args.triton_parity_rtol, 1.0e-2)
+        args = cli.build_parser().parse_args([
+            "dpa4", "--model-file", "m.pt", "--input-npz", "s.npz",
+            "--output-dir", "out", "--triton-infer", "2", "--triton-parity",
+        ])
+        self.assertTrue(args.triton_parity)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "m.pt").touch()
+            np.savez(root / "s.npz", coords=np.zeros((1, 1, 3)),
+                     atom_types=np.zeros(1, dtype=np.int32))
+            err = io.StringIO()
+            with tempfile.TemporaryDirectory() as out:
+                with contextlib.redirect_stderr(err):
+                    rc = cli.main([
+                        "dpa4", "--model-file", str(root / "m.pt"),
+                        "--input-npz", str(root / "s.npz"),
+                        "--output-dir", out, "--triton-parity",
+                    ])
+            self.assertEqual(rc, 1)
+            self.assertIn("--triton-infer", err.getvalue())
+
+    def test_triton_parity_compare_reports_per_output_diffs(self):
+        baseline = {"energy": np.array([[1.0]]), "force": np.zeros((1, 2, 3))}
+        candidate = {"energy": np.array([[1.0 + 5.0e-5]]), "force": np.zeros((1, 2, 3))}
+        report = cli._compare_inference_outputs(baseline, candidate, 1.0e-4, 1.0e-2)
+        self.assertTrue(report["passed"])
+        self.assertAlmostEqual(report["outputs"]["energy"]["max_abs_diff"], 5.0e-5)
+        candidate = {"energy": baseline["energy"], "force": np.full((1, 2, 3), 1.0)}
+        report = cli._compare_inference_outputs(baseline, candidate, 1.0e-4, 1.0e-2)
+        self.assertFalse(report["passed"])
+        self.assertFalse(report["outputs"]["force"]["passed"])
+        self.assertGreater(report["outputs"]["force"]["max_rel_diff"], 0.5)
+        report = cli._compare_inference_outputs({"energy": np.zeros(1)}, {}, 1.0e-4, 1.0e-2)
+        self.assertFalse(report["passed"])
+        self.assertIn("keys differ", report["error"])
+        report = cli._compare_inference_outputs(
+            {"force": np.zeros((1, 2, 3))}, {"force": np.zeros((1, 3, 3))}, 1.0e-4, 1.0e-2)
+        self.assertFalse(report["passed"])
+        self.assertIn("shape", report["outputs"]["force"]["error"])
+
+    def test_triton_trace_evidence_matches_official_kernel_names(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            trace = Path(tmp) / "t.json"
+            trace.write_text(json.dumps({"traceEvents": [
+                {"ph": "X", "cat": "kernel", "name": "_seg_softmax_kernel", "dur": 7},
+                {"ph": "X", "cat": "kernel", "name": "_seg_softmax_kernel", "dur": 3},
+                {"ph": "X", "cat": "kernel", "name": "void at::native::other_kernel", "dur": 100},
+                {"ph": "X", "cat": "cpu_op", "name": "_seg_softmax_kernel", "dur": 5},
+                {"ph": "X", "cat": "kernel", "name": "_seg_softmax_kernel", "dur": 0},
+            ]}))
+            with patch.object(cli, "_official_triton_kernel_names",
+                              return_value=({"_seg_softmax_kernel"}, "test")):
+                evidence = cli._triton_trace_evidence(trace)
+            self.assertEqual(evidence["known_kernel_count"], 1)
+            self.assertEqual(evidence["matched_kernel_count"], 1)
+            self.assertEqual(evidence["matched_kernels"][0]["calls"], 2)
+            self.assertEqual(evidence["matched_kernels"][0]["duration_us"], 10.0)
+            self.assertEqual(evidence["triton_device_time_us"], 10.0)
+            self.assertEqual(evidence["note"], "")
+
+    def test_triton_trace_evidence_flags_dense_reference_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            trace = Path(tmp) / "t.json"
+            trace.write_text(json.dumps({"traceEvents": [
+                {"ph": "X", "cat": "kernel", "name": "void at::native::x", "dur": 100},
+            ]}))
+            with patch.object(cli, "_official_triton_kernel_names",
+                              return_value=({"_seg_softmax_kernel"}, "test")):
+                evidence = cli._triton_trace_evidence(trace)
+            self.assertEqual(evidence["matched_kernel_count"], 0)
+            self.assertIn("dense reference", evidence["note"])
+            with patch.object(cli, "_official_triton_kernel_names",
+                              return_value=(set(), "none (imported 0 modules)")):
+                evidence = cli._triton_trace_evidence(trace)
+            self.assertIn("registry unavailable", evidence["note"])
