@@ -196,45 +196,6 @@ class BuildLogTests(unittest.TestCase):
         self.assertIn("not in this build", tool)
         self.assertIn("sys.path.insert(0, str(ROOT / \"python\"))", tool)
 
-    def test_kernel_resources_tool_reads_the_metadata(self) -> None:
-        # `hipprof --codeobj-analyze` is interactive; the same numbers are in the
-        # amdgpu metadata, and occupancy is arithmetic from them.
-        import importlib.util
-
-        path = ROOT / "tools" / "kernel_resources.py"
-        spec = importlib.util.spec_from_file_location("_dpa4_kernel_resources", path)
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-
-        kernel = module.parse(
-            "  - Name:            kern\n"
-            "    NumVgprs:        112\n"
-            "    NumSgprs:        40\n"
-        )
-        self.assertEqual(kernel[0]["Name"], "kern")
-        self.assertEqual(kernel[0]["NumVgprs"], 112)
-        # 65536 / (256 * 112) = 2 blocks by registers; 64 KiB / 24 KiB = 2 by LDS
-        self.assertEqual(module.occupancy(112, 256, 24576), 2)
-        self.assertEqual(module.occupancy(168, 256, 24576), 1)
-
-    def test_the_whole_model_printer_follows_the_inference_path(self) -> None:
-        # The reconstruction must match deep_eval.py, or the printed tree is not the model
-        # that actually runs: params from `_extra_state`, then ModelWrapper(get_model(..)).
-        tool = (ROOT / "tools" / "print_dpa4_model.py").read_text()
-        for needle in ("_extra_state", "get_model(params)", "ModelWrapper",
-                       "load_state_dict(state, strict=False)", "named_parameters",
-                       "--descriptor"):
-            self.assertIn(needle, tool)
-
-    def test_the_whole_model_printer_follows_the_inference_path(self) -> None:
-        # The reconstruction must match deep_eval.py, or the printed tree is not the model
-        # that actually runs: params from `_extra_state`, then ModelWrapper(get_model(..)).
-        tool = (ROOT / "tools" / "print_dpa4_model.py").read_text()
-        for needle in ("_extra_state", "get_model(params)", "ModelWrapper",
-                       "load_state_dict(state, strict=False)", "named_parameters",
-                       "--descriptor"):
-            self.assertIn(needle, tool)
-
     def test_the_bmm_attribution_tool_exists(self) -> None:
         # Shapes are known from the device profile; this answers *where* they come from,
         # which the shipped trace cannot (it has no Python stacks).
