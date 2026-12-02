@@ -942,37 +942,8 @@ def _run_dpa4(args) -> int:
         baseline_arrays, source_system, type_mapping, selected_system, replicas, sizing = (
             _capture_triton_parity_baseline(args, source_system, device)
         )
-    # The translated SO(2) convolution was removed (it measured 0.80x the dense
-    # path), so nothing is routed here; the flag survives only so an old command
-    # line is still accepted.
     model = _construct_deepmd_model(args)
-    fused_report: dict[str, Any] = {}
-    fused_stats: Any = None
-    fused_patched = False
     try:
-        if getattr(args, "fused", "off") != "off":
-            from model.fused_deepmd import (
-                ALL_SEAMS,
-                RECOMMENDED_SEAMS,
-                deepmd_patch,
-            )
-
-            if args.fused == "all":
-                seams = {name: True for name in ALL_SEAMS}
-            elif args.fused == "on":
-                seams = {name: name in RECOMMENDED_SEAMS for name in ALL_SEAMS}
-            else:
-                seams = {args.fused: True}
-            # ``fused_stats`` is the live counter object: read it again after
-            # the profiled call, never here, or the summary reports the zeros
-            # from before any inference ran.
-            fused_stats = deepmd_patch(model, **seams)
-            fused_patched = True
-            print(
-                "Fused DeepMD dispatch (before inference): "
-                + json.dumps(dict(fused_stats.as_dict()), sort_keys=True),
-                flush=True,
-            )
         backend = model.deep_eval
         lower_input_kind = (getattr(backend, "metadata", None) or {}).get(
             "lower_input_kind"
@@ -1083,7 +1054,6 @@ def _run_dpa4(args) -> int:
             "compile_requested": bool(getattr(args, "compile", False)),
             "triton": triton_report,
             "triton_parity": parity_report,
-            "fused": fused_report,
             "model_file": str(Path(args.model_file).resolve()),
             "input_source": input_source,
             "backend": _deepmd_backend_name(model),
@@ -1116,15 +1086,6 @@ def _run_dpa4(args) -> int:
             **memory_report,
             **timing_report,
         }
-        if fused_stats is not None:
-            fused_report = dict(fused_stats.as_dict())
-            fused_report["requested"] = args.fused
-            report["fused"] = fused_report
-            print(
-                "Fused DeepMD dispatch (after inference): "
-                + json.dumps(fused_report, sort_keys=True),
-                flush=True,
-            )
         if profiled:
             report["analysis_goal"] = "hotspots"
             profiler.export_chrome_trace(str(trace_path))
@@ -1146,10 +1107,6 @@ def _run_dpa4(args) -> int:
             )
         return 0
     finally:
-        if fused_patched:
-            from model.fused_deepmd import uninstall as _uninstall_fused
-
-            _uninstall_fused(model)
         close = getattr(model, "close", None)
         if callable(close):
             close()
@@ -1624,19 +1581,6 @@ def build_parser() -> argparse.ArgumentParser:
     dpa4.add_argument(
         "--compile", action="store_true",
         help="request DeepMD compiled inference via DP_COMPILE_INFER (default off)",
-    )
-    dpa4.add_argument(
-        "--fused", default="off",
-        choices=("off", "on", "all", "softmax", "envelope", "force", "aggregate", "pack"),
-        help="bind this project's fused HIP operators into the loaded DeepMD "
-             "model before profiling (off by default); 'on' installs the seams "
-             "that measured positive, 'all' installs every seam",
-    )
-    dpa4.add_argument(
-        "--so2-conv", choices=("off",), default="off",
-        help="kept for old command lines: the translated SO(2) convolution was "
-             "removed (it measured 0.80x the dense path), so only 'off' is "
-             "accepted",
     )
     dpa4.add_argument(
         "--triton-infer", type=int, choices=(0, 1, 2, 3), default=None,

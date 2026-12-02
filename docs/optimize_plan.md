@@ -101,7 +101,7 @@ trace 里反向的 `aten::mul` 有 10.49 ms 挂在 `MulBackward0` 下面，说�
 | 1 | 确认三处候选的实际链长与布局，选出要接的一到两处（尤其是 `activation.py` 与 `slot_pack_scale` 的重叠） | 0.5 |
 | 2 | 在命中的模块里加 `edge_combine` 分支与回退条件（dtype、形状、链长 ≥3 才走） | 1 |
 | 3 | L3 parity：与 DeepMD 原实现逐元素对照 | 0.5 |
-| 4 | L4 端到端 A/B：`--fused on/off` 两次运行对比 | 0.5 |
+| 4 | 端到端 A/B：profile 已移除 `--fused`（只测 stock DeepMD），改自写脚本对照 `DPA4Model(..., fused=...)` 与 stock 两次计时，或直接对照 D1–D4 基线 | 0.5 |
 
 2.5 到 3 天。一周有余。
 

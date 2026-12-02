@@ -37,9 +37,12 @@ model.close()
 | **L1** 算子精度/梯度 | 与 float64 真值差多少 | `tests/csrc/accuracy/test_{segment,slot}_ops_accuracy.py` | DCU + 扩展 |
 | **L2** 算子 A/B 延迟 | 同一表达式，比 ATen 链快多少 | `tests/csrc/latency/*`（真实尺寸 181838 边 / 3000 原子） | DCU + 扩展 |
 | **L3** 接缝 parity | 与 DeepMD 自己的实现是否逐元素一致 | `test_fused_deepmd_parity.py` | DCU + 扩展 |
-| **L4** 端到端 A/B | 真机推理快了多少 | profile CLI `--fused off/on` + `compare_fused_runs.py` | DCU + 模型 + 输入 |
+| **L4** 端到端 A/B（已移除） | 真机推理快了多少 | 原用 profile CLI `--fused off/on` + `compare_fused_runs.py`；2026-12-02 随 profile 回归纯 DeepMD 删除 | — |
 
 一个算子只有走到 L4 才算"有效"。L2 只证明"这个核比这条链快"，L3 只证明"接对了"。
+L4 已不可再走：profile（`test_dpa4_inference_profile.py`）只测 stock DeepMD，`--fused` 旗标删除，
+模型级快慢结论改由矩阵 D1–D4（官方 Triton + `--triton-parity` 数值门）给出；
+下文各处的 L4 均为移除前的历史实测。
 
 ## 2. 逐算子
 
@@ -131,20 +134,19 @@ L4 已判定"不值得继续投入"，算子保留作 CSR 基建。
 
 ## 4. 快速验证阶梯
 
-一条命令跑完（`verify_fused.py`，最后自动判三条端到端判据）：
+一条命令跑完（`verify_fused.py`）：
 
 ```bash
 cd ~/private_data/lipengfei/bysj/myproject
 python3 tests/deepmd/profile/verify_fused.py --dry-run        # 只打印会跑什么，任何机器
 python3 tests/deepmd/profile/verify_fused.py --stage host     # 主机契约，30 秒
-python3 tests/deepmd/profile/verify_fused.py --stage all \
-    --model-file "$MODEL" --input-npz "$NPZ"                  # DCU 上全跑
+python3 tests/deepmd/profile/verify_fused.py --stage all      # DCU 上全跑
 ```
 
-它按 `host → build → acc → lat → par → e2e` 顺序执行（与你敲 `--stage` 的顺序无关），
-任一梯级失败即停、后面的标 `SKIP`；`--stage e2e` 缺 `$MODEL`/`$NPZ` 会在启动前就报错退出。
-e2e 段会读两份 summary 并打印"接缝命中 / launch 数 / 设备时间"三条判据，任一不满足即以非零码退出。
+它按 `host → build → acc → lat → ope2e → par` 顺序执行（与你敲 `--stage` 的顺序无关），
+任一梯级失败即停、后面的标 `SKIP`。
 启动时先打印解析出的 `project:` 与 `out dir:`，路径不对一眼就能看出来。
+原先收尾的 `e2e` 级（profile `--fused` A/B + 三条判据）已随 profile 回归纯 DeepMD 移除。
 
 下面每一步的原始命令与判据：
 
@@ -191,40 +193,16 @@ DP_RUN_FUSED_DEEPMD_PARITY=1 \
 
 判据：与 DeepMD 自己的 `segment_envelope_gated_softmax` / `forward_envelope` 逐元素一致（fp32 容差）。
 
-### L4 · 端到端 A/B（20 分钟，判"有没有用"的唯一标准）
+### L4 · 端到端 A/B（已移除）
 
-```bash
-OUT=/root/private_data/lipengfei/test_result
-for one in off on; do
-  flag=""; [ "$one" = on ] && flag="--fused on"
-  python3 tests/deepmd/profile/test_dpa4_inference_profile.py dpa4 \
-    --model-file "$MODEL" --input-npz "$NPZ" --fixed-input \
-    --expected-dcu-name K500SM_AI $flag --output-dir "$OUT/fused_$one"
-done
-python3 tests/deepmd/profile/compare_fused_runs.py \
-  --baseline "$OUT"/fused_off/dpa4_*/dpa4_inference_profile_summary.json \
-  --patched  "$OUT"/fused_on/dpa4_*/dpa4_inference_profile_summary.json
-```
-
-判据三条，缺一不可：
-
-1. **命中**：summary 的 `fused` 字段（CLI 也会打印 "Fused DeepMD dispatch (after inference)"）里 `pack_hits>0`、`aggregate_hits>0`、`force_hits>0`，
-   所有 `*_fallbacks == 0`；
-2. **launch 数下降**：`device_event_count` 明显变小（B2 单独就 −150）；
-3. **设备时间下降**：`compare_fused_runs.py` 给出的 `device total` 变化。
-
-**只有第 3 条为正才算有效。** 前两条通过而第 3 条不动，说明池子被高估（B2 就是这样）。
-
-### 分阶段开，定位收益来自哪一项
-
-```bash
-for f in off softmax aggregate force pack; do
-  args=""; [ "$f" != off ] && args="--fused $f"
-  python3 tests/deepmd/profile/test_dpa4_inference_profile.py dpa4 \
-    --model-file "$MODEL" --input-npz "$NPZ" --fixed-input \
-    --expected-dcu-name K500SM_AI $args --output-dir "$OUT/one_$f"
-done
-```
+该级原把 `--fused on` 打进 profile 的被测模型、读两份 summary 判三条：接缝命中（`pack_hits>0`、
+`aggregate_hits>0`、`force_hits>0` 且 `*_fallbacks==0`）、launch 数下降、设备时间下降，
+**只有第 3 条为正才算有效**。2026-12-02 起 profile 只测 stock DeepMD（`--fused` 与
+`compare_fused_runs.py` 删除），该级随之取消；模型级快慢结论改由矩阵 D1–D4
+（官方 Triton + `--triton-parity` 数值门 + trace kernel 证据）给出。移除前的历史判例保留：
+B2 `segment_softmax` 前两条通过而设备时间不动（964.4 → 963.8 ms，−150 launch），即"池子被高估"；
+C1 `slot_pack_scale` dispatch 后净亏（周边 dense 化与反向回退吃掉收益）——都记录在
+[`optimization-status.md`](optimization-status.md) §7。
 
 ## 5. 没有调用点的算子（别在它们身上花时间）
 
@@ -241,7 +219,7 @@ done
 - **已证明有效**：`segment_softmax` 算子级 9.09×（C=64）/ 5.00×（C=256）、`force_assembly` 5.53×；
   但两者的端到端收益分别 ≈0 与 −1.5 ms —— **算子快 ≠ 模型快**，这是本项目最重要的一条教训。
 - **已接线、未测收益**：`slot_pack_scale`（53.4 ms 池）与 `segment_sum`（11.4 ms 池），
-  预期合计 −30…−35 ms；最短路径就是上面的 L2 + L4。
+  预期合计 −30…−35 ms；最短路径是上面的 L2 + L3（L4 已移除，端到端不再有工具化 A/B）。
 - **已判无效**：`segment_softmax` 在本 checkpoint（`n_atten_head=1`）。
 - **无站点**：`slot_reduce`、`gie`/`zonal_scatter`、`rmsnorm`。
 
@@ -250,3 +228,4 @@ done
 | 日期 | 变更 |
 | --- | --- |
 | 2026-11-23 | 建表：把 `fused-operators.md`（表达式对照）与 `deepmd-fused-dispatch.md`（接缝/回退）合并为本文，并补上时间占比、有效性等级 L0–L4、四段验证阶梯；删除 6 份过期文档（见提交说明） |
+| 2026-12-02 | profile 回归纯 DeepMD：删除 CLI `--fused`/`--so2-conv` 与 summary 的 `fused` 字段（不再 monkey-patch 本仓算子进被测模型）；`compare_fused_runs.py`/`ab_report.py` 删除；`verify_fused.py` 摘掉 `e2e` 级（阶梯止于 `host → build → acc → lat → ope2e → par`）。L4 降为历史结论，模型级快慢改由矩阵 D1–D4（官方 Triton + `--triton-parity`）判定 |

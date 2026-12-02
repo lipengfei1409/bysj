@@ -24,7 +24,7 @@
 | --- | --- | --- | --- | --- | --- |
 | A1 | Triton 可行性判定（D0） | 不确定是否该在 Triton 上调优 | 冒烟 + IR 分析：前端 LLVM 22 发 `getelementptr inbounds nuw`，gcvm（LLVM 17）解析失败并 SIGSEGV | ✅ 完成（旧环境判负；本盒定案：**tl.dot 走 v_mma 矩阵指令且达 rocBLAS 平价**，见 §7 末行） | 避免整周投入不可用路线 |
 | A2 | trace 归因工具 | 不知道时间花在哪 | `analyze_trace.py`、`scan_fusion_patterns.py`（launch → aten op → 形状） | ✅ 完成 | 得出"64% 在反向、74.9% edge-major" |
-| A3 | A/B 对比工具 | 融合后没有可信的端到端判据 | profile CLI `--fused` + `compare_fused_runs.py`（设备时间 / launch 数 / 逐 kernel 增量） | ✅ 完成 | 使"接缝是否生效"可观测 |
+| A3 | A/B 对比工具 | 融合后没有可信的端到端判据 | profile CLI `--fused` + `compare_fused_runs.py`（设备时间 / launch 数 / 逐 kernel 增量） | ✅ 完成 → **2026-12-02 移除**：profile 回归纯 DeepMD（只测 stock 模型），`--fused` 与两对比脚本删除；模型级判据改由 D1–D4 矩阵承担 | 使"接缝是否生效"可观测（历史；其结论记入 §7 日志） |
 | A4 | 融合接缝框架 | 算子写好但 DeepMD 不调用 | `deepmd_patch()`：绑 DeepMD 自己的接缝，逐调用前置检查 + 回退 + 命中计数 | ✅ 完成 | 端到端接入的载体 |
 
 ## 2. 已实现的融合算子
@@ -88,14 +88,14 @@
 
 ## 6. 待验证清单（填 🟡 → ✅）
 
-一键跑：`python3 tests/deepmd/profile/verify_fused.py --stage all --model-file ... --input-npz ...`
+一键跑：`python3 tests/deepmd/profile/verify_fused.py --stage all`
 （判据与原始命令见 [`operators.md`](operators.md) §4）。这里只留"看什么数"：
 
 | 步骤 | 命令（详见 operators.md §4） | 期望 |
 | --- | --- | --- |
 | L0 主机 | `PYTHONPATH=python python3 -m unittest discover -s tests/python` | 109 passed / 1 skipped |
 | L2 单算子 | `DPA4_RUN_SEGMENT_LATENCY=1`、`DPA4_RUN_SLOT_LATENCY=1` 各跑一次 | ✅ 2026-11-23 已拿到：`segment_sum` 2.42×/2.57×/1.99×、`slot_pack_scale` 4.36×、`slot_reduce` 3.76×、`segment_softmax` 11.93×/6.79×、`force_assembly` 3.35× |
-| L4 端到端 | `--fused off` / `--fused on` + `compare_fused_runs.py` | `fused` 字段：`pack_hits>0`、`aggregate_hits=3`、`force_hits=1`，`*_fallbacks=0`；设备时间下降 |
+| ~~L4 端到端~~ | ~~`--fused off` / `--fused on` + `compare_fused_runs.py`~~ | **2026-12-02 移除**：profile 只测 stock DeepMD；模型级快慢由 D1–D4 矩阵（官方 Triton + `--triton-parity`）判定，算子级证据止于 L0–L3 + ope2e/par |
 
 ## 7. 更新日志
 
@@ -130,6 +130,7 @@
 | 2026-12-01 | 逆向四问落定（gemm.md §5.4）：①champion SMEM 读 = 40 条 `ds_read2_b32` 双偏移、零冲突——swizzle 代价是指令数（2×b32/操作数 vs 我们 1×b64+15.67% 冲突）；②**路线 A 绿灯**：`DUFragmentBase.x[]` public + `__align__(8)`，fragment 是裸寄存器数组（操作数 float x[2]、累加器 x[4]，与 v_mmac 2/4 vgpr 实证吻合），可绕过 du_load_matrix_sync 自排装载；③**厂家 swizzle 变体不存在**（grep 无匹配），§5.2 #5 关闭；④装载地址数学全解：A 每 lane 两条 dwordx4（4 连续 k）落 m 与 m+16、B 每 lane dwordx4（4 连续 n），线程网格 [8,8]/[4,16]，全 16B 合并——自写 loader 规格齐备。gemm_isa.py 的 `-S` 路线在盒上跑通（4 个 kernel label 直出），修掉 stats 键位错（label/token）的隐性 bug 后即可出本核同口径 census 对照 |
 | 2026-12-01 | 构建目标动态化 + 删除 dmk gemm：①gfx 架构不再硬编码——setup.py 按 env > 实测卡（torch/rocminfo）> gfx928 兜底选目标并打印来源，gemm_isa.py 的 target_arch() 同链贯穿编译旗标与 bundle 猜测（pod 在 gfx928/gfx936 间漂移，两卡都自动适配；gfx936 的 DUMMA m16n16k8 在手册表 3.1 支持列内）；②**持久化 GEMM 整线删除**（`include/dmk/` 四头文件、`python/dmk/` 全包、`kernels/mk_stream.py`、6 个 persistent/dmk 测试 + 5 个 dmk C++ 测试；bindings/setup/compare_gemm/test_dense_gemm 的引用同步摘除，dense 助手就地重写为 `kernels.native._extension` 直调）——gfx936 上 `dmk_gemm` launch 失败，手核追赶线已被 Triton 越过、融合位另有载体，维持成本高于残余价值；dense 核与 `ops/state.h` 页/槽契约保留 |
 | 2026-12-01 | gfx936 全量测试首轮的三处定案：①**blockdiag 补齐到其 docstring 声明的合同**——变宽块按存储吃（flat 1-D 逐块行主存储），kernel `plan()` 指针按累计 size²、wrapper 校验 numel==Σwidth²、reference 与两个测试同步；旧 (blocks,S,S) stack 合同与 `plan()` 的等宽 TORCH_CHECK 互相矛盾，测试的 stack() 先于 op 崩溃把这个欠账藏住了（accuracy/latency 两处）。容差 2e-6→2e-5：fp32 FMA 对 float64 参考的重排噪声实测 8.1e-6（K=192），2e-6 低于算术下限；②**edge_combine 的 C%4 门改为广播回退**——per_row/per_edge 单独出现时通道宽塌缩到 1，kernel 的 float4 向量化喂不了，旧实现直接 raise；回退逐 op 复刻 reference 的运算序列（位相等、autograd 走 torch 算子），C%4==0 仍走 kernel（路由测试验证）；③build_log 三个源码钉桩更新到动态 arch / 双引擎现实。全部修因为**首次全量跑**（此前只 `-k dense`），非 gfx936 特有 |
+| 2026-12-02 | profile 回归纯 DeepMD：`test_dpa4_inference_profile.py` 删除 `--fused`（不再把本仓 `model.fused_deepmd` monkey-patch 进被测模型）与 `--so2-conv` 死旗标、summary 去掉 `fused` 字段；A/B 对比工具 `compare_fused_runs.py`/`ab_report.py` 及其测试删除；`verify_fused.py` 摘掉 `e2e` 级（阶梯 `host → build → acc → lat → ope2e → par`，任何机器 `--stage all` 可 dry-run）。A3 标移除；模型级快慢结论改由 D1–D4 矩阵（官方 Triton + `--triton-parity` 数值门 + trace kernel 证据）给出，历史 e2e 数字保留在本表各条 |
 
 ## 8. 边界说明
 

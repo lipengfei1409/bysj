@@ -110,37 +110,14 @@ summary 新增两块内容：
 
 不一致时 summary 写 `return_code: 2` 并抛错退出；`run_profile_matrix.py` 据此把场景标为 FAILED，rerun 会重跑而不是跳过。矩阵脚本新增 D3/D4（Air + 官方 Triton + parity）两个场景，`--triton-level` 选级别（默认 2），`--skip-triton` 可去掉。
 
-### 融合算子：`--fused` 与两次运行的对比
+### 已移除：融合接缝 A/B（`--fused`）
 
-下面两组推理运行及其对比结果写到 `/root/private_data/lipengfei/test_result` 下（运行产物，不入库）；
-数据生成、LAMMPS 与 trace 分析示例仍用 `/tmp`。
-
-`dpa4` 子命令带 `--fused {off,on,softmax,envelope}`：在模型构造之后、warmup 之前调用
-`python/model/fused_deepmd.py::deepmd_patch`，先把模块树与将要替换的两个接缝打印出来，再把
-`segment_softmax` / `segment_sum` 绑进 DeepMD 的调用点。summary 的 `fused` 字段记录命中与回退计数
-（`softmax_hits` / `softmax_fallbacks` / `envelope_hits` / `envelope_fallbacks` / `bound_*` / `last_error`），
-没有可用扩展时整段为 `bound_*=false`、不会假装生效。
-
-```bash
-# 基线
-python3 tests/deepmd/profile/test_dpa4_inference_profile.py dpa4 \
-  --model-file "$MODEL" --input-npz "$NPZ3000" --fixed-input --output-dir /root/private_data/lipengfei/test_result/base
-
-# 打上融合接缝
-python3 tests/deepmd/profile/test_dpa4_inference_profile.py dpa4 \
-  --model-file "$MODEL" --input-npz "$NPZ3000" --fixed-input --fused on --output-dir /root/private_data/lipengfei/test_result/fused
-
-# 两份 summary 对比：设备总时间、launch 数、逐 kernel 增量
-python3 tests/deepmd/profile/compare_fused_runs.py \
-  --baseline /root/private_data/lipengfei/test_result/base/dpa4_*/dpa4_inference_profile_summary.json \
-  --patched  /root/private_data/lipengfei/test_result/fused/dpa4_*/dpa4_inference_profile_summary.json \
-  --json /root/private_data/lipengfei/test_result/fused_compare.json
-```
-
-`compare_fused_runs.py` 只读 summary、不跑推理，因此任何机器都能用；设备总时间取
-`top_profiler_events` 里 `dpa4/...` 的那条注解，逐 kernel 增量取自 `trace_analysis`。
-能量/力的数值一致性不在 summary 里，需跑 DCU 上的
-`tests/csrc/accuracy/test_fused_deepmd_parity.py`。
+`dpa4` 子命令曾带 `--fused`，在 warmup 前把本仓库的融合算子 monkey-patch 进被测模型，
+再用 `compare_fused_runs.py` 对比两份 summary（设备总时间、launch 数、逐 kernel 增量）。
+为守住"profile 只测 stock DeepMD"（见开头声明），该旗标连同 `compare_fused_runs.py` /
+`ab_report.py` 一起移除。融合算子自身的验证仍由 `verify_fused.py` 的
+`host → build → acc → lat → ope2e → par` 阶梯与 `tests/csrc/` 套件承担；模型级快慢结论
+改由矩阵 D1–D4（官方 Triton + `--triton-parity` 数值门）给出。
 
 ### 辅助脚本：trace 归因、相邻算子链与作用域内占比
 
@@ -167,10 +144,8 @@ python3 tests/deepmd/profile/op_time_share.py \
   `TARGETS` 里加一行。
 - 两份已生成的图在 [`docs/artifacts/`](../../../docs/artifacts/)：`dpa4_air_cpu.fx.txt`（整模型）、
   `dpa4_air_so2_conv.fx.txt`（一个 `SO2Convolution`），都是纯文本、带形状。
-- `ab_report.py` 读一组端到端 A/B 的收益：设备时间、相对基线的 delta、conv 自身耗时、以及路由是否真的开启；
-  判据见 [docs/so2-conv-hip.md](../../../docs/so2-conv-hip.md) §6.4。
-- `verify_fused.py` 把融合算子的验证阶梯串成一条命令（`host → build → acc → lat → par → e2e`），
-  e2e 段自动判"接缝命中 / launch 数 / 设备时间"三条判据；`--dry-run` 只打印命令，可在没有 DCU 的机器上检查。
+- `verify_fused.py` 把融合算子的验证阶梯串成一条命令（`host → build → acc → lat → ope2e → par`）；
+  `--dry-run` 只打印命令，可在没有 DCU 的机器上检查。
   各步的判据见 [docs/operators.md](../../../docs/operators.md) §4。
 
 - `op_time_share.py` 回答"模型内部的时间分给哪些算子"：家族汇总、算子汇总、算子+形状站点，各带前向/反向拆分。作用域用 `nn.Module` 事件选，且必须用 **launch 时间**判定（整张图在模块调用里入队，设备要晚得多才排空；按设备时间戳过滤会把反向整段丢掉）。逐站点的融合归属见 [docs/op-time-share.md](../../../docs/op-time-share.md)。
