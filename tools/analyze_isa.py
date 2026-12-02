@@ -28,11 +28,12 @@ Stages:
   4  instruction-mix stats per kernel
 
 Usage:
-  python3 tools/gemm_isa.py                       # gemm.cpp, stats table
-  python3 tools/gemm_isa.py --source grid_pair
-  python3 tools/gemm_isa.py --source kernels/other/other.cpp   # any HIP source
-  python3 tools/gemm_isa.py --source /abs/path/prog.cpp --kernel 'regex'
-  python3 tools/gemm_isa.py --dump /tmp/gemm.isa  # full disassembly to a file
+  python3 tools/analyze_isa.py                     # gemm's four tile kernels
+                                                   # compared in one table
+  python3 tools/analyze_isa.py --source grid_pair
+  python3 tools/analyze_isa.py --source kernels/other/other.cpp   # any HIP source
+  python3 tools/analyze_isa.py --source /abs/path/prog.cpp --kernel 'regex'
+  python3 tools/analyze_isa.py --dump /tmp/gemm.isa  # full disassembly to a file
 """
 
 from __future__ import annotations

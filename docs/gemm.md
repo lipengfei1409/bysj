@@ -299,7 +299,7 @@ K=384 的 split-K（块数已够）。
 
 | 阶段 | 内容 | 判据 |
 | --- | --- | --- |
-| P0 | gemm_isa `-S` 表：census + du_load 的 ds_read 宽度与 lane 映射解码 | 拿到 vendor 映射（P2 的输入）。工具侧终通：5 个 kernel label 直出；切片改为「kernel 标签之间」——列 0 还有 `; %bb.` 与 `.LBB` 标记，「下一列 0 行」切法会清空全部区间 |
+| P0 | analyze_isa `-S` 表：census + du_load 的 ds_read 宽度与 lane 映射解码 | 拿到 vendor 映射（P2 的输入）。工具侧终通：5 个 kernel label 直出；切片改为「kernel 标签之间」——列 0 还有 `; %bb.` 与 `.LBB` 标记，「下一列 0 行」切法会清空全部区间 |
 | P1 | 2×2 网格（col_groups 由 kTiles 内定；128x64 上单独 g2 需改表重编译）：装载比 1.25→1.00，同 fragment/LDS | **已测：+4.5%（0.463→0.484×，同 15-TF 档），regs/LDS 不变**；待 P2 后定去留 |
 | P2 | 路线 A loader：绕过 du_load_matrix_sync，per-lane 写 `frag.x[]` + 自推导 swizzle（staging 写与 fragment 读两侧，编译期开关） | 精度门 14 项；冲突率 → ~0；主形状比值 |
 | P3 | B 侧按需：champion 的 B 不 swizzle（[4,16] 读 4 连续 n 天然无冲突），先核对本核 B 形态再决定 | 仅当 P2 后 B 侧仍见冲突 |
@@ -359,7 +359,8 @@ hipprof --pmc 的逐 kernel 指标（手册表 2.1/2.2）与判读：
 | --pmc-read / --pmc-write | 追加 L2 读/写请求数与字节（B 片直读实验的 L2 账用） |
 
 `--kernel-name launch` 滤掉 rocBLAS 等无关核（按 mangled 名子串匹配 gemm::launch<...>）；`--pmc-type 3` 出 CSV。
-静态侧的指令混合（mfma/ds_read/scratch 计数）用 `tools/gemm_isa.py`，与这里的
+静态侧的指令混合（mfma/ds_read/scratch 计数）用 `tools/analyze_isa.py`（原名
+gemm_isa.py，2026-12-03 改名并泛化），与这里的
 动态数字互补：静态回答发了什么指令，动态回答实际等在哪。2026-11-30 修通三处：
 其一，unbundler 的 `-targets` 不再猜（`hipv4-gfx928` 这类短串被 bundler 判
 unknown target triple），改为从产物头部直接读出真实 bundle ID（如
@@ -373,7 +374,7 @@ scratch_(load|store) 指令（旧子串匹配把每核 metadata 里的 ScratchSi
 了 4 条/核的假溢出，与 hipprof 的 scratch=0 矛盾）；统计改逐行取操作码全名
 匹配，成对 LDS 访问（ds_read2_b32、ds_write2_b64 及 st64 变体）单列成
 rd2/wr2 桶，不再混进单个 b32 的宽度计数——回归钉在
-tests/python/test_gemm_isa_stats.py。2026-12-03 工具泛化：`--source` 从两个
+tests/python/test_analyze_isa_stats.py。2026-12-03 工具泛化：`--source` 从两个
 固定枚举改为「shorthand 或任意 HIP 源文件路径」，kernel 识别改结构判据——
 .s 里入口以 `s_endpgm` 收尾、普通设备函数以 `s_setpc_b64` 返回，任何程序
 无需再维护符号名单（`dense_kernel` 那次名单过期教训的根治）；`--kernel REGEX`
@@ -401,7 +402,7 @@ MegEngine 的 SGEMM 指南（zhihu p/410278370）给出六级阶梯，逐级对�
 | --- | --- |
 | 每线程 4×4 微 tile + SMEM | 对应每波 4 个 m16n16 fragment（矩阵单元版微 tile），从第一版就有 |
 | 128×128 分块 + 占用调优（block 256 线程、≤128 regs、SMEM ≤32K、16 warps） | 128×128 tile 已实现：w8 4×2 网格、约 110 regs、28.7 KB、16 波/CU，与指南建议的资源分配一致 |
-| LDS.128 向量化 SMEM 读 + A 转置进 SMEM | staging 写是 float4；fragment 读走 du_load_matrix_sync，向量化宽度未验证。待做：`gemm_isa.py --dump` 数 ds_read_b64 与 b32 的比例，偏低则 A stage 转置是一条新杠杆 |
+| LDS.128 向量化 SMEM 读 + A 转置进 SMEM | staging 写是 float4；fragment 读走 du_load_matrix_sync，向量化宽度未验证。待做：`analyze_isa.py --dump` 数 ds_read_b64 与 b32 的比例，偏低则 A stage 转置是一条新杠杆 |
 | 双缓冲预取（global→reg→smem ping-pong + fragment 双缓冲 + micro-benchmark 探延迟） | 全部实现：stage 双缓冲、regs 预取、set 0/1、配对流水线。micro-benchmark（量 LDS 与 global 的实际拍数）未做，流水深度决策还靠假设 |
 | 成绩线 | 指南 80% → 97.5% cublas；本核 0.49 到 0.65× rocBLAS |
 | LDGSTS（cp.async） | CDNA1 无 async copy，寄存器中转是本架构的正确做法，未漏 |
@@ -411,5 +412,5 @@ MegEngine 的 SGEMM 指南（zhihu p/410278370）给出六级阶梯，逐级对�
 0.49 到 0.65×。两个解释：一是指南的核是 SIMT FFMA（每线程微 tile 的 FMA 链），本核
 用矩阵单元，同步的 LDS fragment 装载（每 mma 摊 1.25 或 0.75 次）是 mfma 形态特有的
 税；二是指南第 4 阶段最后的 prefetch 结构（128×128 加双缓冲）在本核尚未实测。动作
-按序：先跑 128×128 的 preset 与 gemm_isa 的 ds_read 宽度检查，再决定是否做 A stage
+按序：先跑 128×128 的 preset 与 analyze_isa 的 ds_read 宽度检查，再决定是否做 A stage
 转置。

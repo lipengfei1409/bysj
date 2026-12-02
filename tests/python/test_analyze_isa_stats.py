@@ -15,11 +15,11 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-TOOL = ROOT / "tools" / "gemm_isa.py"
+TOOL = ROOT / "tools" / "analyze_isa.py"
 
 
 def _tool():
-    spec = importlib.util.spec_from_file_location("gemm_isa_under_test", TOOL)
+    spec = importlib.util.spec_from_file_location("analyze_isa_under_test", TOOL)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module

@@ -10,7 +10,7 @@
 #include <cstdlib>
 
 //: Host-only headers: the device pass needs none of them, which is also what
-//: lets tools/gemm_isa.py compile this file without torch.
+//: lets tools/analyze_isa.py compile this file without torch.
 #ifndef __HIP_DEVICE_COMPILE__
 #include "ops.h"
 #include "checks.h"

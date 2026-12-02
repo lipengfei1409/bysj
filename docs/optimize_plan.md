@@ -684,7 +684,7 @@ block 数装不满机器，dense kernel 不为它们动手。
    「(k·(MT+pad) + m) mod 32 连续铺满、零冲突」，直击 hipprof 量出的 15.67% 冲突。
    代价：staging 的 A 写入从 float4 连续写变成拆散的转置写。
 5. 计数器：hipprof 已就位（`tools/hipprof.py`，指标与判读见 gemm.md 第 6 节）；
-   静态指令混合用 `tools/gemm_isa.py`。
+   静态指令混合用 `tools/analyze_isa.py`。
 
 改法 4 与 KT 旋钮已落进 `gemm.cpp`：`stage_c` 删掉，edge tile 的 strip 复用第一块 A stage
 （LDS 20.25 → 16.25 KB @KT=8）；整段越界的 wave 跳过 c 加载、fragment 装载与 mma，仍参与
