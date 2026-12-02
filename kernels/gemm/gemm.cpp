@@ -352,9 +352,13 @@ void launch_wrapper(const GemmParams& g, hipStream_t stream) {
 }
 }  // namespace gemm
 
-#ifndef __HIP_DEVICE_COMPILE__
 // One compiled instantiation per kTiles entry, indexed the same way; the
-// Python block arguments only pick the slot.
+// Python block arguments only pick the slot.  This table must stay OUTSIDE
+// the __HIP_DEVICE_COMPILE__ guard: it is the only reference chain that
+// instantiates the templated kernels, and a device-only pass that skips the
+// guarded host entry would otherwise emit a fatbin without the kernel
+// symbols -- the runtime then dies on the first launch with
+// "Cannot find Symbol" even though the host pass registered the name.
 using Launcher = void (*)(const gemm::GemmParams&, hipStream_t);
 #define GEMM_SLOT(i) &gemm::launch_wrapper<gemm::kTiles[i].block_m, \
     gemm::kTiles[i].block_n, gemm::kTiles[i].block_k, gemm::kTiles[i].waves, \
@@ -364,6 +368,7 @@ constexpr Launcher kLaunchers[gemm::kTileCount] = {
 };
 #undef GEMM_SLOT
 
+#ifndef __HIP_DEVICE_COMPILE__
 Tensor gemm_forward(Tensor a, Tensor b, Tensor c, Tensor d,
             int64_t block_m = -1, int64_t block_n = -1, int64_t block_k = -1) {
     f32(a);
