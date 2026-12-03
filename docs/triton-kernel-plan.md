@@ -168,55 +168,12 @@ P3 端到端：同帧跑 `DP_TRITON_INFER=0/1/2`，各配 rocprofv3 或 torch.pr
 
 ### 6.2 LAMMPS + DeepMD 的多卡：通信、计算与融合
 
-多卡是 LAMMPS 的 MPI 域分解，每个 rank 拿一个子域加 ghost 原子，跑一份完整的 DPA4
-推理。DPA4 的 descriptor 是消息传递的，SO(2) 卷积要读源原子的特征，所以除了 ghost
-坐标和力，模型内部还要交换 ghost 特征。模型里没有 collective，只有点对点。
+具体设计、下一步、收益模型和工期统一见 [DPA4 多卡细粒度通算融合方案](dpa4-multigpu-overlap-plan.md)。以下为源码核对后的简要口径，替代此前“无 collective、固定约 8 次同步、必然延迟主导”的表述。
 
-每步的计算：LAMMPS 做积分和近邻列表。pair style 在 host 侧组装 local 加 ghost 的坐标、
-类型，并把 LAMMPS 的 border 元数据做成 `comm_dict`（`send_list`、`send_proc`、
-`recv_proc`、`communicator`、`nlocal`、`nghost`）。模型在每个 interaction block 的
-SO(2) 卷积输入处刷新 ghost 行（`exchange_ghost_features`，落到
-`torch.ops.deepmd_export.border_op`），最后算能量和所有原子的力。
-`comm_reverse = numb_models * 3` 让 LAMMPS 把 ghost 力汇总回 owner。
+- LAMMPS 按 MPI 子域划分 owned/ghost 原子；需要通信的 DPA4 block 在 SO(2) 卷积入口刷新 ghost 特征，求力时反向返回特征梯度。首 block 是否需要交换取决于初始化配置。
+- ghost 特征为共享全局帧下的 SO(3) 系数，可按行复制。路由复用 LAMMPS 的 border 元数据，可能经过多方向或多跳转发，不是直接对全部几何邻居逐个收发。
+- 当前 `border_op` 每轮使用收发与等待，前向、反向末尾都有 MPI Barrier；设备直通分支还有整设备同步，非直通分支可能整表 CPU staging。LAMMPS 邻居表判定等也可包含 collective。
+- 同步、消息和字节数须逐 rank、block、swap 实测。4 KiB 只是某个 Air 配置的一行特征，不是一条消息，不能套用到当前 Plus。
+- 模型内特征梯度交换与最终 ghost 力回传不同；普通 pair 和定制 Kokkos 路径的力回传调用位置也不同，不能用 `comm_reverse` 的模型偏差配置解释全部主力回传。
 
-每步的通信：
-- LAMMPS host 侧：forward comm 发 ghost 坐标，同步等待；reverse comm 汇总 ghost 力；
-  近邻表重建时 border 和 exchange；thermo 偶尔一次全局能量 Allreduce。
-- 模型侧：每个 interaction block 一次 ghost 特征 border 交换，反向一次对应的梯度交换。
-  n_blocks=3 时每步前向 3 次、反向 3 次点对点交换。
-- 单 rank 时 ghost 特征通过 LAMMPS atom map 从本地 owner 行 gather，没有 MPI；多 rank
-  要用带 comm 的 artifact（with-comm build），否则多 rank 会显式报错，不会静默跳过
-  ghost 交换。
-
-出发点：
-- 节点特征是全局坐标系下的 SO(3) 系数，ghost 和 owner 的表示相同，按行拷贝就是精确的，
-  不需要旋转对齐。
-- 交换放在 SO(2) 卷积输入，也就是 descriptor 里唯一的跨节点操作，消息读取处 ghost 行
-  一定正确，交换次数压到每 block 一次；attention/residual 的历史可以在本地重建。
-- 反向的梯度交换让 `autograd.grad` 的力能跨 rank 累加，不用另写力的归约。
-- `comm_dict` 直接复用 LAMMPS 已有的 border 元数据，deepmd 不重建邻居表。
-
-通信特点：
-
-- 点对点，没有 collective（只有 thermo 的全局能量 Allreduce）。邻居图是域分解的 stencil，
-  不是全连接。
-- 同步点多且固定。每步有 forward comm、每个 block 一次特征交换、reverse comm、每个
-  block 一次梯度交换；n_blocks=3 时每步约 8 次同步。
-- 延迟主导。单次交换是 ghost 数乘特征行大小（Air 配置每行 16×64×4 B = 4 KB），消息小、
-  次数多；每 rank 计算在亚毫秒到毫秒级，几次同步的延迟和它同阶。
-- 消息随切分和边界变化。切得越细，邻居 rank 越多、单条消息越小，ghost 占比按表面体积
-  比上升；原子迁移和近邻表重建时交换量波动。
-- host 和 device 两条路径。坐标和力在 host 组装，ghost 行在设备上交换。
-- 交换不做变换。全局帧系数按行拷贝，数值精确。
-
-融合切入点，按收益排：
-
-1. 非阻塞的 block 内交换。卷积的目标原子里，邻域全在本地的那部分不依赖 ghost 行，可以
-   先算，等 ghost 行到达再算边界原子。
-2. 反向梯度交换与力回填、反传的局部部分重叠，摊薄交换延迟。
-3. 设备缓冲直通和 GPU-aware MPI。ghost 行交换现在要先 `contiguous`；坐标和力仍在 host
-   组装。
-4. 消息合并。单 rank 的 map gather 和多 rank 的 `send_list` 各自合并，减少点对点消息数。
-
-验收：rocprofv3 加 MPI 计时，看每步 comm 占比和重叠率；强扩展扫 1、2、4、8 卡，每 rank
-原子数取几档。
+先做两卡基线与 I/B/S 依赖统计，再做单层 begin/finish 和完整目标集合拆分；前向验证后补齐反向及 with-comm 导出。消息分块、DUSHMEM 和生产/发送融合按收益逐步投入，不先重写整个 MD 调度。
