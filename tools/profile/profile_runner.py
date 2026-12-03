@@ -1,29 +1,21 @@
 #!/usr/bin/env python3
-"""Executable form of docs/runbook-lammps-plus.md.
+"""Shared machinery for the two profiling entrypoints.
 
-Runs the whole profiling matrix on the DCU server, in runbook order:
+Split of responsibilities (the "one core, two entrypoints" layout):
 
-    preflight -> freeze .pt2 (Plus / Air, with-comm verified) -> generate the
-    bcc Fe system + template -> D1/D2 Plus direct inference -> D3/D4 Air
-    official-Triton parity direct inference -> L1..L4 LAMMPS
-    single-card / 4-rank (Plus) -> L5/L6 Air control -> per-trace analysis
-    -> pack everything into one tar.gz.
+* ``tools/profile/test_dpa4_inference_profile.py`` -- the ONE capture core
+  (direct DeepMD inference, single-card LAMMPS, multi-rank LAMMPS). Never
+  duplicated; everything below shells out to it.
+* ``tools/run_profile_single.py`` -- single-machine entrypoint: direct
+  inference (D1-D4) + single-card LAMMPS (L1/L3/L5), water and bcc Fe.
+* ``tools/run_profile_multi.py``  -- multi-card entrypoint: multi-rank
+  LAMMPS (L2/L4/L6, one rank per ``--gpu-ids`` entry), water and bcc Fe.
+* this module -- everything both entrypoints share: .pt2 freeze +
+  with-comm verification, the bcc-Fe system generator, resume detection,
+  per-scenario execution, per-trace analysis, packaging, manifest
+  bookkeeping, and GPU-count degradation.
 
-Launch inside the DTK environment, from the myproject root:
-
-    source /opt/dtk/env.sh
-    python3 tools/run_profile_matrix.py                # full matrix, resume-safe
-    python3 tools/run_profile_matrix.py --dry-run      # print the plan only
-    python3 tools/run_profile_matrix.py --skip-air     # drop L5/L6
-    python3 tools/run_profile_matrix.py --force        # rerun everything
-
-Resume-safe: a scenario whose completed output already exists (return_code 0
-/ profile_valid true on disk) is skipped unless --force. Progress and per-run
-validation land in <out>/manifest.json; each run's subprocess output lands in
-<out>/<scenario>/launch.log. Bring back the tar from --pack (default on).
-
-Every command this script builds is the same one the runbook shows; the
-runbook stays the reference for acceptance criteria and the decision table.
+Run everything from the project root, inside the DTK environment.
 """
 from __future__ import annotations
 
@@ -36,28 +28,28 @@ import tarfile
 import time
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
-PROFILE_DIR = ROOT / "tools" / "profile"
+ROOT = Path(__file__).resolve().parents[2]
+PROFILE_DIR = Path(__file__).resolve().parent
 PROFILE_TOOL = PROFILE_DIR / "test_dpa4_inference_profile.py"
 ANALYZE_TOOL = PROFILE_DIR / "analysis" / "analyze_trace.py"
 
-# Server defaults (the four knobs the runbook says to adjust per machine).
-DEFAULT_MODEL_DIR = "/root/private_data/lipengfei/model/DPA4-OMol"
-DEFAULT_OUT = "/root/private_data/lipengfei/test_result/profile-plus"
-DEFAULT_WATER3000 = "/root/private_data/lipengfei/test_result/water_spce_3000.npz"
-DEFAULT_LMP_EXE = "/opt/lammps/bin/lmp"
-DEFAULT_MPI_EXE = "/opt/mpi/bin/mpirun"
-PLUS_PT_NAME = "DPA4-Plus-OMol25-100M-v20260820.pt"
-AIR_PT_NAME = "DPA4-Air-OMol25-100M-v20260820.pt"
 WATER_DATA = (ROOT.parent / "lammps" / "examples" / "rdf-adf" / "data.spce").resolve()
-
+WATER_TEMPLATE = PROFILE_DIR / "dpa4_water_profile.template"
 FE_DATA = PROFILE_DIR / "fe_bcc.data"
 FE_NPZ = PROFILE_DIR / "fe_bcc.npz"
 FE_TEMPLATE = PROFILE_DIR / "dpa4_fe_profile.template"
-WATER_TEMPLATE = PROFILE_DIR / "dpa4_water_profile.template"
+
+DEFAULT_MODEL_DIR = "/root/private_data/lipengfei/model/DPA4-OMol"
+PLUS_PT_NAME = "DPA4-Plus-OMol25-100M-v20260820.pt"
+AIR_PT_NAME = "DPA4-Air-OMol25-100M-v20260820.pt"
+DEFAULT_PT2 = "DPA4-Plus.pt2"
+DEFAULT_AIR_PT2 = "DPA4-Air.pt2"
+DEFAULT_WATER3000 = "/root/private_data/lipengfei/test_result/water_spce_3000.npz"
+DEFAULT_LMP_EXE = "/opt/lammps/bin/lmp"
+DEFAULT_MPI_EXE = "/opt/mpi/bin/mpirun"
 
 FE_TEMPLATE_TEXT = """\
-# DPA4 profiling template for the bcc Fe crystal (tools/run_profile_matrix.py).
+# DPA4 profiling template for the bcc Fe crystal (tools/profile_runner.py).
 # Profiling input only -- OMol25 models are molecular, forces on a metal are
 # out-of-distribution and carry no physical meaning. 20 steps x 0.25 fs never
 # rely on physical stability.
@@ -81,92 +73,44 @@ run ${steps}
 
 
 # --------------------------------------------------------------------------- #
-# scenario table
+# scenarios
 
 
 class Scenario:
     def __init__(self, name, mode, *, model, **kw):
         self.name = name
-        self.mode = mode
+        self.mode = mode          # dpa4 | lammps-single | lammps
         self.model = model
         self.__dict__.update(kw)
-
-
-def build_scenarios(cfg) -> list[Scenario]:
-    scenarios: list[Scenario] = []
-    if not cfg.skip_direct:
-        scenarios.append(Scenario("D1-plus-water3000", "dpa4",
-                                  model=cfg.plus_pt, npz=Path(cfg.water3000), device=0))
-        scenarios.append(Scenario("D2-plus-fe3456", "dpa4",
-                                  model=cfg.plus_pt, npz=FE_NPZ, device=0))
-    if not cfg.skip_triton:
-        # Official-Triton runs with the dense parity gate: each summary records
-        # triton_parity (energy/force/virial vs DP_TRITON_INFER=0) and
-        # triton.trace_evidence (official kernel hits in the trace).
-        parity = dict(triton_infer=cfg.triton_level, triton_parity=True)
-        scenarios.append(Scenario("D3-air-triton-water3000", "dpa4",
-                                  model=cfg.air_pt, npz=Path(cfg.water3000), device=0,
-                                  **parity))
-        scenarios.append(Scenario("D4-air-triton-fe3456", "dpa4",
-                                  model=cfg.air_pt, npz=FE_NPZ, device=0,
-                                  **parity))
-    if not cfg.skip_lammps:
-        common = dict(replicate=cfg.replicate, steps=cfg.steps,
-                      skip=cfg.profile_skip, calls=cfg.profile_calls)
-        first_gpu = cfg.gpu_ids[0]
-        scenarios.append(Scenario("L1-plus-water-single", "lammps-single",
-                                  model=cfg.plus_pt2, data=WATER_DATA,
-                                  template=WATER_TEMPLATE, gpus=[first_gpu], **common))
-        scenarios.append(Scenario("L2-plus-water-4r", "lammps",
-                                  model=cfg.plus_pt2, data=WATER_DATA,
-                                  template=WATER_TEMPLATE, gpus=list(cfg.gpu_ids),
-                                  mpi=cfg.mpi_exe, **common))
-        scenarios.append(Scenario("L3-plus-fe-single", "lammps-single",
-                                  model=cfg.plus_pt2, data=FE_DATA,
-                                  template=FE_TEMPLATE, gpus=[first_gpu], **common))
-        scenarios.append(Scenario("L4-plus-fe-4r", "lammps",
-                                  model=cfg.plus_pt2, data=FE_DATA,
-                                  template=FE_TEMPLATE, gpus=list(cfg.gpu_ids),
-                                  mpi=cfg.mpi_exe, **common))
-        if not cfg.skip_air:
-            scenarios.append(Scenario("L5-air-water-single", "lammps-single",
-                                      model=cfg.air_pt2, data=WATER_DATA,
-                                      template=WATER_TEMPLATE, gpus=[first_gpu], **common))
-            scenarios.append(Scenario("L6-air-water-4r", "lammps",
-                                      model=cfg.air_pt2, data=WATER_DATA,
-                                      template=WATER_TEMPLATE, gpus=list(cfg.gpu_ids),
-                                      mpi=cfg.mpi_exe, **common))
-    return scenarios
 
 
 def scenario_argv(sc: Scenario, cfg, out_dir: Path) -> list[str]:
     argv = [sys.executable, str(PROFILE_TOOL), sc.mode]
     if sc.mode == "dpa4":
         argv += ["--model-file", str(sc.model), "--input-npz", str(sc.npz),
-                  "--fixed-input", "--device", f"cuda:{sc.device}",
-                  "--output-dir", str(out_dir)]
+                 "--fixed-input", "--device", f"cuda:{sc.device}",
+                 "--output-dir", str(out_dir)]
         if getattr(sc, "triton_infer", None) is not None:
             argv += ["--triton-infer", str(sc.triton_infer), "--triton-parity"]
         return argv
     argv += ["--model-file", str(sc.model), "--data-file", str(sc.data),
              "--lammps-input", str(sc.template), "--lammps-exe", cfg.lammps_exe,
              "--gpu-ids", ",".join(map(str, sc.gpus)),
-             "--replicate", ",".join(map(str, sc.replicate)),
-             "--steps", str(sc.steps), "--profile-skip", str(sc.skip),
-             "--profile-calls", str(sc.calls), "--output-dir", str(out_dir)]
+             "--replicate", ",".join(map(str, cfg.replicate)),
+             "--steps", str(cfg.steps), "--profile-skip", str(cfg.profile_skip),
+             "--profile-calls", str(cfg.profile_calls), "--output-dir", str(out_dir)]
     if len(sc.gpus) > 1:
-        argv += ["--world-size", str(len(sc.gpus)), "--mpi-exe", str(sc.mpi)]
+        argv += ["--world-size", str(len(sc.gpus)), "--mpi-exe", cfg.mpi_exe]
     return argv
 
 
 # --------------------------------------------------------------------------- #
-# completion detection / output validation
+# resume detection / output validation (same layout the capture core writes)
 
 
 def direct_status(out_dir: Path):
     """(done, summary) for direct runs: latest summary with return_code 0."""
-    summaries = sorted(out_dir.glob("dpa4_*/dpa4_inference_profile_summary.json"))
-    for path in reversed(summaries):
+    for path in reversed(sorted(out_dir.glob("dpa4_*/dpa4_inference_profile_summary.json"))):
         try:
             data = json.loads(path.read_text())
         except json.JSONDecodeError:
@@ -194,19 +138,17 @@ def lammps_status(out_dir: Path, mode: str):
     return False, None, None
 
 
-def scenario_status(sc: Scenario, out_dir: Path):
+def scenario_status(sc: Scenario, out_dir: Path) -> bool:
     if sc.mode == "dpa4":
-        done, _ = direct_status(out_dir)
-        return done
-    done, _, _ = lammps_status(out_dir, sc.mode)
-    return done
+        return direct_status(out_dir)[0]
+    return lammps_status(out_dir, sc.mode)[0]
 
 
 def find_traces(sc: Scenario, out_dir: Path) -> list[Path]:
     """Traces to analyze, in rank order; empty when the run is not complete."""
     if sc.mode == "dpa4":
-        return [p for p in sorted(out_dir.glob("dpa4_*/dpa4_inference_trace.json"))][-1:]
-    done, run, _ = lammps_status(out_dir, sc.mode)
+        return sorted(out_dir.glob("dpa4_*/dpa4_inference_trace.json"))[-1:]
+    run = lammps_status(out_dir, sc.mode)[1]
     if run is None:
         return []
     traces = [p for p in sorted(run.glob("deepmd_profile_*.json"))
@@ -225,49 +167,46 @@ def find_traces(sc: Scenario, out_dir: Path) -> list[Path]:
 # phases
 
 
-def preflight(cfg) -> None:
+def preflight(cfg) -> list[int]:
+    """Hardware check; degrades cfg.gpu_ids when fewer GPUs are visible.
+
+    Returns the (possibly degraded) gpu id list. Called AFTER --dry-run so
+    local dry-runs never need torch.
+    """
     import torch
 
     if not (torch.cuda.is_available() and torch.version.hip):
         raise SystemExit("preflight: torch is not a HIP/DCU build -- run inside "
-                         "`source /opt/dtk/env.sh` (runbook §0)")
+                         "`source /opt/dtk/env.sh`")
     count = torch.cuda.device_count()
     print(f"preflight: torch {torch.__version__} | hip {torch.version.hip} | "
           f"{count} devices | {torch.cuda.get_device_name(0)}")
     if count < len(cfg.gpu_ids):
         print(f"preflight: {len(cfg.gpu_ids)} GPUs requested but {count} visible; "
-              f"degrading 4-rank scenarios to {count} ranks")
+              f"degrading multi-rank scenarios to {count} ranks")
         cfg.gpu_ids = list(range(count))
-    missing = []
-    if not cfg.skip_lammps:
-        missing += [p for p in [Path(cfg.lammps_exe), WATER_DATA] if not Path(p).exists()]
-        if len(cfg.gpu_ids) > 1 and not Path(cfg.mpi_exe).exists():
-            raise SystemExit(f"preflight: MPI launcher missing: {cfg.mpi_exe}")
-    if not cfg.skip_direct:
-        missing += [p for p in [cfg.plus_pt, Path(cfg.water3000)] if not Path(p).exists()]
-    if not cfg.skip_triton:
-        # D3 uses the water3000 NPZ, D4 the generated Fe system; both need Air.
-        missing += [p for p in [cfg.air_pt, Path(cfg.water3000)] if not Path(p).exists()]
-    if not (cfg.skip_lammps or cfg.skip_air):
-        missing += [p for p in [cfg.air_pt] if not Path(p).exists()]
-    if missing:
-        raise SystemExit(f"preflight: missing inputs: {[str(m) for m in missing]}")
+    return cfg.gpu_ids
 
 
 def with_comm_ok(pt2: Path) -> bool:
     import zipfile
 
     with zipfile.ZipFile(pt2) as zf:
-        names = zf.namelist()
-    return any(n.endswith("model/extra/forward_lower_with_comm.pt2") for n in names)
+        return any(n.endswith("model/extra/forward_lower_with_comm.pt2")
+                   for n in zf.namelist())
 
 
-def ensure_pt2(pt: Path, pt2: Path, cfg, log_dir: Path) -> None:
+def ensure_pt2(pt: Path, pt2: Path, cfg, log_dir: Path, *, require_with_comm: bool) -> Path:
+    """Freeze the .pt checkpoint into a .pt2 (AOTI) and verify with-comm.
+
+    ``require_with_comm`` comes from the entrypoint: multi-rank LAMMPS needs the
+    artifact (ranks communicate), single-rank runs continue with a warning.
+    """
     label = pt2.stem
     if pt2.exists() and not cfg.force:
         if with_comm_ok(pt2):
-            print(f"freeze: {label}: {pt2} exists with with-comm artifact -- skip")
-            return
+            print(f"freeze: {label}: {pt2} exists with with-comm -- skip")
+            return pt2
         print(f"freeze: {label}: exists but without with-comm -- re-freezing")
     dp = shutil.which("dp")
     argv = ([dp, "--pt", "freeze", "-m", str(pt), "-o", str(pt2)] if dp else
@@ -283,19 +222,33 @@ def ensure_pt2(pt: Path, pt2: Path, cfg, log_dir: Path) -> None:
         sys.stdout.write(log.read_text()[-4000:])
         raise SystemExit(f"freeze failed for {label} (rc={rc})")
     if not with_comm_ok(pt2):
-        # multi-rank scenarios require it; single-rank runs can continue.
-        if any(len(sc.gpus) > 1 for sc in build_scenarios(cfg) if hasattr(sc, "gpus")):
-            raise SystemExit(
-                f"{pt2} has no model/extra/forward_lower_with_comm.pt2; SeZM should "
-                f"auto-export it -- attach freeze-{label}.log (runbook §1)")
+        message = (f"{pt2} has no model/extra/forward_lower_with_comm.pt2; SeZM "
+                   f"should auto-export it -- attach freeze-{label}.log")
+        if require_with_comm:
+            raise SystemExit(message)
         print(f"freeze: {label}: WARNING -- no with-comm artifact; single-rank only")
+    return pt2
+
+
+def _validate_fe_artifacts() -> bool:
+    if not all(p.exists() for p in (FE_DATA, FE_NPZ, FE_TEMPLATE)):
+        return False
+    sys.path.insert(0, str(PROFILE_DIR))
+    import numpy as np
+    import test_dpa4_inference_profile as tool
+
+    a = tool._read_lammps_system(FE_DATA)
+    b = tool._load_npz_system(FE_NPZ)
+    if not (np.allclose(a[0], b[0]) and np.allclose(np.asarray(a[2]), np.asarray(b[2]))
+            and tool._lammps_atom_count(FE_DATA) == 3456):
+        return False
+    tool._validate_lammps_template(FE_TEMPLATE.read_text(), (2, 2, 2))
+    return True
 
 
 def generate_fe(cfg) -> None:
-    files_ok = all(p.exists() for p in (FE_DATA, FE_NPZ, FE_TEMPLATE))
-    if files_ok and not cfg.force:
-        validated = _validate_fe_artifacts()
-        if validated:
+    if all(p.exists() for p in (FE_DATA, FE_NPZ, FE_TEMPLATE)) and not cfg.force:
+        if _validate_fe_artifacts():
             print("fe-system: data/npz/template present and round-trip OK -- skip")
             return
     import numpy as np
@@ -331,31 +284,15 @@ def generate_fe(cfg) -> None:
         raise SystemExit("fe-system: round-trip validation failed")
 
 
-def _validate_fe_artifacts() -> bool:
-    if not all(p.exists() for p in (FE_DATA, FE_NPZ, FE_TEMPLATE)):
-        return False
-    sys.path.insert(0, str(PROFILE_DIR))
-    import numpy as np
-    import test_dpa4_inference_profile as tool
-
-    a = tool._read_lammps_system(FE_DATA)
-    b = tool._load_npz_system(FE_NPZ)
-    if not (np.allclose(a[0], b[0]) and np.allclose(np.asarray(a[2]), np.asarray(b[2]))
-            and tool._lammps_atom_count(FE_DATA) == 3456):
-        return False
-    tool._validate_lammps_template(FE_TEMPLATE.read_text(), (2, 2, 2))
-    return True
-
-
 def run_scenario(sc: Scenario, cfg, out_dir: Path, log_path: Path) -> dict:
     argv = scenario_argv(sc, cfg, out_dir)
-    print(f"\n=== {sc.name}: {' '.join(argv[:3])} ... (log {log_path})")
+    print(f"\n=== {sc.name}: {argv[2]} ... (log {log_path})")
     started = time.perf_counter()
     with log_path.open("w") as fh:
         rc = subprocess.run(argv, cwd=ROOT, stdout=fh,
                             stderr=subprocess.STDOUT).returncode
-    elapsed = time.perf_counter() - started
-    record = {"command": argv, "return_code": rc, "elapsed_seconds": round(elapsed, 1)}
+    record = {"command": argv, "return_code": rc,
+              "elapsed_seconds": round(time.perf_counter() - started, 1)}
     if sc.mode == "dpa4":
         done, summary = direct_status(out_dir)
         record["complete"] = done
@@ -377,7 +314,9 @@ def analyze_scenario(sc: Scenario, out_dir: Path) -> dict:
     traces = find_traces(sc, out_dir)
     record = {"traces": [str(t) for t in traces], "analyses": []}
     for i, trace in enumerate(traces):
-        suffix = "analysis.json" if (sc.mode == "dpa4" or len(trace.name.split("_rank")) == 1) \
+        # single-rank trace files carry no _rank suffix; keep their old name
+        suffix = "analysis.json" if (sc.mode == "dpa4"
+                                     or len(trace.name.split("_rank")) == 1) \
             else f"analysis-rank{i}.json"
         out_json = out_dir / suffix
         argv = [sys.executable, str(ANALYZE_TOOL), str(trace), "--json", str(out_json)]
@@ -397,54 +336,81 @@ def pack(out_dir: Path) -> Path:
 
 
 # --------------------------------------------------------------------------- #
+# shared CLI + main loop
 
 
-def build_arg_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+def add_common_args(p: argparse.ArgumentParser, *, multi: bool) -> None:
+    p.add_argument("--model-file", default=None,
+                   help=f".pt checkpoint for both entrypoints (default {DEFAULT_MODEL_DIR}/{PLUS_PT_NAME})")
+    p.add_argument("--pt2", default=None,
+                   help=f"target .pt2 (default {DEFAULT_MODEL_DIR}/{DEFAULT_PT2}; frozen on demand)")
     p.add_argument("--model-dir", default=DEFAULT_MODEL_DIR)
-    p.add_argument("--out", default=DEFAULT_OUT, help="output root (manifest lives here)")
     p.add_argument("--water3000", default=DEFAULT_WATER3000,
-                   help="3000-atom water NPZ used by D1 and D3 (old Air trace input)")
+                   help="3000-atom water NPZ for the direct-inference scenarios")
     p.add_argument("--lammps-exe", default=DEFAULT_LMP_EXE)
-    p.add_argument("--mpi-exe", default=DEFAULT_MPI_EXE)
-    p.add_argument("--gpu-ids", default="0,1,2,3",
-                   help="visible GPU indices for the 4-rank scenarios")
-    p.add_argument("--replicate", default="2,2,2")
+    p.add_argument("--replicate", default="2,2,2",
+                   help="same replication for single and multi so the global atom count matches")
     p.add_argument("--steps", type=int, default=20)
     p.add_argument("--profile-skip", dest="profile_skip", type=int, default=5)
     p.add_argument("--profile-calls", dest="profile_calls", type=int, default=10)
-    p.add_argument("--skip-direct", action="store_true", help="drop D1/D2")
-    p.add_argument("--skip-triton", action="store_true", help="drop D3/D4 official-Triton parity runs")
-    p.add_argument("--triton-level", type=int, default=2, choices=(1, 2, 3),
-                   help="DP_TRITON_INFER level for D3/D4 (default 2)")
-    p.add_argument("--skip-lammps", action="store_true", help="drop L1..L6")
-    p.add_argument("--skip-air", action="store_true", help="drop L5/L6 control")
+    p.add_argument("--out", default=None, help="output root (manifest lives here)")
     p.add_argument("--no-analysis", dest="analysis", action="store_false")
     p.add_argument("--no-pack", dest="pack", action="store_false")
     p.add_argument("--force", action="store_true", help="rerun completed runs too")
     p.add_argument("--dry-run", action="store_true",
                    help="print the plan and every command; execute nothing")
-    return p
+    if multi:
+        p.add_argument("--mpi-exe", default=DEFAULT_MPI_EXE)
+        p.add_argument("--gpu-ids", default="0,1",
+                       help="visible GPU indices; the count IS the rank count (2/4/8...)")
 
 
-def main() -> int:
-    args = build_arg_parser().parse_args()
-    cfg = args
-    cfg.gpu_ids = [int(x) for x in args.gpu_ids.split(",") if x]
-    cfg.replicate = tuple(int(x) for x in args.replicate.split(",") if x)
-    model_dir = Path(cfg.model_dir)
-    cfg.plus_pt = model_dir / PLUS_PT_NAME
-    cfg.air_pt = model_dir / AIR_PT_NAME
-    cfg.plus_pt2 = model_dir / "DPA4-Plus.pt2"
-    cfg.air_pt2 = model_dir / "DPA4-Air.pt2"
+def finalize_cfg(args):
+    model_dir = Path(args.model_dir)
+    if args.model_file is None:
+        args.model_file = str(model_dir / PLUS_PT_NAME)
+    if args.pt2 is None:
+        args.pt2 = str(model_dir / DEFAULT_PT2)
+    args.air_pt = model_dir / AIR_PT_NAME
+    args.air_pt2 = model_dir / DEFAULT_AIR_PT2
+    args.gpu_ids = [int(x) for x in
+                    (args.gpu_ids.split(",") if hasattr(args, "gpu_ids") else "0")
+                    if x.strip()]
+    args.replicate = tuple(int(x) for x in args.replicate.split(",") if x)
+    return args
 
-    scenarios = build_scenarios(cfg)
-    out_dir = Path(cfg.out).resolve()
-    print(f"plan: {len(scenarios)} scenarios -> {out_dir}")
+
+def _scenario_inputs(scenarios: list[Scenario], cfg) -> list[Path]:
+    inputs: set[Path] = set()
     for sc in scenarios:
-        print(f"  - {sc.name:22s} {sc.mode}")
+        inputs.add(Path(sc.model))
+        if sc.mode == "dpa4":
+            inputs.add(Path(sc.npz))
+        else:
+            inputs |= {Path(sc.data), Path(sc.template)}
+    if any(sc.mode != "dpa4" for sc in scenarios):
+        inputs.add(Path(cfg.lammps_exe))
+        if any(len(sc.gpus) > 1 for sc in scenarios):
+            inputs.add(Path(cfg.mpi_exe))
+    return sorted(inputs)
 
-    if args.dry_run:
+
+def run_matrix(build_fn, cfg, *, freeze_targets, need_mpi: bool,
+               require_with_comm: bool, default_out: str) -> int:
+    """Shared main loop. ``build_fn(cfg) -> list[Scenario]`` is called once
+    (dry-run/plan) and again after preflight, so GPU degradation renames the
+    multi-rank scenarios coherently."""
+    out_dir = Path(cfg.out or default_out).resolve()
+
+    scenarios = build_fn(cfg)
+
+    def print_plan():
+        print(f"plan: {len(scenarios)} scenarios -> {out_dir}")
+        for sc in scenarios:
+            print(f"  - {sc.name:24s} {sc.mode}")
+    print_plan()
+
+    if cfg.dry_run:
         for sc in scenarios:
             print("\n" + " ".join(scenario_argv(sc, cfg, out_dir / sc.name)))
         print("\ndry-run: nothing executed")
@@ -456,28 +422,30 @@ def main() -> int:
                 "scenarios": {}}
     if manifest_path.exists() and not cfg.force:
         try:
-            previous = json.loads(manifest_path.read_text())
-            manifest["scenarios"] = previous.get("scenarios", {})
+            manifest["scenarios"] = json.loads(manifest_path.read_text()).get("scenarios", {})
         except json.JSONDecodeError:
             pass
 
     def save_manifest():
         manifest_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n")
 
+    before = list(cfg.gpu_ids)
     preflight(cfg)
+    if cfg.gpu_ids != before:  # degraded: rebuild so scenario names match ranks
+        scenarios = build_fn(cfg)
+        print_plan()
 
-    # freeze the .pt2 artifacts the matrix needs
-    freeze_targets = []
-    if not cfg.skip_lammps:
-        freeze_targets.append((cfg.plus_pt, cfg.plus_pt2))
-        if not cfg.skip_air:
-            freeze_targets.append((cfg.air_pt, cfg.air_pt2))
+    missing = [p for p in _scenario_inputs(scenarios, cfg) if not p.exists()]
+    if missing:
+        raise SystemExit(f"preflight: missing inputs: {[str(m) for m in missing]}")
+
     for pt, pt2 in freeze_targets:
-        ensure_pt2(pt, pt2, cfg, out_dir)
+        pt2 = ensure_pt2(Path(pt), Path(pt2), cfg, out_dir,
+                         require_with_comm=require_with_comm)
         manifest[f"pt2::{pt2.name}"] = str(pt2)
-    save_manifest()
-
-    if any(sc.npz == FE_NPZ if sc.mode == "dpa4" else sc.data == FE_DATA
+    if freeze_targets:
+        save_manifest()
+    if any((sc.npz == FE_NPZ if sc.mode == "dpa4" else sc.data == FE_DATA)
            for sc in scenarios):
         generate_fe(cfg)
 
@@ -490,32 +458,24 @@ def main() -> int:
         record = run_scenario(sc, cfg, sc_dir, sc_dir / "launch.log")
         manifest["scenarios"][sc.name] = record
         save_manifest()
-        status = "OK" if record.get("complete") else "FAILED"
-        print(f"=== {sc.name}: {status} in {record['elapsed_seconds']} s "
-              f"(rc={record['return_code']})")
+        print(f"=== {sc.name}: {'OK' if record.get('complete') else 'FAILED'} "
+              f"in {record['elapsed_seconds']} s (rc={record['return_code']})")
 
     if cfg.analysis:
         for sc in scenarios:
-            sc_dir = out_dir / sc.name
-            if not scenario_status(sc, sc_dir):
+            if not scenario_status(sc, out_dir / sc.name):
                 continue
             rec = manifest["scenarios"].setdefault(sc.name, {})
-            rec["analysis"] = analyze_scenario(sc, sc_dir)
+            rec["analysis"] = analyze_scenario(sc, out_dir / sc.name)
             save_manifest()
 
     print("\nsummary")
     for sc in scenarios:
         rec = manifest["scenarios"].get(sc.name, {})
-        print(f"  {sc.name:22s} {'OK' if rec.get('complete') else 'failed/absent':14s} "
+        print(f"  {sc.name:24s} {'OK' if rec.get('complete') else 'failed/absent':12s} "
               f"{rec.get('elapsed_seconds', '-')} s")
     if cfg.pack:
         pack(out_dir)
-    print("\nbring back: the tar above, plus the execution list in manifest.json "
-          "(one line per scenario). Check runbook §7 for what to keep when traces "
-          "are too big, and §3: D2 finiteness of energy/force is a manual gate "
-          "before trusting Fe timings.")
+    print("\nnext: bring back the tar + manifest.json; then check D2 (Fe direct "
+          "inference) energy/force finiteness before trusting Fe timings.")
     return 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())

@@ -1,5 +1,7 @@
 # DPA4 热点分析：三种场景
 
+> 注：入口是 [run_profile_single.py](run_profile_single.py)（单机）与 [run_profile_multi.py](run_profile_multi.py)（多卡），共享 `tools/profile_runner.py`；[run_profile.sh](run_profile.sh) 一键启动（`single` / `multi` / `all`）。
+
 从项目根目录执行下面命令。三种场景均测试原始 DeepMD：直接模式调用 `deepmd.infer.DeepPot`，由 DeepMD 自动选择 `pt` 或 `pt_expt` 等后端；LAMMPS 使用 DeepMD 导出模型及 C++ 后端。测试入口不导入本仓库模型适配器，也不加载本仓库 HIP 算子扩展。这里分析热点，不计算加速比；采集墙钟耗时包含 profiler 开销。
 
 ## 附带的水体系输入
@@ -109,7 +111,7 @@ summary 新增两块内容：
 - `triton.trace_evidence`（带 `--profile` 时）：从**已安装的 DeepMD** 的 sezm/dpa1/env_mat Triton 模块收集 JIT kernel 名（不从 trace 里猜，ATen 也有 `*_kernel` 符号），与 Chrome trace 的 device kernel 事件对表，给出命中 kernel 的调用次数与设备耗时。`matched_kernel_count == 0` 且注册表非空时，note 明确写"该次跑的是稠密参考路径"，调优结论作废。
 - `bmm_attribution`（`--bmm-attribution`，需 `--profile`）：把 `aten::bmm/mm/matmul/addmm` 按"op + 输入形状 + DeepMD 栈帧"分组计数。栈帧取含 `deepmd/pt/` 或 `deepmd/pt_expt/` 的第一个 frame；找不到记 `?`，不推断。计数含 ATen 嵌套包装（不是设备 launch 数）。用于把"gemm 族均值"拆成逐形状站点（配套 [docs/gemm.md](../../docs/gemm.md) 的归因入口）。
 
-不一致时 summary 写 `return_code: 2` 并抛错退出；`run_profile_matrix.py` 据此把场景标为 FAILED，rerun 会重跑而不是跳过。矩阵脚本新增 D3/D4（Air + 官方 Triton + parity）两个场景，`--triton-level` 选级别（默认 2），`--skip-triton` 可去掉。
+不一致时 summary 写 `return_code: 2` 并抛错退出；`run_profile_single.py` 据此把场景标为 FAILED，rerun 会重跑而不是跳过。单机入口新增 D3/D4（Air + 官方 Triton + parity）两个场景，`--triton-level` 选级别（默认 2），`--skip-triton` 可去掉。
 
 ### 已移除：融合接缝 A/B（`--fused`）
 

@@ -1,6 +1,6 @@
 # RUNBOOK：LAMMPS+DeepMD 单机/单机多卡 profiling（DPA4-Plus，水 + bcc Fe 双体系）
 
-**本文档自包含**：Fe 体系与模板由 §2 的内嵌脚本当场生成，其余只依赖服务器上已有的东西（myproject checkout、相邻 lammps 仓库、DPA4-OMol 模型、`/opt` 下二进制）。从头到尾按节执行即可。所有命令从服务器上 **myproject 项目根目录**发出（与 `tests/deepmd/profile/README.md` 其余场景同约定）。
+**本文档自包含**：Fe 体系与模板由 §2 的内嵌脚本当场生成，其余只依赖服务器上已有的东西（myproject checkout、相邻 lammps 仓库、DPA4-OMol 模型、`/opt` 下二进制）。从头到尾按节执行即可。所有命令从服务器上 **myproject 项目根目录**发出（与 `tools/profile/README.md` 其余场景同约定）。
 
 回答两个问题：**SO(2) 卷积的 megakernel 应该怎么做（span 边界、驻留预算、要不要 launch 合并与通信重叠），以及适不适合做**。
 
@@ -26,12 +26,13 @@
 
 ## 0. 变量与预检
 
-本 runbook 的**可执行版**是 `tools/run_profile_matrix.py`：同一矩阵、同一命令，断点续跑（已完成的场景自动跳过），逐场景写 `<OUT>/manifest.json`，跑完自动做 §7 的分析与打包。用法：
+本 runbook 的**可执行版**是 `tools/profile/run_profile.sh`（启动器）：一行命令跑 `run_profile_single.py`（单机：直推 D1–D4 + 单卡 L1/L3/L5）和 `run_profile_multi.py`（多卡：L2/L4/L6，rank 数 = `--gpu-ids` 个数，场景名带 `2r/4r/8r`），共享 `tools/profile/profile_runner.py`（冻结 / Fe 生成 / 续跑 / 分析 / 打包）。断点续跑（已完成的场景自动跳过），逐场景写 `<OUT>/manifest.json`。用法：
 
 ```bash
 source /opt/dtk/env.sh
-python3 tools/run_profile_matrix.py            # 全矩阵；--dry-run 只打印计划
-python3 tools/run_profile_matrix.py --skip-air # 少跑 L5/L6 对照组
+bash tools/profile/run_profile.sh                             # all：先单机后两卡
+bash tools/profile/run_profile.sh multi --gpu-ids 0,1,2,3     # 4/8 卡改这里
+bash tools/profile/run_profile.sh single --skip-air --dry-run # 参数透传给入口
 ```
 
 命令参数（`--model-dir/--out/--water3000/--lammps-exe/--mpi-exe/--gpu-ids/--replicate` 等）与下面的变量一一对应；手动逐节执行时仍按本文档走。
@@ -58,12 +59,12 @@ PY
 command -v dp || echo "dp 不在 PATH：§1 有备选写法"
 ls /opt/mpi/bin/mpirun
 ls ../lammps/examples/rdf-adf/data.spce \
-   tests/deepmd/profile/dpa4_water_profile.template
+   tools/profile/dpa4_water_profile.template
 ls "$WATER3000" "$MODEL_DIR/DPA4-Plus-OMol25-100M-v20260820.pt" \
    "$MODEL_DIR/DPA4-Air-OMol25-100M-v20260820.pt"
 ```
 
-预检不过的处置：直推模式若报 `Failed to load libcuda.so` 见 `tests/deepmd/profile/README.md` 的排查节（不阻塞 LAMMPS 场景）；设备名不是 `K500SM_AI`（pod 换过）时给直推命令加 `--expected-dcu-name ''`；`device_count()` 不足 4 时把 4-rank 场景的 `--gpu-ids/--world-size` 降成实际卡数。
+预检不过的处置：直推模式若报 `Failed to load libcuda.so` 见 `tools/profile/README.md` 的排查节（不阻塞 LAMMPS 场景）；设备名不是 `K500SM_AI`（pod 换过）时给直推命令加 `--expected-dcu-name ''`；`device_count()` 不足 4 时把 4-rank 场景的 `--gpu-ids/--world-size` 降成实际卡数。
 
 ## 1. 冻结 .pt2（Plus 与 Air）并验证 with-comm artifact
 
@@ -82,7 +83,7 @@ python3 -m zipfile -l "$MODEL_DIR/DPA4-Air.pt2"   | grep -E 'forward_lower_with_
 
 ## 2. Fe 体系与模板（本节生成，只依赖 numpy）
 
-以下两段在项目根目录执行；生成物落在 `tests/deepmd/profile/`（与其它 profiling 输入同处）。bcc 参数取 α-Fe 室温晶格常数 2.8665 Å，12×12×12 惯用胞 = 3 456 原子。生成脚本（含用 profile 工具自带解析器的往返自检）已在 macOS+CPU torch 2.8 上验证通过。
+以下两段在项目根目录执行；生成物落在 `tools/profile/`（与其它 profiling 输入同处）。bcc 参数取 α-Fe 室温晶格常数 2.8665 Å，12×12×12 惯用胞 = 3 456 原子。生成脚本（含用 profile 工具自带解析器的往返自检）已在 macOS+CPU torch 2.8 上验证通过。
 
 ```bash
 # 2a. 生成 fe_bcc.data（LAMMPS 输入）+ fe_bcc.npz（直推输入，内嵌 type_map=['Fe']）
@@ -91,7 +92,7 @@ import sys
 from pathlib import Path
 import numpy as np
 
-PROFILE = Path("tests/deepmd/profile")
+PROFILE = Path("tools/profile")
 CELLS, ALAT, RCUT = 12, 2.8665, 6.0          # 12^3 惯用胞 × 2 原子；模型 rcut=6 Å
 
 axis = np.arange(CELLS, dtype=np.float64) * ALAT
@@ -130,7 +131,7 @@ print("round-trip: data/npz 双解析一致 OK")
 PY
 
 # 2b. Fe 的 LAMMPS 模板（金属体系：无键角项，DeepMD pair 是唯一相互作用）
-cat > tests/deepmd/profile/dpa4_fe_profile.template <<'EOF'
+cat > tools/profile/dpa4_fe_profile.template <<'EOF'
 # DPA4 profiling template for the bcc Fe crystal (runbook §2a).
 # Profiling input only -- OMol25 models are molecular, forces on a metal are
 # out-of-distribution and carry no physical meaning. 20 steps x 0.25 fs never
@@ -156,9 +157,9 @@ EOF
 # 验收：模板必须过工具合约（这是 2b 段的可执行检查）
 python3 - <<'PY'
 import sys; from pathlib import Path
-sys.path.insert(0, "tests/deepmd/profile")
+sys.path.insert(0, "tools/profile")
 import test_dpa4_inference_profile as tool
-tool._validate_lammps_template(Path("tests/deepmd/profile/dpa4_fe_profile.template").read_text(), (2, 2, 2))
+tool._validate_lammps_template(Path("tools/profile/dpa4_fe_profile.template").read_text(), (2, 2, 2))
 print("template contract: PASS")
 PY
 ```
@@ -170,15 +171,15 @@ Fe 是 OMol25 的**分布外**体系：力无物理意义，本轮只测时间�
 
 ```bash
 # D1: Plus + 水 3000（与旧 Air trace 完全同形）
-python3 tests/deepmd/profile/test_dpa4_inference_profile.py dpa4 \
+python3 tools/profile/test_dpa4_inference_profile.py dpa4 \
   --model-file "$MODEL_DIR/DPA4-Plus-OMol25-100M-v20260820.pt" \
   --input-npz "$WATER3000" --fixed-input --device cuda:0 \
   --output-dir "$OUT/D1-plus-water3000"
 
 # D2: Plus + Fe 3456 —— 先跑它：能量/力有限是 Fe 进 LAMMPS 的门
-python3 tests/deepmd/profile/test_dpa4_inference_profile.py dpa4 \
+python3 tools/profile/test_dpa4_inference_profile.py dpa4 \
   --model-file "$MODEL_DIR/DPA4-Plus-OMol25-100M-v20260820.pt" \
-  --input-npz tests/deepmd/profile/fe_bcc.npz --fixed-input --device cuda:0 \
+  --input-npz tools/profile/fe_bcc.npz --fixed-input --device cuda:0 \
   --output-dir "$OUT/D2-plus-fe3456"
 ```
 
@@ -186,20 +187,20 @@ python3 tests/deepmd/profile/test_dpa4_inference_profile.py dpa4 \
 
 ## 3b. 官方 Triton 直推 + parity 门（D3、D4）
 
-`run_profile_matrix.py` 默认把这两个场景排在 D1/D2 之后（`--skip-triton` 可去掉，`--triton-level` 选级别，默认 2）。手动执行时在 D1/D2 的命令上加 `--triton-infer 2 --triton-parity`，模型换 Air：
+`run_profile_single.py` 默认把这两个场景排在 D1/D2 之后（`--skip-triton` 可去掉，`--triton-level` 选级别，默认 2）。手动执行时在 D1/D2 的命令上加 `--triton-infer 2 --triton-parity`，模型换 Air：
 
 ```bash
 # D3: Air + 水 3000（与旧 Air trace 同形，但走官方 Triton kernel）
-python3 tests/deepmd/profile/test_dpa4_inference_profile.py dpa4 \
+python3 tools/profile/test_dpa4_inference_profile.py dpa4 \
   --model-file "$MODEL_DIR/DPA4-Air-OMol25-100M-v20260820.pt" \
   --input-npz "$WATER3000" --fixed-input --device cuda:0 \
   --triton-infer 2 --triton-parity \
   --output-dir "$OUT/D3-air-triton-water3000"
 
 # D4: Air + Fe 3456 —— parity 通过 + 能量/力有限才进 LAMMPS 的 Triton 语境
-python3 tests/deepmd/profile/test_dpa4_inference_profile.py dpa4 \
+python3 tools/profile/test_dpa4_inference_profile.py dpa4 \
   --model-file "$MODEL_DIR/DPA4-Air-OMol25-100M-v20260820.pt" \
-  --input-npz tests/deepmd/profile/fe_bcc.npz --fixed-input --device cuda:0 \
+  --input-npz tools/profile/fe_bcc.npz --fixed-input --device cuda:0 \
   --triton-infer 2 --triton-parity \
   --output-dir "$OUT/D4-air-triton-fe3456"
 ```
@@ -215,19 +216,19 @@ python3 tests/deepmd/profile/test_dpa4_inference_profile.py dpa4 \
 
 ```bash
 # L1: Plus + 水 36 000
-python3 tests/deepmd/profile/test_dpa4_inference_profile.py lammps-single \
+python3 tools/profile/test_dpa4_inference_profile.py lammps-single \
   --model-file "$MODEL_DIR/DPA4-Plus.pt2" \
   --data-file ../lammps/examples/rdf-adf/data.spce \
-  --lammps-input tests/deepmd/profile/dpa4_water_profile.template \
+  --lammps-input tools/profile/dpa4_water_profile.template \
   --lammps-exe /opt/lammps/bin/lmp --gpu-ids 0 \
   --replicate 2,2,2 --steps 20 --profile-skip 5 --profile-calls 10 \
   --output-dir "$OUT/L1-plus-water-single"
 
 # L3: Plus + Fe 27 648
-python3 tests/deepmd/profile/test_dpa4_inference_profile.py lammps-single \
+python3 tools/profile/test_dpa4_inference_profile.py lammps-single \
   --model-file "$MODEL_DIR/DPA4-Plus.pt2" \
-  --data-file tests/deepmd/profile/fe_bcc.data \
-  --lammps-input tests/deepmd/profile/dpa4_fe_profile.template \
+  --data-file tools/profile/fe_bcc.data \
+  --lammps-input tools/profile/dpa4_fe_profile.template \
   --lammps-exe /opt/lammps/bin/lmp --gpu-ids 0 \
   --replicate 2,2,2 --steps 20 --profile-skip 5 --profile-calls 10 \
   --output-dir "$OUT/L3-plus-fe-single"
@@ -246,20 +247,20 @@ python3 tests/deepmd/profile/test_dpa4_inference_profile.py lammps-single \
 
 ```bash
 # L2: Plus + 水 36 000，4 rank
-python3 tests/deepmd/profile/test_dpa4_inference_profile.py lammps \
+python3 tools/profile/test_dpa4_inference_profile.py lammps \
   --model-file "$MODEL_DIR/DPA4-Plus.pt2" \
   --data-file ../lammps/examples/rdf-adf/data.spce \
-  --lammps-input tests/deepmd/profile/dpa4_water_profile.template \
+  --lammps-input tools/profile/dpa4_water_profile.template \
   --lammps-exe /opt/lammps/bin/lmp --mpi-exe /opt/mpi/bin/mpirun \
   --gpu-ids 0,1,2,3 --world-size 4 --replicate 2,2,2 \
   --steps 20 --profile-skip 5 --profile-calls 10 \
   --output-dir "$OUT/L2-plus-water-4r"
 
 # L4: Plus + Fe 27 648，4 rank
-python3 tests/deepmd/profile/test_dpa4_inference_profile.py lammps \
+python3 tools/profile/test_dpa4_inference_profile.py lammps \
   --model-file "$MODEL_DIR/DPA4-Plus.pt2" \
-  --data-file tests/deepmd/profile/fe_bcc.data \
-  --lammps-input tests/deepmd/profile/dpa4_fe_profile.template \
+  --data-file tools/profile/fe_bcc.data \
+  --lammps-input tools/profile/dpa4_fe_profile.template \
   --lammps-exe /opt/lammps/bin/lmp --mpi-exe /opt/mpi/bin/mpirun \
   --gpu-ids 0,1,2,3 --world-size 4 --replicate 2,2,2 \
   --steps 20 --profile-skip 5 --profile-calls 10 \
@@ -279,18 +280,18 @@ python3 tests/deepmd/profile/test_dpa4_inference_profile.py lammps \
 # 注意必须挑掉 .summary.json（工具一次只吃一份 trace）：
 
 # 直推（产出目录形如 $OUT/D1-plus-water3000/dpa4_<ns>/）：
-python3 tests/deepmd/profile/analysis/analyze_trace.py \
+python3 tools/profile/analysis/analyze_trace.py \
   $(ls "$OUT/D1-plus-water3000"/dpa4_*/dpa4_inference_trace.json) \
   --json "$OUT/D1-plus-water3000/analysis.json"
 
 # LAMMPS 单卡（单 rank 的 trace 不带 rank 后缀）：
-python3 tests/deepmd/profile/analysis/analyze_trace.py \
+python3 tools/profile/analysis/analyze_trace.py \
   $(ls "$OUT/L1-plus-water-single"/lammps-single/run_*/deepmd_profile_*.json \
     | grep -v '\.summary\.json$' | head -1) \
   --json "$OUT/L1-plus-water-single/analysis-rank0.json"
 
 # LAMMPS 4 rank（每 rank 一份；对 rank0 示例，其余 rank 换 _rank0_ 为 _rank1_ 等）：
-python3 tests/deepmd/profile/analysis/analyze_trace.py \
+python3 tools/profile/analysis/analyze_trace.py \
   $(ls "$OUT/L2-plus-water-4r"/lammps/run_*/deepmd_profile_*.json \
     | grep -v '\.summary\.json$' | grep _rank0_ | head -1) \
   --json "$OUT/L2-plus-water-4r/analysis-rank0.json"
@@ -324,7 +325,7 @@ tar czf "$OUT-results.tar.gz" -C "$(dirname "$OUT")" "$(basename "$OUT")"
 
 | 症状 | 处置 |
 | --- | --- |
-| 直推报 `Failed to load libcuda.so` | 见 `tests/deepmd/profile/README.md` 的排查节；不阻塞 LAMMPS 场景（走 `.pt2` C++ 路径） |
+| 直推报 `Failed to load libcuda.so` | 见 `tools/profile/README.md` 的排查节；不阻塞 LAMMPS 场景（走 `.pt2` C++ 路径） |
 | 设备名不是 K500SM_AI | 直推命令加 `--expected-dcu-name ''` |
 | `dp freeze` 找不到命令/参数名 | `python3 -m deepmd.pt.entrypoint.main freeze -m ... -o ...` |
 | freeze 出的 .pt2 无 with-comm | SeZM 应自动生成；贴 freeze 全日志回来 |
