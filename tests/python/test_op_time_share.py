@@ -15,7 +15,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-_ANALYSIS = Path(__file__).resolve().parents[1] / "deepmd" / "profile" / "analysis"
+_ANALYSIS = Path(__file__).resolve().parents[2] / "tools" / "profile" / "analysis"
 _SPEC = importlib.util.spec_from_file_location("op_time_share", _ANALYSIS / "op_time_share.py")
 op_time_share = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(op_time_share)

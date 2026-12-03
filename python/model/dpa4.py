@@ -1,61 +1,20 @@
-"""DeepMD-backed inference facade with this project's fused operator seams.
+"""DeepMD-backed inference facade.
 
 DeepMD-kit owns the DPA4/SeZM model graph, checkpoint loading, neighbour lists,
-energy, forces and virial; this module only adds two things on top of
-``deepmd.infer.DeepPot``:
+energy, forces and virial; this module only wraps ``deepmd.infer.DeepPot`` with
+the small lifecycle helpers the project's scripts use: ``predict``/``__call__``
+aliases on top of ``eval``, and a ``close()``/context-manager pair.
 
-* ``fused=`` installs the fused segmented HIP operators through
-  :mod:`model.fused_deepmd`, which binds them into DeepMD's own dispatch seams
-  and keeps a per-call fallback to the stock implementation;
-* a ``close()``/context-manager lifecycle that removes those bindings before the
-  underlying ``DeepPot`` is closed.
-
-The earlier per-instance GIE/RMSNorm patcher lived here too. It required an
-eager ``pt_expt`` checkpoint exposing ``deep_eval._dpmodel``, so it could not run
-on the legacy ``pt`` checkpoints this project profiles, and it duplicated
-``model.fused_deepmd``'s registration/fallback design with a second, independent
-patch registry. It was removed; ``kernels/gie/gie.cpp`` and
-``kernels/rmsnorm/rmsnorm.cpp`` remain
-as tested primitives under :mod:`kernels`, and the destination reduction of
-attention-free SO(2) convolution is served by the ``envelope`` fused seam.
-TileLang dispatch was removed from the project as well.
+The fused operator seams (gie, rmsnorm, the segmented operators, slot, grid_pair
+and the SO(2) envelope reduction) were removed from this project together with
+their kernels.  The ``fused=`` and ``so2_conv=`` arguments stay on the class so an
+old call site fails with a sentence instead of silently running unpatched.
 """
 from __future__ import annotations
 
 import os
 from pathlib import Path
 from typing import Any
-
-_FUSED_SEAMS = ("softmax", "envelope", "force", "aggregate", "pack")
-
-
-def _normalize_fused(fused: Any) -> dict[str, bool] | None:
-    """Translate the ``fused`` switch into the per-seam switches."""
-    if not fused:
-        return None
-    if fused is True:
-        return {name: True for name in _FUSED_SEAMS}
-    if isinstance(fused, str):
-        fused = (fused,)
-    if isinstance(fused, (list, tuple, set, frozenset)):
-        selected = {}
-        for value in fused:
-            if not isinstance(value, str) or value.strip().lower() not in _FUSED_SEAMS:
-                raise ValueError(
-                    f"unknown fused seam {value!r}; choose from: "
-                    f"{', '.join(_FUSED_SEAMS)}"
-                )
-            selected[value.strip().lower()] = True
-        return selected
-    if isinstance(fused, dict):
-        unknown = set(fused) - set(_FUSED_SEAMS)
-        if unknown:
-            raise ValueError(
-                f"unknown fused seams: {', '.join(sorted(map(str, unknown)))}; "
-                f"choose from: {', '.join(_FUSED_SEAMS)}"
-            )
-        return {name: bool(fused.get(name, False)) for name in _FUSED_SEAMS}
-    raise TypeError("fused must be a bool, a seam name, a sequence of names or a mapping")
 
 
 def _create_deep_pot(model_file: str, **kwargs: Any) -> Any:
@@ -80,19 +39,16 @@ def _backend_name(deep_pot: Any) -> str:
 
 
 class DPA4Model:
-    """``DeepPot`` facade that can bind the fused segmented operators.
+    """``DeepPot`` facade with a forward-compatible lifecycle.
 
     Parameters
     ----------
     model_file
         A model artifact supported by ``deepmd.infer.DeepPot``.
     fused
-        Install this project's fused operators into the loaded model:
-        ``True`` installs every seam, a string or sequence selects seams
-        (``"softmax"``, ``"envelope"``, ``"force"``, ``"aggregate"``, ``"pack"``), a
-        mapping sets each one, and
-        ``None``/``False`` leaves DeepMD untouched. See
-        :mod:`model.fused_deepmd` for the seams and their fallback rules.
+        Only ``None``/``False`` are accepted: the fused operator seams were
+        removed from this project, so requesting them is an error rather than a
+        silently unpatched run.
     **deepmd_kwargs
         Keyword arguments forwarded to :class:`deepmd.infer.DeepPot`.
 
@@ -113,7 +69,7 @@ class DPA4Model:
         self.model_file = str(Path(model_file).expanduser())
         for removed, hint in (
             ("tilelang_ops", "drop the argument; TileLang dispatch was removed from this project"),
-            ("native_ops", "drop the argument and use fused=(\"softmax\", \"envelope\") instead"),
+            ("native_ops", "drop the argument; the native operator seams were removed"),
         ):
             if removed in deepmd_kwargs:
                 raise RuntimeError(
@@ -121,10 +77,12 @@ class DPA4Model:
                     "an old call site should fail loudly instead of being "
                     "forwarded to DeepPot"
                 )
-
-        # Normalise the switch before loading anything, so a typo fails fast
-        # instead of after a multi-GB checkpoint has been read.
-        self.fused_seams = _normalize_fused(fused)
+        if fused:
+            raise RuntimeError(
+                "fused operator seams were removed from this project together "
+                "with their kernels (gie, rmsnorm, segment, slot, grid_pair); "
+                "pass fused=None or fused=False"
+            )
         # The translated (hipified) SO(2) convolution was removed: it measured
         # 0.80x the dense path, so it is no longer built or routed.  The argument
         # stays, and only "off" is accepted, so an old call site fails with a
@@ -136,13 +94,9 @@ class DPA4Model:
                 "the dense path)"
             )
         self.so2_conv = so2_conv
+        self.fused_seams = None
         self._deep_pot = _create_deep_pot(self.model_file, **deepmd_kwargs)
         self.backend = _backend_name(self._deep_pot)
-        self.fused_ops: dict[str, Any] = {}
-        if self.fused_seams:
-            from .fused_deepmd import deepmd_patch, status
-
-            self.fused_ops = dict(status(deepmd_patch(self._deep_pot, **self.fused_seams)))
 
     def eval(
         self,
@@ -182,11 +136,6 @@ class DPA4Model:
         return self._deep_pot.get_model_def_script()
 
     def close(self) -> None:
-        if self.fused_ops:
-            from .fused_deepmd import uninstall
-
-            uninstall(self._deep_pot)
-        self.fused_ops = {}
         close = getattr(self._deep_pot, "close", None)
         if callable(close):
             close()
@@ -199,8 +148,7 @@ class DPA4Model:
 
     def __repr__(self) -> str:
         return (
-            f"DPA4Model(model_file={self.model_file!r}, backend={self.backend!r}, "
-            f"fused_ops={self.fused_ops!r})"
+            f"DPA4Model(model_file={self.model_file!r}, backend={self.backend!r})"
         )
 
 

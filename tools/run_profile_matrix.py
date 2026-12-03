@@ -37,7 +37,7 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-PROFILE_DIR = ROOT / "tests" / "deepmd" / "profile"
+PROFILE_DIR = ROOT / "tools" / "profile"
 PROFILE_TOOL = PROFILE_DIR / "test_dpa4_inference_profile.py"
 ANALYZE_TOOL = PROFILE_DIR / "analysis" / "analyze_trace.py"
 

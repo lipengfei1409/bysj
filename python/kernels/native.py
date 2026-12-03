@@ -53,7 +53,7 @@ def _extension(required_symbol: str):
     except (ImportError, OSError) as exc:
         raise RuntimeError(
             "build the default HIP extension on a supported DCU "
-            "(RMSNorm, GIE and the fused segment operators)"
+            "(the dense GEMM bindings)"
         ) from exc
     if not hasattr(extension, required_symbol):
         raise RuntimeError(

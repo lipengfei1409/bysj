@@ -22,7 +22,7 @@ DCU_TREES = (ROOT / "tests" / "csrc", ROOT / "tests" / "dcu")
 # Names removed from the project; a hit in a DCU test means the test would fail
 # on the cluster and could not be caught locally.
 REMOVED_NAMES = {
-    "fused_deepmd.install": "renamed to fused_deepmd.deepmd_patch",
+    "fused_deepmd.install": "removed with the fused seams (module deleted)",
     "_install_native_ops": "removed with the pt_expt-only native patcher",
     "_load_native_operator": "removed with the pt_expt-only native patcher",
     "_make_gie_call": "removed with the pt_expt-only native patcher",
@@ -33,7 +33,7 @@ REMOVED_NAMES = {
     "_normalize_native_ops": "removed with the native_ops selector",
     "_normalize_tilelang_ops": "removed with the TileLang package",
     "native_available": "removed with the GEMM wrapper",
-    "so2_envelope_reduce": "folded into segment_sum / fused=(\"envelope\",)",
+    "so2_envelope_reduce": "removed with the SO(2) envelope seam",
     "kernels.gemm": "removed; no build provides it",
     "native_ops=": "removed; use fused= instead",
     "tilelang_ops=": "removed; TileLang dispatch is gone",

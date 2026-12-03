@@ -13,7 +13,7 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-TOOL = ROOT / "tests" / "deepmd" / "profile" / "analysis" / "chain_runs.py"
+TOOL = ROOT / "tools" / "profile" / "analysis" / "chain_runs.py"
 TRACE = ROOT.parent / "dpa4_inference_trace.json"
 
 

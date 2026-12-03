@@ -119,8 +119,6 @@ class GemmIsaKernelDetectionTests(unittest.TestCase):
 
     def test_source_resolution_takes_any_file(self):
         self.assertTrue(self.tool.resolve_source("gemm").endswith("gemm.cpp"))
-        self.assertTrue(self.tool.resolve_source("grid_pair")
-                        .endswith("grid_pair.cpp"))
         self.assertEqual(self.tool.resolve_source(str(Path(__file__).absolute())),
                          str(Path(__file__).absolute()))
         self.assertIsNone(self.tool.resolve_source("no/such/file.cpp"))
