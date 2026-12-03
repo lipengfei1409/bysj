@@ -8,13 +8,14 @@
 
 ## 1. 当前实现与不能沿用的判断
 
-当前通信流程图（[可编辑 draw.io](dpa4-multigpu-communication.drawio)，3 页；图中是现有同步实现，不是下文拟议的融合版本）：
+当前通信流程图（[可编辑 draw.io](dpa4-multigpu-communication.drawio)，4 页；图中是现有同步实现，不是下文拟议的融合版本）：
 
 | 页 | 内容 |
 | --- | --- |
 | [01 MD 单步总览](dpa4-multigpu-communication-01-md-step.png) | LAMMPS 单步中的坐标交换、模型推理、力回传次序 |
 | [02 模型内特征与梯度](dpa4-multigpu-communication-02-model-exchange.png) | `border_op` 前向/反向逐 swap 收发、Barrier、回拷与 clone |
 | [03 rank 路由与数据路径](dpa4-multigpu-communication-03-rank-route.png) | 按空间方向分轮、ghost 转发、设备直通与 CPU staging 分支 |
+| [04 8 卡通信形态](dpa4-multigpu-communication-04-8dcu.png) | 8 DCU 2×2×2 的 swap 路由、角部转发与每步通信清单 |
 
 | 已核对的事实 | 对方案的影响 |
 | --- | --- |

@@ -2,219 +2,219 @@
   <diagram id="7gdodlno-xc1a" name="01 MD单步总览">
     <mxGraphModel dx="753" dy="623" grid="1" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="827" pageHeight="1169" math="0" shadow="0">
       <root>
-        <mxCell id="0" />
-        <mxCell id="1" parent="0" />
+        <mxCell id="0"/>
+        <mxCell id="1" parent="0"/>
         <mxCell id="2" parent="1" style="text;fontSize=22;fontStyle=1;fontColor=#0f172a;align=center;verticalAlign=middle;whiteSpace=wrap;html=1;" value="LAMMPS + DPA4：当前通信流程" vertex="1">
-          <mxGeometry height="30" width="730" x="35" y="16" as="geometry" />
+          <mxGeometry height="30" width="730" x="35" y="16" as="geometry"/>
         </mxCell>
         <mxCell id="3" parent="1" style="text;fontFamily=Arial;fontSize=12;fontColor=#64748b;verticalAlign=middle;align=center;whiteSpace=wrap;html=1;" value="每 rank 持有子域 owned + ghost；此页为普通 pair / Verlet / brick 路径" vertex="1">
-          <mxGeometry height="22" width="720" x="40" y="49" as="geometry" />
+          <mxGeometry height="22" width="720" x="40" y="49" as="geometry"/>
         </mxCell>
         <mxCell id="4" parent="1" style="rounded=1;arcSize=14;fillColor=#f1f5f9;strokeColor=#94a3b8;fontColor=#0f172a;fontSize=13;spacing=6;whiteSpace=wrap;html=1;" value="积分推进坐标" vertex="1">
-          <mxGeometry height="35" width="220" x="290" y="82" as="geometry" />
+          <mxGeometry height="35" width="220" x="290" y="82" as="geometry"/>
         </mxCell>
         <mxCell id="5" parent="1" style="rhombus;fillColor=#f8fafc;strokeColor=#94a3b8;fontSize=13;whiteSpace=wrap;html=1;" value="重建邻居表？" vertex="1">
-          <mxGeometry height="52" width="170" x="315" y="134" as="geometry" />
+          <mxGeometry height="52" width="170" x="315" y="134" as="geometry"/>
         </mxCell>
         <mxCell id="6" parent="1" style="rounded=1;arcSize=14;fillColor=#e8f0fe;strokeColor=#5b80bf;fontColor=#17345b;fontSize=13;spacing=6;whiteSpace=wrap;html=1;" value="forward_comm&lt;br&gt;更新 ghost 坐标，复用交换列表" vertex="1">
-          <mxGeometry height="52" width="270" x="55" y="207" as="geometry" />
+          <mxGeometry height="52" width="270" x="55" y="207" as="geometry"/>
         </mxCell>
         <mxCell id="7" parent="1" style="rounded=1;arcSize=14;fillColor=#e8f0fe;strokeColor=#5b80bf;fontColor=#17345b;fontSize=13;spacing=6;whiteSpace=wrap;html=1;" value="exchange → borders → neighbor.build&lt;br&gt;迁移原子，重建 ghost / 发送列表" vertex="1">
-          <mxGeometry height="52" width="270" x="475" y="207" as="geometry" />
+          <mxGeometry height="52" width="270" x="475" y="207" as="geometry"/>
         </mxCell>
         <mxCell id="8" parent="1" style="rounded=1;arcSize=14;fillColor=#f1f5f9;strokeColor=#94a3b8;fontColor=#0f172a;fontSize=13;spacing=6;fontStyle=1;whiteSpace=wrap;html=1;" value="DeepMD：pair.compute" vertex="1">
-          <mxGeometry height="38" width="230" x="285" y="287" as="geometry" />
+          <mxGeometry height="38" width="230" x="285" y="287" as="geometry"/>
         </mxCell>
         <mxCell id="9" parent="1" style="rounded=1;arcSize=14;fillColor=#e8f0fe;strokeColor=#5b80bf;fontColor=#17345b;fontSize=13;spacing=6;whiteSpace=wrap;html=1;" value="各个需要通信的 block&lt;br&gt;特征交换 → SO(2) → FFN" vertex="1">
-          <mxGeometry height="58" width="220" x="45" y="356" as="geometry" />
+          <mxGeometry height="58" width="220" x="45" y="356" as="geometry"/>
         </mxCell>
         <mxCell id="10" parent="1" style="rounded=1;arcSize=14;fillColor=#e8f5ee;strokeColor=#65a883;fontColor=#174b33;fontSize=13;spacing=6;whiteSpace=wrap;html=1;" value="owned 原子&lt;br&gt;能量读出" vertex="1">
-          <mxGeometry height="58" width="150" x="306" y="356" as="geometry" />
+          <mxGeometry height="58" width="150" x="306" y="356" as="geometry"/>
         </mxCell>
         <mxCell id="11" parent="1" style="rounded=1;arcSize=14;fillColor=#fff1df;strokeColor=#c78f47;fontColor=#75491b;fontSize=13;spacing=6;whiteSpace=wrap;html=1;" value="autograd 求力：反向经过各 block&lt;br&gt;ghost 特征梯度返回 owner" vertex="1">
-          <mxGeometry height="58" width="258" x="497" y="356" as="geometry" />
+          <mxGeometry height="58" width="258" x="497" y="356" as="geometry"/>
         </mxCell>
         <mxCell id="12" parent="1" style="rounded=1;arcSize=14;fillColor=#e8f5ee;strokeColor=#65a883;fontColor=#174b33;fontSize=13;spacing=6;whiteSpace=wrap;html=1;" value="force / virial assembly&lt;br&gt;含 owned + ghost 力" vertex="1">
-          <mxGeometry height="46" width="220" x="290" y="432" as="geometry" />
+          <mxGeometry height="46" width="220" x="290" y="432" as="geometry"/>
         </mxCell>
         <mxCell id="13" parent="1" style="rounded=1;arcSize=14;fillColor=#e8f0fe;strokeColor=#5b80bf;fontColor=#17345b;fontSize=13;spacing=6;whiteSpace=wrap;html=1;" value="全部力计算完成后：reverse_comm&lt;br&gt;ghost 原子力贡献累加回 owner" vertex="1">
-          <mxGeometry height="46" width="260" x="270" y="493" as="geometry" />
+          <mxGeometry height="46" width="260" x="270" y="493" as="geometry"/>
         </mxCell>
         <mxCell id="14" parent="1" style="rounded=1;arcSize=14;fillColor=#f1f5f9;strokeColor=#94a3b8;fontColor=#0f172a;fontSize=13;spacing=6;whiteSpace=wrap;html=1;" value="完成积分 / 进入下一步" vertex="1">
-          <mxGeometry height="32" width="220" x="290" y="559" as="geometry" />
+          <mxGeometry height="32" width="220" x="290" y="559" as="geometry"/>
         </mxCell>
         <mxCell id="15" parent="1" style="text;fontFamily=Arial;fontSize=12;fontColor=#64748b;align=left;verticalAlign=middle;whiteSpace=wrap;html=1;" value="特征梯度 ≠ ghost 原子力&lt;br&gt;两次回传属于不同阶段" vertex="1">
-          <mxGeometry height="40" width="225" x="45" y="440" as="geometry" />
+          <mxGeometry height="40" width="225" x="45" y="440" as="geometry"/>
         </mxCell>
         <mxCell id="16" parent="1" style="rounded=1;fillColor=#fff8e8;strokeColor=#dec18c;fontSize=11;spacing=6;whiteSpace=wrap;html=1;" value="普通 Verlet：force-&gt;newton 开启才回传。&lt;br&gt;定制 deepmd/kk 可在 pair 内显式回传。" vertex="1">
-          <mxGeometry height="65" width="208" x="552" y="490" as="geometry" />
+          <mxGeometry height="65" width="208" x="552" y="490" as="geometry"/>
         </mxCell>
         <mxCell id="17" parent="1" style="text;fontFamily=Arial;fontColor=#64748b;align=left;verticalAlign=middle;fontSize=11;whiteSpace=wrap;html=1;" value="当前同步实现&lt;br&gt;不含拟议 begin/finish 或 DUSHMEM" vertex="1">
-          <mxGeometry height="36" width="230" x="42" y="555" as="geometry" />
+          <mxGeometry height="36" width="230" x="42" y="555" as="geometry"/>
         </mxCell>
         <mxCell id="18" edge="1" parent="1" source="4" style="edgeStyle=orthogonalEdgeStyle;rounded=0;strokeColor=#526175;strokeWidth=1.6;exitX=0.5;exitY=1;entryX=0.5;entryY=0;html=1;" target="5">
-          <mxGeometry relative="1" as="geometry" />
+          <mxGeometry relative="1" as="geometry"/>
         </mxCell>
         <mxCell id="19" edge="1" parent="1" source="5" style="edgeStyle=orthogonalEdgeStyle;rounded=0;strokeColor=#526175;strokeWidth=1.6;exitX=0;exitY=0.5;entryX=0.5;entryY=0;labelBackgroundColor=#ffffff;html=1;" target="6" value="否">
           <mxGeometry relative="1" as="geometry">
             <Array as="points">
-              <mxPoint x="190" y="160" />
+              <mxPoint x="190" y="160"/>
             </Array>
           </mxGeometry>
         </mxCell>
         <mxCell id="20" edge="1" parent="1" source="5" style="edgeStyle=orthogonalEdgeStyle;rounded=0;strokeColor=#526175;strokeWidth=1.6;exitX=1;exitY=0.5;entryX=0.5;entryY=0;labelBackgroundColor=#ffffff;html=1;" target="7" value="是">
           <mxGeometry relative="1" as="geometry">
             <Array as="points">
-              <mxPoint x="610" y="160" />
+              <mxPoint x="610" y="160"/>
             </Array>
           </mxGeometry>
         </mxCell>
         <mxCell id="21" edge="1" parent="1" source="6" style="edgeStyle=orthogonalEdgeStyle;rounded=0;strokeColor=#526175;strokeWidth=1.6;exitX=0.5;exitY=1;entryX=0;entryY=0.5;html=1;" target="8">
           <mxGeometry relative="1" as="geometry">
             <Array as="points">
-              <mxPoint x="190" y="306" />
+              <mxPoint x="190" y="306"/>
             </Array>
           </mxGeometry>
         </mxCell>
         <mxCell id="22" edge="1" parent="1" source="7" style="edgeStyle=orthogonalEdgeStyle;rounded=0;strokeColor=#526175;strokeWidth=1.6;exitX=0.5;exitY=1;entryX=1;entryY=0.5;html=1;" target="8">
           <mxGeometry relative="1" as="geometry">
             <Array as="points">
-              <mxPoint x="610" y="306" />
+              <mxPoint x="610" y="306"/>
             </Array>
           </mxGeometry>
         </mxCell>
         <mxCell id="23" edge="1" parent="1" source="8" style="edgeStyle=orthogonalEdgeStyle;rounded=0;strokeColor=#526175;strokeWidth=1.6;exitX=0.5;exitY=1;entryX=0.5;entryY=0;html=1;" target="9">
           <mxGeometry relative="1" as="geometry">
             <Array as="points">
-              <mxPoint x="400" y="340" />
-              <mxPoint x="155" y="340" />
+              <mxPoint x="400" y="340"/>
+              <mxPoint x="155" y="340"/>
             </Array>
           </mxGeometry>
         </mxCell>
         <mxCell id="24" edge="1" parent="1" source="9" style="edgeStyle=orthogonalEdgeStyle;rounded=0;strokeColor=#526175;strokeWidth=1.6;exitX=1;exitY=0.5;entryX=0;entryY=0.5;html=1;" target="10">
-          <mxGeometry relative="1" as="geometry" />
+          <mxGeometry relative="1" as="geometry"/>
         </mxCell>
         <mxCell id="25" edge="1" parent="1" source="10" style="edgeStyle=orthogonalEdgeStyle;rounded=0;strokeColor=#526175;strokeWidth=1.6;exitX=1;exitY=0.5;entryX=0;entryY=0.5;html=1;" target="11">
-          <mxGeometry relative="1" as="geometry" />
+          <mxGeometry relative="1" as="geometry"/>
         </mxCell>
         <mxCell id="26" edge="1" parent="1" source="11" style="edgeStyle=orthogonalEdgeStyle;rounded=0;strokeColor=#526175;strokeWidth=1.6;exitX=0.5;exitY=1;entryX=1;entryY=0.5;html=1;" target="12">
           <mxGeometry relative="1" as="geometry">
             <Array as="points">
-              <mxPoint x="626" y="455" />
+              <mxPoint x="626" y="455"/>
             </Array>
           </mxGeometry>
         </mxCell>
         <mxCell id="27" edge="1" parent="1" source="12" style="edgeStyle=orthogonalEdgeStyle;rounded=0;strokeColor=#526175;strokeWidth=1.6;exitX=0.5;exitY=1;entryX=0.5;entryY=0;html=1;" target="13">
-          <mxGeometry relative="1" as="geometry" />
+          <mxGeometry relative="1" as="geometry"/>
         </mxCell>
         <mxCell id="28" edge="1" parent="1" source="13" style="edgeStyle=orthogonalEdgeStyle;rounded=0;strokeColor=#526175;strokeWidth=1.6;exitX=0.5;exitY=1;entryX=0.5;entryY=0;html=1;" target="14">
-          <mxGeometry relative="1" as="geometry" />
+          <mxGeometry relative="1" as="geometry"/>
         </mxCell>
       </root>
     </mxGraphModel>
   </diagram>
   <diagram id="model-exchange" name="02 模型内特征与梯度">
-    <mxGraphModel dx="807" dy="667" grid="1" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="827" pageHeight="1169" math="0" shadow="0">
+    <mxGraphModel dx="1859" dy="667" grid="1" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="827" pageHeight="1169" math="0" shadow="0">
       <root>
-        <mxCell id="0" />
-        <mxCell id="1" parent="0" />
+        <mxCell id="0"/>
+        <mxCell id="1" parent="0"/>
         <mxCell id="2" parent="1" style="text;fontSize=22;fontStyle=1;fontColor=#0f172a;align=center;verticalAlign=middle;whiteSpace=wrap;html=1;" value="DPA4 模型内部：特征交换与求力反向" vertex="1">
-          <mxGeometry height="30" width="740" x="30" y="16" as="geometry" />
+          <mxGeometry height="30" width="740" x="30" y="16" as="geometry"/>
         </mxCell>
         <mxCell id="3" parent="1" style="text;fontFamily=Arial;fontSize=12;fontColor=#64748b;align=center;verticalAlign=middle;whiteSpace=wrap;html=1;" value="两列分别按自上而下执行；前向与反向不是同时并行发生" vertex="1">
-          <mxGeometry height="22" width="720" x="40" y="49" as="geometry" />
+          <mxGeometry height="22" width="720" x="40" y="49" as="geometry"/>
         </mxCell>
         <mxCell id="4" parent="1" style="text;fontSize=16;fontStyle=1;fontColor=#24568b;align=center;verticalAlign=middle;whiteSpace=wrap;html=1;" value="前向：需要交换的 block" vertex="1">
-          <mxGeometry height="25" width="310" x="55" y="86" as="geometry" />
+          <mxGeometry height="25" width="310" x="55" y="86" as="geometry"/>
         </mxCell>
         <mxCell id="5" parent="1" style="text;fontSize=16;fontStyle=1;fontColor=#98601e;align=center;verticalAlign=middle;whiteSpace=wrap;html=1;" value="反向：为能量求导得到力" vertex="1">
-          <mxGeometry height="25" width="310" x="435" y="86" as="geometry" />
+          <mxGeometry height="25" width="310" x="435" y="86" as="geometry"/>
         </mxCell>
         <mxCell id="6" parent="1" style="fillColor=#e2e8f0;strokeColor=none;whiteSpace=wrap;html=1;" vertex="1">
-          <mxGeometry height="480" width="1" x="399" y="88" as="geometry" />
+          <mxGeometry height="480" width="1" x="399" y="88" as="geometry"/>
         </mxCell>
         <mxCell id="7" parent="1" style="rounded=1;arcSize=12;fillColor=#e8f0fe;strokeColor=#5b80bf;fontColor=#17345b;fontSize=13;spacing=6;whiteSpace=wrap;html=1;" value="卷积输入 x：owned + ghost&lt;br&gt;reshape → contiguous 特征行" vertex="1">
-          <mxGeometry height="46" width="270" x="75" y="128" as="geometry" />
+          <mxGeometry height="46" width="270" x="75" y="128" as="geometry"/>
         </mxCell>
         <mxCell id="8" parent="1" style="rounded=1;arcSize=12;fillColor=#e8f0fe;strokeColor=#5b80bf;fontColor=#17345b;fontSize=13;spacing=6;whiteSpace=wrap;html=1;" value="border_op&lt;br&gt;按 s = 0 … nswap−1 正序" vertex="1">
-          <mxGeometry height="46" width="270" x="75" y="202" as="geometry" />
+          <mxGeometry height="46" width="270" x="75" y="202" as="geometry"/>
         </mxCell>
         <mxCell id="9" parent="1" style="rounded=1;arcSize=12;fillColor=#e8f0fe;strokeColor=#5b80bf;fontColor=#17345b;spacing=6;fontSize=12;whiteSpace=wrap;html=1;" value="按 send_list[s] 打包&lt;br&gt;Irecv → Send → Wait（非 self）&lt;br&gt;self 则本地 copy" vertex="1">
-          <mxGeometry height="58" width="270" x="75" y="282" as="geometry" />
+          <mxGeometry height="58" width="270" x="75" y="282" as="geometry"/>
         </mxCell>
         <mxCell id="10" parent="1" style="rounded=1;arcSize=12;fillColor=#fcebea;strokeColor=#cb827d;fontColor=#7f302c;fontSize=13;spacing=6;whiteSpace=wrap;html=1;" value="MPI_Barrier(world)&lt;br&gt;不是只有邻居之间的局部等待" vertex="1">
-          <mxGeometry height="43" width="270" x="75" y="376" as="geometry" />
+          <mxGeometry height="43" width="270" x="75" y="376" as="geometry"/>
         </mxCell>
         <mxCell id="11" parent="1" style="rounded=1;arcSize=12;fillColor=#e8f0fe;strokeColor=#5b80bf;fontColor=#17345b;fontSize=13;spacing=6;whiteSpace=wrap;html=1;" value="必要回拷（CPU staging 时）&lt;br&gt;导出包装额外 clone" vertex="1">
-          <mxGeometry height="43" width="270" x="75" y="453" as="geometry" />
+          <mxGeometry height="43" width="270" x="75" y="453" as="geometry"/>
         </mxCell>
         <mxCell id="12" parent="1" style="rounded=1;arcSize=12;fillColor=#e8f5ee;strokeColor=#65a883;fontColor=#174b33;fontSize=13;spacing=6;whiteSpace=wrap;html=1;" value="pre-norm → SO(2) → FFN&lt;br&gt;之后才进入下一层" vertex="1">
-          <mxGeometry height="45" width="270" x="75" y="523" as="geometry" />
+          <mxGeometry height="45" width="270" x="75" y="523" as="geometry"/>
         </mxCell>
         <mxCell id="13" parent="1" style="rounded=1;arcSize=12;fillColor=#fff1df;strokeColor=#c78f47;fontColor=#75491b;fontSize=13;spacing=6;whiteSpace=wrap;html=1;" value="autograd 到达交换边界&lt;br&gt;准备 grad_output.contiguous()" vertex="1">
-          <mxGeometry height="46" width="270" x="455" y="128" as="geometry" />
+          <mxGeometry height="46" width="270" x="455" y="128" as="geometry"/>
         </mxCell>
         <mxCell id="14" parent="1" style="rounded=1;arcSize=12;fillColor=#fff1df;strokeColor=#c78f47;fontColor=#75491b;fontSize=13;spacing=6;whiteSpace=wrap;html=1;" value="border_op_backward&lt;br&gt;按 s = nswap−1 … 0 逆序" vertex="1">
-          <mxGeometry height="46" width="270" x="455" y="202" as="geometry" />
+          <mxGeometry height="46" width="270" x="455" y="202" as="geometry"/>
         </mxCell>
         <mxCell id="15" parent="1" style="rounded=1;arcSize=12;fillColor=#fff1df;strokeColor=#c78f47;fontColor=#75491b;spacing=6;fontSize=12;whiteSpace=wrap;html=1;" value="发送 / 接收 rank 与数量对调&lt;br&gt;Irecv → Send → Wait&lt;br&gt;self 则本地 copy" vertex="1">
-          <mxGeometry height="58" width="270" x="455" y="282" as="geometry" />
+          <mxGeometry height="58" width="270" x="455" y="282" as="geometry"/>
         </mxCell>
         <mxCell id="16" parent="1" style="rounded=1;arcSize=12;fillColor=#fff1df;strokeColor=#c78f47;fontColor=#75491b;fontSize=13;spacing=6;whiteSpace=wrap;html=1;" value="本轮接收后：index_add_(send_list)&lt;br&gt;把远端贡献累加到原发送行" vertex="1">
-          <mxGeometry height="52" width="270" x="455" y="365" as="geometry" />
+          <mxGeometry height="52" width="270" x="455" y="365" as="geometry"/>
         </mxCell>
         <mxCell id="17" parent="1" style="rounded=1;arcSize=12;fillColor=#fcebea;strokeColor=#cb827d;fontColor=#7f302c;spacing=6;fontSize=12;whiteSpace=wrap;html=1;" value="清零已交换的 ghost 输入梯度&lt;br&gt;MPI_Barrier → 必要回拷&lt;br&gt;导出包装额外 clone" vertex="1">
-          <mxGeometry height="58" width="270" x="455" y="443" as="geometry" />
+          <mxGeometry height="58" width="270" x="455" y="443" as="geometry"/>
         </mxCell>
         <mxCell id="18" parent="1" style="rounded=1;arcSize=12;fillColor=#e8f5ee;strokeColor=#65a883;fontColor=#174b33;fontSize=13;spacing=6;whiteSpace=wrap;html=1;" value="继续反传 → edge_vec 梯度&lt;br&gt;最终 force / virial assembly" vertex="1">
-          <mxGeometry height="42" width="270" x="455" y="526" as="geometry" />
+          <mxGeometry height="42" width="270" x="455" y="526" as="geometry"/>
         </mxCell>
         <mxCell id="19" parent="1" style="text;fontFamily=Arial;fontColor=#64748b;align=center;verticalAlign=middle;fontSize=11;whiteSpace=wrap;html=1;" value="MPI_Irecv 不等于已有通算重叠：当前卷积在 border_op 同步返回后才开始。" vertex="1">
-          <mxGeometry height="17" width="720" x="40" y="578" as="geometry" />
+          <mxGeometry height="17" width="720" x="40" y="578" as="geometry"/>
         </mxCell>
         <mxCell id="20" edge="1" parent="1" source="7" style="edgeStyle=orthogonalEdgeStyle;rounded=0;strokeColor=#526175;strokeWidth=1.6;exitX=0.5;exitY=1;entryX=0.5;entryY=0;labelBackgroundColor=#ffffff;fontSize=11;html=1;" target="8">
-          <mxGeometry relative="1" as="geometry" />
+          <mxGeometry relative="1" as="geometry"/>
         </mxCell>
         <mxCell id="21" edge="1" parent="1" source="8" style="edgeStyle=orthogonalEdgeStyle;rounded=0;strokeColor=#526175;strokeWidth=1.6;exitX=0.5;exitY=1;entryX=0.5;entryY=0;labelBackgroundColor=#ffffff;fontSize=11;html=1;" target="9">
-          <mxGeometry relative="1" as="geometry" />
+          <mxGeometry relative="1" as="geometry"/>
         </mxCell>
         <mxCell id="22" edge="1" parent="1" source="9" style="edgeStyle=orthogonalEdgeStyle;rounded=0;strokeColor=#526175;strokeWidth=1.6;exitX=0.5;exitY=1;entryX=0.5;entryY=0;labelBackgroundColor=#ffffff;fontSize=11;html=1;" target="10" value="全部 swap 完成">
-          <mxGeometry relative="1" as="geometry" />
+          <mxGeometry relative="1" as="geometry"/>
         </mxCell>
         <mxCell id="23" edge="1" parent="1" source="10" style="edgeStyle=orthogonalEdgeStyle;rounded=0;strokeColor=#526175;strokeWidth=1.6;exitX=0.5;exitY=1;entryX=0.5;entryY=0;labelBackgroundColor=#ffffff;fontSize=11;html=1;" target="11">
-          <mxGeometry relative="1" as="geometry" />
+          <mxGeometry relative="1" as="geometry"/>
         </mxCell>
         <mxCell id="24" edge="1" parent="1" source="11" style="edgeStyle=orthogonalEdgeStyle;rounded=0;strokeColor=#526175;strokeWidth=1.6;exitX=0.5;exitY=1;entryX=0.5;entryY=0;labelBackgroundColor=#ffffff;fontSize=11;html=1;" target="12">
-          <mxGeometry relative="1" as="geometry" />
+          <mxGeometry relative="1" as="geometry"/>
         </mxCell>
         <mxCell id="25" edge="1" parent="1" source="9" style="edgeStyle=orthogonalEdgeStyle;rounded=0;strokeColor=#5b80bf;strokeWidth=1.4;fontSize=10;labelBackgroundColor=#ffffff;exitX=0;exitY=0.5;entryX=0;entryY=0.5;html=1;" target="8" value="下一轮">
           <mxGeometry relative="1" as="geometry">
             <Array as="points">
-              <mxPoint x="30" y="311" />
-              <mxPoint x="30" y="225" />
+              <mxPoint x="30" y="311"/>
+              <mxPoint x="30" y="225"/>
             </Array>
           </mxGeometry>
         </mxCell>
         <mxCell id="26" edge="1" parent="1" source="13" style="edgeStyle=orthogonalEdgeStyle;rounded=0;strokeColor=#526175;strokeWidth=1.6;exitX=0.5;exitY=1;entryX=0.5;entryY=0;labelBackgroundColor=#ffffff;fontSize=11;html=1;" target="14">
-          <mxGeometry relative="1" as="geometry" />
+          <mxGeometry relative="1" as="geometry"/>
         </mxCell>
         <mxCell id="27" edge="1" parent="1" source="14" style="edgeStyle=orthogonalEdgeStyle;rounded=0;strokeColor=#526175;strokeWidth=1.6;exitX=0.5;exitY=1;entryX=0.5;entryY=0;labelBackgroundColor=#ffffff;fontSize=11;html=1;" target="15">
-          <mxGeometry relative="1" as="geometry" />
+          <mxGeometry relative="1" as="geometry"/>
         </mxCell>
         <mxCell id="28" edge="1" parent="1" source="15" style="edgeStyle=orthogonalEdgeStyle;rounded=0;strokeColor=#526175;strokeWidth=1.6;exitX=0.5;exitY=1;entryX=0.5;entryY=0;labelBackgroundColor=#ffffff;fontSize=11;html=1;" target="16">
-          <mxGeometry relative="1" as="geometry" />
+          <mxGeometry relative="1" as="geometry"/>
         </mxCell>
         <mxCell id="29" edge="1" parent="1" source="16" style="edgeStyle=orthogonalEdgeStyle;rounded=0;strokeColor=#526175;strokeWidth=1.6;exitX=0.5;exitY=1;entryX=0.5;entryY=0;labelBackgroundColor=#ffffff;fontSize=11;html=1;" target="17" value="全部 swap 完成">
-          <mxGeometry relative="1" as="geometry" />
+          <mxGeometry relative="1" as="geometry"/>
         </mxCell>
         <mxCell id="30" edge="1" parent="1" source="17" style="edgeStyle=orthogonalEdgeStyle;rounded=0;strokeColor=#526175;strokeWidth=1.6;exitX=0.5;exitY=1;entryX=0.5;entryY=0;labelBackgroundColor=#ffffff;fontSize=11;html=1;" target="18">
-          <mxGeometry relative="1" as="geometry" />
+          <mxGeometry relative="1" as="geometry"/>
         </mxCell>
         <mxCell id="31" edge="1" parent="1" source="16" style="edgeStyle=orthogonalEdgeStyle;rounded=0;strokeColor=#c78f47;strokeWidth=1.4;fontSize=10;labelBackgroundColor=#ffffff;exitX=1;exitY=0.5;entryX=1;entryY=0.5;html=1;" target="14" value="上一轮">
           <mxGeometry relative="1" as="geometry">
             <Array as="points">
-              <mxPoint x="770" y="391" />
-              <mxPoint x="770" y="225" />
+              <mxPoint x="770" y="391"/>
+              <mxPoint x="770" y="225"/>
             </Array>
           </mxGeometry>
         </mxCell>
@@ -224,60 +224,60 @@
   <diagram id="rank-route" name="03 rank路由与数据路径">
     <mxGraphModel dx="753" dy="623" grid="1" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="827" pageHeight="1169" math="0" shadow="0">
       <root>
-        <mxCell id="0" />
-        <mxCell id="1" parent="0" />
+        <mxCell id="0"/>
+        <mxCell id="1" parent="0"/>
         <mxCell id="2" parent="1" style="text;fontSize=22;fontStyle=1;fontColor=#0f172a;align=center;verticalAlign=middle;whiteSpace=wrap;html=1;" value="rank 路由：按空间方向分轮，允许 ghost 转发" vertex="1">
-          <mxGeometry height="30" width="750" x="25" y="16" as="geometry" />
+          <mxGeometry height="30" width="750" x="25" y="16" as="geometry"/>
         </mxCell>
         <mxCell id="3" parent="1" style="text;fontFamily=Arial;fontSize=12;fontColor=#64748b;align=center;verticalAlign=middle;whiteSpace=wrap;html=1;" value="示例只画一条角部转发链；不是直接向周围 26 个 rank 各发一次" vertex="1">
-          <mxGeometry height="22" width="720" x="40" y="49" as="geometry" />
+          <mxGeometry height="22" width="720" x="40" y="49" as="geometry"/>
         </mxCell>
         <mxCell id="4" parent="1" style="text;fontFamily=Arial;fontSize=12;fontColor=#64748b;align=center;verticalAlign=middle;fontStyle=1;whiteSpace=wrap;html=1;" value="蓝：前向特征　　橙：反向特征梯度" vertex="1">
-          <mxGeometry height="24" width="450" x="55" y="92" as="geometry" />
+          <mxGeometry height="24" width="450" x="55" y="92" as="geometry"/>
         </mxCell>
         <mxCell id="5" parent="1" style="rounded=1;arcSize=12;fillColor=#e8f0fe;strokeColor=#5b80bf;fontColor=#17345b;fontSize=13;spacing=6;whiteSpace=wrap;html=1;" value="R(0,0)&lt;br&gt;原子 a 的 owner" vertex="1">
-          <mxGeometry height="72" width="155" x="70" y="132" as="geometry" />
+          <mxGeometry height="72" width="155" x="70" y="132" as="geometry"/>
         </mxCell>
         <mxCell id="6" parent="1" style="rounded=1;arcSize=12;fillColor=#e8f0fe;strokeColor=#5b80bf;fontColor=#17345b;fontSize=13;spacing=6;whiteSpace=wrap;html=1;" value="R(1,0)&lt;br&gt;收到 a 的 ghost，并转发" vertex="1">
-          <mxGeometry height="72" width="155" x="340" y="132" as="geometry" />
+          <mxGeometry height="72" width="155" x="340" y="132" as="geometry"/>
         </mxCell>
         <mxCell id="7" parent="1" style="rounded=1;arcSize=12;fillColor=#f1f5f9;strokeColor=#aebac9;dashed=1;fontColor=#64748b;fontSize=13;whiteSpace=wrap;html=1;" value="R(0,1)&lt;br&gt;其他交换未画出" vertex="1">
-          <mxGeometry height="72" width="155" x="70" y="323" as="geometry" />
+          <mxGeometry height="72" width="155" x="70" y="323" as="geometry"/>
         </mxCell>
         <mxCell id="8" parent="1" style="rounded=1;arcSize=12;fillColor=#e8f0fe;strokeColor=#5b80bf;fontColor=#17345b;fontSize=13;spacing=6;whiteSpace=wrap;html=1;" value="R(1,1)&lt;br&gt;消费 a 的 ghost 特征" vertex="1">
-          <mxGeometry height="72" width="155" x="340" y="323" as="geometry" />
+          <mxGeometry height="72" width="155" x="340" y="323" as="geometry"/>
         </mxCell>
         <mxCell id="9" parent="1" style="rounded=1;arcSize=10;fillColor=#f8fafc;strokeColor=#cbd5e1;fontColor=#334155;fontSize=12;spacing=10;align=left;whiteSpace=wrap;html=1;" value="&lt;b&gt;交换元数据来自 LAMMPS&lt;/b&gt;&lt;br&gt;procgrid / myloc / procneigh&lt;br&gt;send_proc[s] / recv_proc[s]&lt;br&gt;send_list[s] 可包含 ghost&lt;br&gt;send_num[s] / recv_num[s]&lt;br&gt;特征行按 swap 顺序填入 ghost 段" vertex="1">
-          <mxGeometry height="167" width="220" x="540" y="92" as="geometry" />
+          <mxGeometry height="167" width="220" x="540" y="92" as="geometry"/>
         </mxCell>
         <mxCell id="10" parent="1" style="rounded=1;arcSize=10;fillColor=#f8fafc;strokeColor=#cbd5e1;fontColor=#334155;fontSize=12;spacing=10;align=left;whiteSpace=wrap;html=1;" value="&lt;b&gt;路由与消息数不是固定值&lt;/b&gt;&lt;br&gt;某轴仅 1 rank：可 self-copy&lt;br&gt;某轴 2 ranks：两向可为同一 peer&lt;br&gt;halo 较厚：同方向有多轮转发&lt;br&gt;rank 编号不能当作设备编号" vertex="1">
-          <mxGeometry height="139" width="220" x="540" y="279" as="geometry" />
+          <mxGeometry height="139" width="220" x="540" y="279" as="geometry"/>
         </mxCell>
         <mxCell id="11" parent="1" style="text;fontSize=15;fontStyle=1;fontColor=#334155;align=center;verticalAlign=middle;whiteSpace=wrap;html=1;" value="当前特征交换的设备数据路径" vertex="1">
-          <mxGeometry height="25" width="720" x="40" y="435" as="geometry" />
+          <mxGeometry height="25" width="720" x="40" y="435" as="geometry"/>
         </mxCell>
         <mxCell id="12" parent="1" style="rounded=1;arcSize=12;fillColor=#e8f5ee;strokeColor=#65a883;fontColor=#174b33;fontSize=13;spacing=8;whiteSpace=wrap;html=1;" value="&lt;b&gt;设备缓冲直通分支&lt;/b&gt;&lt;br&gt;设备 pack → MPI 访问设备指针&lt;br&gt;仍有 device 同步 + 末尾 Barrier" vertex="1">
-          <mxGeometry height="80" width="330" x="45" y="474" as="geometry" />
+          <mxGeometry height="80" width="330" x="45" y="474" as="geometry"/>
         </mxCell>
         <mxCell id="13" parent="1" style="rounded=1;arcSize=12;fillColor=#fff1df;strokeColor=#c78f47;fontColor=#75491b;fontSize=12;spacing=8;whiteSpace=wrap;html=1;" value="&lt;b&gt;非设备感知 MPI 回退分支&lt;/b&gt;&lt;br&gt;整表 D2H → CPU pack / MPI → 整表 H2D&lt;br&gt;两种路径的导出包装均另有 clone" vertex="1">
-          <mxGeometry height="80" width="330" x="425" y="474" as="geometry" />
+          <mxGeometry height="80" width="330" x="425" y="474" as="geometry"/>
         </mxCell>
         <mxCell id="14" parent="1" style="text;fontFamily=Arial;fontColor=#64748b;align=center;verticalAlign=middle;fontSize=11;whiteSpace=wrap;html=1;" value="R(x,y) 表示子域坐标，不是实际 rank 号。最终 ghost 力回传发生在外层，不能与特征梯度混为一谈。" vertex="1">
-          <mxGeometry height="26" width="730" x="35" y="567" as="geometry" />
+          <mxGeometry height="26" width="730" x="35" y="567" as="geometry"/>
         </mxCell>
         <mxCell id="15" edge="1" parent="1" source="5" style="edgeStyle=orthogonalEdgeStyle;rounded=0;strokeColor=#3b78bd;strokeWidth=2;fontColor=#24568b;fontSize=11;labelBackgroundColor=#ffffff;exitX=1;exitY=0.28;entryX=0;entryY=0.28;html=1;" target="6" value="x 方向特征">
-          <mxGeometry relative="1" as="geometry" />
+          <mxGeometry relative="1" as="geometry"/>
         </mxCell>
         <mxCell id="16" edge="1" parent="1" source="6" style="edgeStyle=orthogonalEdgeStyle;rounded=0;strokeColor=#c78f47;strokeWidth=2;fontColor=#98601e;fontSize=11;labelBackgroundColor=#ffffff;exitX=0;exitY=0.75;entryX=1;entryY=0.75;html=1;" target="5" value="梯度返回">
-          <mxGeometry relative="1" as="geometry" />
+          <mxGeometry relative="1" as="geometry"/>
         </mxCell>
         <mxCell id="17" edge="1" parent="1" source="6" style="edgeStyle=orthogonalEdgeStyle;rounded=0;strokeColor=#3b78bd;strokeWidth=2;fontColor=#24568b;fontSize=11;labelBackgroundColor=#ffffff;exitX=0.28;exitY=1;entryX=0.28;entryY=0;html=1;" target="8" value="y 方向转发">
-          <mxGeometry relative="1" as="geometry" />
+          <mxGeometry relative="1" as="geometry"/>
         </mxCell>
         <mxCell id="18" edge="1" parent="1" source="8" style="edgeStyle=orthogonalEdgeStyle;rounded=0;strokeColor=#c78f47;strokeWidth=2;fontColor=#98601e;fontSize=11;labelBackgroundColor=#ffffff;exitX=0.75;exitY=0;entryX=0.75;entryY=1;html=1;" target="6" value="逆序回传">
-          <mxGeometry relative="1" as="geometry" />
+          <mxGeometry relative="1" as="geometry"/>
         </mxCell>
       </root>
     </mxGraphModel>
   </diagram>
-</mxfile>
+<diagram id="dcu8" name="04 8卡通信形态"><mxGraphModel><root><mxCell id="0"/><mxCell id="1" parent="0"/><mxCell id="2" value="8 个 DCU（2×2×2 域分解）的通信形态" style="text;fontSize=22;fontStyle=1;fontColor=#0f172a;align=center;verticalAlign=middle;whiteSpace=wrap;html=1;" vertex="1" parent="1"><mxGeometry x="30" y="16" width="740" height="30" as="geometry"/></mxCell><mxCell id="3" value="LAMMPS 默认把立方盒子分成 2×2×2；processors 可改 8×1×1、4×2×1 等；以下按周期盒子、1-hop halo" style="text;fontFamily=Arial;fontSize=12;fontColor=#64748b;align=center;verticalAlign=middle;whiteSpace=wrap;html=1;" vertex="1" parent="1"><mxGeometry x="40" y="49" width="720" height="22" as="geometry"/></mxCell><mxCell id="4" value="空间路由：6 个 swap、3 个直连对端" style="text;fontSize=15;fontStyle=1;fontColor=#334155;align=center;verticalAlign=middle;whiteSpace=wrap;html=1;" vertex="1" parent="1"><mxGeometry x="40" y="82" width="350" height="22" as="geometry"/></mxCell><mxCell id="5" value="每个 MD 步的通信（稳态步）" style="text;fontSize=15;fontStyle=1;fontColor=#334155;align=center;verticalAlign=middle;whiteSpace=wrap;html=1;" vertex="1" parent="1"><mxGeometry x="430" y="82" width="330" height="22" as="geometry"/></mxCell><mxCell id="6" value="R(0,0,0)" style="rounded=1;arcSize=12;fillColor=#e8f0fe;strokeColor=#5b80bf;fontColor=#17345b;fontSize=13;spacing=6;whiteSpace=wrap;html=1;" vertex="1" parent="1"><mxGeometry x="48" y="112" width="100" height="44" as="geometry"/></mxCell><mxCell id="7" value="R(1,0,0)" style="rounded=1;arcSize=12;fillColor=#e8f0fe;strokeColor=#5b80bf;fontColor=#17345b;fontSize=13;spacing=6;whiteSpace=wrap;html=1;" vertex="1" parent="1"><mxGeometry x="208" y="112" width="100" height="44" as="geometry"/></mxCell><mxCell id="8" value="R(0,1,0)" style="rounded=1;arcSize=12;fillColor=#e8f0fe;strokeColor=#5b80bf;fontColor=#17345b;fontSize=13;spacing=6;whiteSpace=wrap;html=1;" vertex="1" parent="1"><mxGeometry x="48" y="206" width="100" height="44" as="geometry"/></mxCell><mxCell id="9" value="R(1,1,0)" style="rounded=1;arcSize=12;fillColor=#e8f0fe;strokeColor=#5b80bf;fontColor=#17345b;fontSize=13;spacing=6;whiteSpace=wrap;html=1;" vertex="1" parent="1"><mxGeometry x="208" y="206" width="100" height="44" as="geometry"/></mxCell><mxCell id="10" value="R(0,0,1)" style="rounded=1;arcSize=12;fillColor=#e8f0fe;strokeColor=#5b80bf;fontColor=#17345b;fontSize=13;spacing=6;whiteSpace=wrap;html=1;" vertex="1" parent="1"><mxGeometry x="48" y="330" width="78" height="40" as="geometry"/></mxCell><mxCell id="11" value="R(1,0,1)" style="rounded=1;arcSize=12;fillColor=#e8f0fe;strokeColor=#5b80bf;fontColor=#17345b;fontSize=13;spacing=6;whiteSpace=wrap;html=1;" vertex="1" parent="1"><mxGeometry x="136" y="330" width="78" height="40" as="geometry"/></mxCell><mxCell id="12" value="R(0,1,1)" style="rounded=1;arcSize=12;fillColor=#e8f0fe;strokeColor=#5b80bf;fontColor=#17345b;fontSize=13;spacing=6;whiteSpace=wrap;html=1;" vertex="1" parent="1"><mxGeometry x="224" y="330" width="78" height="40" as="geometry"/></mxCell><mxCell id="13" value="R(1,1,1)" style="rounded=1;arcSize=12;fillColor=#e8f0fe;strokeColor=#5b80bf;fontColor=#17345b;fontSize=13;spacing=6;whiteSpace=wrap;html=1;" vertex="1" parent="1"><mxGeometry x="312" y="330" width="78" height="40" as="geometry"/></mxCell><mxCell id="14" value="swap1 +x" style="edgeStyle=orthogonalEdgeStyle;rounded=0;strokeColor=#3b78bd;strokeWidth=1.8;fontColor=#24568b;fontSize=10;labelBackgroundColor=#ffffff;exitX=1;exitY=0.3;entryX=0;entryY=0.3;html=1;" edge="1" parent="1" source="6" target="7"><mxGeometry relative="1" as="geometry"/></mxCell><mxCell id="15" value="swap0 −x" style="edgeStyle=orthogonalEdgeStyle;rounded=0;strokeColor=#3b78bd;strokeWidth=1.8;fontColor=#24568b;fontSize=10;labelBackgroundColor=#ffffff;exitX=0;exitY=0.7;entryX=1;entryY=0.7;html=1;" edge="1" parent="1" source="7" target="6"><mxGeometry relative="1" as="geometry"/></mxCell><mxCell id="16" value="swap2/3 y 向" style="edgeStyle=orthogonalEdgeStyle;rounded=0;strokeColor=#3b78bd;strokeWidth=1.8;fontColor=#24568b;fontSize=10;labelBackgroundColor=#ffffff;exitX=0.3;exitY=1;entryX=0.3;entryY=0;html=1;" edge="1" parent="1" source="6" target="8"><mxGeometry relative="1" as="geometry"/></mxCell><mxCell id="17" style="edgeStyle=orthogonalEdgeStyle;rounded=0;strokeColor=#3b78bd;strokeWidth=1.8;fontColor=#24568b;fontSize=10;labelBackgroundColor=#ffffff;exitX=0.7;exitY=0;entryX=0.7;entryY=1;html=1;" edge="1" parent="1" source="8" target="6"><mxGeometry relative="1" as="geometry"/></mxCell><mxCell id="18" style="edgeStyle=orthogonalEdgeStyle;rounded=0;strokeColor=#3b78bd;strokeWidth=1.8;fontColor=#24568b;fontSize=10;labelBackgroundColor=#ffffff;exitX=1;exitY=0.3;entryX=0;entryY=0.3;html=1;" edge="1" parent="1" source="8" target="9"><mxGeometry relative="1" as="geometry"/></mxCell><mxCell id="19" style="edgeStyle=orthogonalEdgeStyle;rounded=0;strokeColor=#3b78bd;strokeWidth=1.8;fontColor=#24568b;fontSize=10;labelBackgroundColor=#ffffff;exitX=0;exitY=0.7;entryX=1;entryY=0.7;html=1;" edge="1" parent="1" source="9" target="8"><mxGeometry relative="1" as="geometry"/></mxCell><mxCell id="20" value="y 轮转发 x ghost（角部）" style="edgeStyle=orthogonalEdgeStyle;rounded=0;strokeColor=#3b78bd;strokeWidth=1.8;fontColor=#24568b;fontSize=10;labelBackgroundColor=#ffffff;dashed=1;exitX=0.7;exitY=1;entryX=0.7;entryY=0;html=1;" edge="1" parent="1" source="7" target="9"><mxGeometry relative="1" as="geometry"/></mxCell><mxCell id="21" style="edgeStyle=orthogonalEdgeStyle;rounded=0;strokeColor=#3b78bd;strokeWidth=1.8;fontColor=#24568b;fontSize=10;labelBackgroundColor=#ffffff;exitX=0;exitY=0.7;entryX=0.5;entryY=0;html=1;" edge="1" parent="1" source="6" target="10"><mxGeometry relative="1" as="geometry"><Array as="points"><mxPoint x="28" y="143"/><mxPoint x="28" y="310"/><mxPoint x="87" y="310"/></Array></mxGeometry></mxCell><mxCell id="22" style="edgeStyle=orthogonalEdgeStyle;rounded=0;strokeColor=#3b78bd;strokeWidth=1.8;fontColor=#24568b;fontSize=10;labelBackgroundColor=#ffffff;exitX=1;exitY=0.7;entryX=0.5;entryY=0;html=1;" edge="1" parent="1" source="7" target="11"><mxGeometry relative="1" as="geometry"><Array as="points"><mxPoint x="398" y="143"/><mxPoint x="398" y="310"/><mxPoint x="175" y="310"/></Array></mxGeometry></mxCell><mxCell id="23" value="&lt;b&gt;每 rank 通信清单（B 个需交换 block）&lt;/b&gt;&lt;br&gt;• forward_comm 坐标：6 swap&lt;br&gt;• 每 block 前向特征：6 swap + Barrier（全 8 rank）&lt;br&gt;• 每 block 反向梯度：6 swap + Barrier&lt;br&gt;• reverse_comm 力回传：6 swap&lt;br&gt;• 邻居检查 Allreduce 每步 1 次&lt;br&gt;• thermo 偶尔 Allreduce&lt;br&gt;• 重建步另有 exchange / borders" style="rounded=1;arcSize=10;fillColor=#f8fafc;strokeColor=#cbd5e1;fontColor=#334155;fontSize=12;spacing=10;align=left;whiteSpace=wrap;html=1;" vertex="1" parent="1"><mxGeometry x="430" y="110" width="330" height="170" as="geometry"/></mxCell><mxCell id="24" value="&lt;b&gt;8 卡的形态&lt;/b&gt;&lt;br&gt;• 子域减半，ghost 占比上升&lt;br&gt;• 直连对端 3 个；4 卡 2×2×1 是 2 个&lt;br&gt;• 1-hop halo 时 swap 数不变（6）&lt;br&gt;• processors 8×1×1：对端 2、swap 2" style="rounded=1;arcSize=10;fillColor=#f8fafc;strokeColor=#cbd5e1;fontColor=#334155;fontSize=12;spacing=10;align=left;whiteSpace=wrap;html=1;" vertex="1" parent="1"><mxGeometry x="430" y="292" width="330" height="92" as="geometry"/></mxCell><mxCell id="25" value="&lt;b&gt;设备路径（同节点 8 卡）&lt;/b&gt;&lt;br&gt;• 卡间 HYLink / P2P 互联&lt;br&gt;• GPU-aware MPI：设备直通，每 swap 发送前有 device 同步&lt;br&gt;• 否则整表 D2H → CPU MPI → H2D staging&lt;br&gt;• 消息大小 = ghost 行数 × D·F·C×4 B（Plus 实测）" style="rounded=1;arcSize=10;fillColor=#f8fafc;strokeColor=#cbd5e1;fontColor=#334155;fontSize=12;spacing=10;align=left;whiteSpace=wrap;html=1;" vertex="1" parent="1"><mxGeometry x="430" y="396" width="330" height="134" as="geometry"/></mxCell><mxCell id="26" value="上为 z=0 层、下为 z=1 层；z 向 swap4/5 同理（只画两例）。周期 2×2×2：同轴两个 swap 发同一对端，每 rank 直连对端 3 个；角部 ghost 由 y/z 轮转发覆盖（虚线示例），不直接向 26 个邻居发消息。非周期边界或薄盒子（多 hop）时，swap 数与对端数会变。" style="rounded=1;arcSize=10;fillColor=#f8fafc;strokeColor=#cbd5e1;fontColor=#334155;fontSize=12;spacing=10;align=left;whiteSpace=wrap;html=1;" vertex="1" parent="1"><mxGeometry x="40" y="378" width="350" height="104" as="geometry"/></mxCell></root></mxGraphModel></diagram></mxfile>
