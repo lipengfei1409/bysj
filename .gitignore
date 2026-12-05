@@ -18,3 +18,9 @@ test-results/
 # object next to the sources, and setup.py links the object into the extension.
 kernels/gemm/gemm_bench
 kernels/gemm/gemm_kernel.o
+
+# tools/profile: on-demand profiling inputs (generate_fe / generate_water)
+tools/profile/fe_bcc.data
+tools/profile/fe_bcc.npz
+tools/profile/water_spce_3000.data
+tools/profile/water_spce_3000.npz
