@@ -435,7 +435,12 @@ def run_matrix(build_fn, cfg, *, freeze_targets, need_mpi: bool,
         scenarios = build_fn(cfg)
         print_plan()
 
-    missing = [p for p in _scenario_inputs(scenarios, cfg) if not p.exists()]
+    # inputs the run itself produces: .pt2 via the freeze loop below, Fe
+    # artifacts via generate_fe(); only the rest must exist up front.
+    producible = ({Path(pt2) for _, pt2 in freeze_targets}
+                  | {FE_DATA, FE_NPZ, FE_TEMPLATE})
+    missing = [p for p in _scenario_inputs(scenarios, cfg)
+               if not p.exists() and p not in producible]
     if missing:
         raise SystemExit(f"preflight: missing inputs: {[str(m) for m in missing]}")
 
