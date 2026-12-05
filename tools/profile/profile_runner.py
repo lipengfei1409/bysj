@@ -45,7 +45,7 @@ AIR_PT_NAME = "DPA4-Air-OMol25-100M-v20260820.pt"
 DEFAULT_PT2 = "DPA4-Plus.pt2"
 DEFAULT_AIR_PT2 = "DPA4-Air.pt2"
 DEFAULT_WATER3000 = "/root/private_data/lipengfei/test_result/water_spce_3000.npz"
-DEFAULT_LMP_EXE = "/opt/lammps/bin/lmp"
+DEFAULT_LMP_EXE = "/root/private_data/lipengfei/lammps-install/bin/lmp"
 DEFAULT_MPI_EXE = "/opt/mpi/bin/mpirun"
 
 FE_TEMPLATE_TEXT = """\
