@@ -181,7 +181,7 @@ PY
 source /opt/dtk/env.sh && python3 tools/profile/test_dpa4_inference_profile.py lammps-single \
   --model-file /models/water.pt2 --data-file ../lammps/examples/rdf-adf/data.spce \
   --lammps-input tools/profile/dpa4_water_profile.template \
-  --lammps-exe /opt/lammps/bin/lmp --gpu-ids 0 --world-size 1 \
+  --lammps-exe /root/private_data/lipengfei/lammps-install/bin/lmp --gpu-ids 0 --world-size 1 \
   --replicate 2,2,2 --steps 20 --profile-skip 5 --profile-calls 10 \
   --output-dir /tmp/profile-single
 ```

@@ -55,7 +55,7 @@ print("torch", torch.__version__, "| hip", torch.version.hip,
       "| devices", torch.cuda.device_count(), "|", torch.cuda.get_device_name(0))
 print("deepmd", deepmd.__version__, deepmd.__file__)
 PY
-/opt/lammps/bin/lmp -h | grep -E 'PLUGIN' | head -2          # LAMMPS 须含 PLUGIN（deepmd 插件）
+/root/private_data/lipengfei/lammps-install/bin/lmp -h | grep -E 'PLUGIN' | head -2          # LAMMPS 须含 PLUGIN（deepmd 插件）
 command -v dp || echo "dp 不在 PATH：§1 有备选写法"
 ls /opt/mpi/bin/mpirun
 ls ../lammps/examples/rdf-adf/data.spce \
@@ -220,7 +220,7 @@ python3 tools/profile/test_dpa4_inference_profile.py lammps-single \
   --model-file "$MODEL_DIR/DPA4-Plus.pt2" \
   --data-file ../lammps/examples/rdf-adf/data.spce \
   --lammps-input tools/profile/dpa4_water_profile.template \
-  --lammps-exe /opt/lammps/bin/lmp --gpu-ids 0 \
+  --lammps-exe /root/private_data/lipengfei/lammps-install/bin/lmp --gpu-ids 0 \
   --replicate 2,2,2 --steps 20 --profile-skip 5 --profile-calls 10 \
   --output-dir "$OUT/L1-plus-water-single"
 
@@ -229,7 +229,7 @@ python3 tools/profile/test_dpa4_inference_profile.py lammps-single \
   --model-file "$MODEL_DIR/DPA4-Plus.pt2" \
   --data-file tools/profile/fe_bcc.data \
   --lammps-input tools/profile/dpa4_fe_profile.template \
-  --lammps-exe /opt/lammps/bin/lmp --gpu-ids 0 \
+  --lammps-exe /root/private_data/lipengfei/lammps-install/bin/lmp --gpu-ids 0 \
   --replicate 2,2,2 --steps 20 --profile-skip 5 --profile-calls 10 \
   --output-dir "$OUT/L3-plus-fe-single"
 ```

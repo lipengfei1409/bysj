@@ -1774,7 +1774,7 @@ class DPA4ProfilerCLITests(unittest.TestCase):
                 "--model-file", "model.pt2",
                 "--data-file", "system.data",
                 "--lammps-input", "input.template",
-                "--lammps-exe", "/opt/lammps/bin/lmp",
+                "--lammps-exe", "/root/private_data/lipengfei/lammps-install/bin/lmp",
                 "--mpi-exe", "/opt/mpi/bin/mpirun",
                 "--gpu-ids", "0,1,2,3",
                 "--replicate", "2,2,2",
