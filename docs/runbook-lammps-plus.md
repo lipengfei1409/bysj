@@ -29,8 +29,7 @@
 本 runbook 的**可执行版**是 `tools/profile/run_profile.sh`（启动器）：一行命令跑 `run_profile_single.py`（单机：直推 D1–D4 + 单卡 L1/L3/L5）和 `run_profile_multi.py`（多卡：L2/L4/L6，rank 数 = `--gpu-ids` 个数，场景名带 `2r/4r/8r`），共享 `tools/profile/profile_runner.py`（冻结 / Fe 生成 / 续跑 / 分析 / 打包）。断点续跑（已完成的场景自动跳过），逐场景写 `<OUT>/manifest.json`。用法：
 
 ```bash
-source /opt/dtk/env.sh
-bash tools/profile/run_profile.sh                             # all：先单机后两卡
+bash tools/profile/run_profile.sh                             # all：先单机后两卡（启动器自带 DTK/插件环境）
 bash tools/profile/run_profile.sh multi --gpu-ids 0,1,2,3     # 4/8 卡改这里
 bash tools/profile/run_profile.sh single --skip-air --dry-run # 参数透传给入口
 ```

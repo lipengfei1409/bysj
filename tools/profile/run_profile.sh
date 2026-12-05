@@ -9,6 +9,15 @@ cd "$(dirname "$0")/../.."   # myproject 项目根目录
 if ! command -v dp >/dev/null 2>&1 && [ -f /opt/dtk/env.sh ]; then
   source /opt/dtk/env.sh
 fi
+# lmp（build-dcu.sh 产物）依赖的运行环境：插件目录与动态库路径，已设置则不覆盖
+LMP_PREFIX=/root/private_data/lipengfei/lammps-install
+DP_PREFIX=/root/private_data/lipengfei/deepmd-rocm
+if [ -d "$DP_PREFIX/lib/deepmd_lmp" ] && [ -z "${LAMMPS_PLUGIN_PATH:-}" ]; then
+  export LAMMPS_PLUGIN_PATH="$DP_PREFIX/lib/deepmd_lmp"
+fi
+if [ -d "$DP_PREFIX/lib" ]; then
+  export LD_LIBRARY_PATH="$DP_PREFIX/lib:$LMP_PREFIX/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+fi
 mode=${1:-all}
 if [ "$#" -gt 0 ]; then shift; fi
 case $mode in
