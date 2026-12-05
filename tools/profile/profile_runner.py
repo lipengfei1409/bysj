@@ -390,7 +390,7 @@ def _scenario_inputs(scenarios: list[Scenario], cfg) -> list[Path]:
             inputs |= {Path(sc.data), Path(sc.template)}
     if any(sc.mode != "dpa4" for sc in scenarios):
         inputs.add(Path(cfg.lammps_exe))
-        if any(len(sc.gpus) > 1 for sc in scenarios):
+        if any(sc.mode != "dpa4" and len(sc.gpus) > 1 for sc in scenarios):
             inputs.add(Path(cfg.mpi_exe))
     return sorted(inputs)
 
