@@ -43,7 +43,7 @@ source /opt/dtk/env.sh
 PROJ=<服务器上 myproject 的根目录>                       # 其余路径都相对它
 MODEL_DIR=/root/private_data/lipengfei/model/DPA4-OMol
 OUT=/root/private_data/lipengfei/test_result/profile-plus
-WATER3000=/root/private_data/lipengfei/test_result/water_spce_3000.npz   # 旧 Air trace 的同一输入
+WATER3000=tools/profile/water_spce_3000.npz   # 缺失时由 runner 从 data.spce 即时生成（3000 原子 = 1000 个整水分子）
 cd "$PROJ"
 
 # ==== 预检（每条都应成功）====

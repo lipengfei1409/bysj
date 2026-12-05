@@ -44,7 +44,8 @@ PLUS_PT_NAME = "DPA4-Plus-OMol25-100M-v20260820.pt"
 AIR_PT_NAME = "DPA4-Air-OMol25-100M-v20260820.pt"
 DEFAULT_PT2 = "DPA4-Plus.pt2"
 DEFAULT_AIR_PT2 = "DPA4-Air.pt2"
-DEFAULT_WATER3000 = "/root/private_data/lipengfei/test_result/water_spce_3000.npz"
+WATER3000_NPZ = PROFILE_DIR / "water_spce_3000.npz"  # generated on demand from WATER_DATA
+DEFAULT_WATER3000 = str(WATER3000_NPZ)
 DEFAULT_LMP_EXE = "/root/private_data/lipengfei/lammps-install/bin/lmp"
 DEFAULT_MPI_EXE = "/opt/mpi/bin/mpirun"
 
@@ -284,6 +285,42 @@ def generate_fe(cfg) -> None:
         raise SystemExit("fe-system: round-trip validation failed")
 
 
+def _validate_water_artifacts() -> bool:
+    sys.path.insert(0, str(PROFILE_DIR))
+    import numpy as np
+    import test_dpa4_inference_profile as tool
+
+    coords, types, _ = tool._load_npz_system(WATER3000_NPZ)
+    return (coords.shape[1] == 3000
+            and set(np.unique(types).tolist()) <= {0, 1})
+
+
+def generate_water(cfg) -> None:
+    """3000-atom SPC/E water npz for the direct scenarios, derived on demand
+    from the LAMMPS water data file (whole O-H-H molecules, type_map O,H)."""
+    if WATER3000_NPZ.exists() and not cfg.force:
+        if _validate_water_artifacts():
+            print(f"water-input: {WATER3000_NPZ.name} present and valid -- skip")
+            return
+        WATER3000_NPZ.unlink(missing_ok=True)
+    data_byproduct = WATER3000_NPZ.with_suffix(".data")
+    data_byproduct.unlink(missing_ok=True)
+    argv = [sys.executable, str(PROFILE_TOOL), "generate-data",
+            "--geometry", str(WATER_DATA), "--atoms", "3000",
+            "--output-data", str(data_byproduct),
+            "--output-npz", str(WATER3000_NPZ),
+            "--input-type-map", "O,H"]
+    print("+", " ".join(argv))
+    done = subprocess.run(argv, check=False)
+    if done.returncode != 0:
+        raise SystemExit(f"generate-data failed rc={done.returncode} "
+                         f"(needs {WATER_DATA})")
+    if not _validate_water_artifacts():
+        raise SystemExit("water-input: validation failed "
+                          f"(expected 3000 atoms, types O/H only)")
+    print(f"water-input: 3000 atoms (1000 SPC/E molecules) from {WATER_DATA.name}")
+
+
 def run_scenario(sc: Scenario, cfg, out_dir: Path, log_path: Path) -> dict:
     argv = scenario_argv(sc, cfg, out_dir)
     print(f"\n=== {sc.name}: {argv[2]} ... (log {log_path})")
@@ -386,6 +423,8 @@ def _scenario_inputs(scenarios: list[Scenario], cfg) -> list[Path]:
         inputs.add(Path(sc.model))
         if sc.mode == "dpa4":
             inputs.add(Path(sc.npz))
+            if Path(sc.npz) == WATER3000_NPZ:
+                inputs.add(WATER_DATA)   # generation source
         else:
             inputs |= {Path(sc.data), Path(sc.template)}
     if any(sc.mode != "dpa4" for sc in scenarios):
@@ -438,7 +477,7 @@ def run_matrix(build_fn, cfg, *, freeze_targets, need_mpi: bool,
     # inputs the run itself produces: .pt2 via the freeze loop below, Fe
     # artifacts via generate_fe(); only the rest must exist up front.
     producible = ({Path(pt2) for _, pt2 in freeze_targets}
-                  | {FE_DATA, FE_NPZ, FE_TEMPLATE})
+                  | {FE_DATA, FE_NPZ, FE_TEMPLATE, WATER3000_NPZ})
     missing = [p for p in _scenario_inputs(scenarios, cfg)
                if not p.exists() and p not in producible]
     if missing:
@@ -453,6 +492,8 @@ def run_matrix(build_fn, cfg, *, freeze_targets, need_mpi: bool,
     if any((sc.npz == FE_NPZ if sc.mode == "dpa4" else sc.data == FE_DATA)
            for sc in scenarios):
         generate_fe(cfg)
+    if any(sc.mode == "dpa4" and sc.npz == WATER3000_NPZ for sc in scenarios):
+        generate_water(cfg)
 
     for sc in scenarios:
         sc_dir = out_dir / sc.name
