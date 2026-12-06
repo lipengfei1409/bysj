@@ -284,6 +284,8 @@ done
 
 手动验证第一种路径时改 `_construct_deepmd_model` 的构造（`neighbor_graph_method='ase'`），随后原命令加 `--fixed-input` 先验证 4500 原子完整推理。CLI 没有 `--neighbor-graph-method` / `--nlist-backend` 参数；不要给 graph 模型同时传 `nlist_backend='native'`（DeepMD 会拒绝）。长期修复落点是 DeepMD 共享的 `vesin_search_ijs`：无 HIP 实现时明确把坐标/盒移到 CPU 搜索、`i,j,S` 返回原设备，且选择器按设备执行能力筛 `nv`；该方案含 CPU 搜索与传输，不能宣称全程 GPU 构图。
 
+2026-12-06 更新：旧 `pt` 路径（直推 `dpa4` case 走的）已在 deepmd-kit `46adfd33` 修复——`sezm_model.py::_select_neighbor_builder` 在 HIP 运行时改选 `CpuVesinNeighborList`（CPU 搜索、返回原设备张量；`vesin` 包仍需 `pip install 'vesin[torch]'`，只需 import 成功）。pt_expt 的 graph 路径（`vesin_search_ijs`）尚未修，用到 `lower_input_kind=graph` 时仍按上表处理。
+
 ### Segmentation fault 判断
 
 Python 打印 `profile failed` 之后才收到 SIGSEGV 时：UCX 的 `ucs_handle_error` 是信号处理栈，不能证明 UCX 致因。先看上面的无 DeepMD 最小实验是否同样崩溃：同样崩溃则围绕 vesin/其运行库取 native 栈（gdb `run` + `thread apply all bt full`；`faulthandler` 只补 Python 栈）；只完整模型进程崩溃再查 DeepMD 引入的其他库。不要以关 UCX 信号处理、屏蔽异常或 `os._exit()` 当修复。设备验收要求完整 eval 成功、能量/力有限、边集与 CPU 参考一致。
