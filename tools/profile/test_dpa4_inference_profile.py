@@ -1,4 +1,4 @@
-"""Three original-DeepMD hotspot profiles: single-card eval and LAMMPS on one/multiple GPUs.
+"""Three original-DeepMD hotspot profiles: single-rank eval and LAMMPS on one/multiple GPUs.
 
 See README.md beside this script for commands, prerequisites and interpretation.
 Direct inference defaults to memory-based periodic replication (70% of available
@@ -1086,7 +1086,7 @@ def _run_dpa4(args) -> int:
             print("Triton parity: " + json.dumps(parity_report, sort_keys=True), flush=True)
         parity_ok = bool(parity_report.get("passed", True))
         report = {
-            "mode": "direct_dpa4_single_card",
+            "mode": "direct_dpa4_single_rank",
             "profiled": profiled,
             "compile_requested": bool(getattr(args, "compile", False)),
             "triton": triton_report,
@@ -1596,7 +1596,7 @@ def build_parser() -> argparse.ArgumentParser:
     subparsers = parser.add_subparsers(dest="mode", required=True)
 
     dpa4 = subparsers.add_parser(
-        "dpa4", help="profile one original DeepMD DeepPot.eval call on a single card"
+        "dpa4", help="profile one original DeepMD DeepPot.eval call on a single rank"
     )
     dpa4.add_argument("--model-file", type=Path, required=True)
     source = dpa4.add_mutually_exclusive_group(required=True)
