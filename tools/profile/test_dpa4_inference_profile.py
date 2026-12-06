@@ -944,10 +944,6 @@ def _run_dpa4(args) -> int:
             f"requested {device}, but only {torch.cuda.device_count()} device(s) are visible"
         )
     device_name = torch.cuda.get_device_name(device)
-    if args.expected_dcu_name and args.expected_dcu_name.casefold() not in device_name.casefold():
-        raise RuntimeError(
-            f"expected device containing {args.expected_dcu_name!r}, got {device_name!r}"
-        )
 
     output_root = Path(args.output_dir).resolve()
     output_root.mkdir(parents=True, exist_ok=True)
@@ -1604,7 +1600,6 @@ def build_parser() -> argparse.ArgumentParser:
     source.add_argument("--geometry", type=Path)
     dpa4.add_argument("--output-dir", type=Path, required=True)
     dpa4.add_argument("--device", default="cuda:0")
-    dpa4.add_argument("--expected-dcu-name", default="K500SM_AI")
     dpa4.add_argument("--max-atoms", type=int, default=0)
     dpa4.add_argument("--memory-fraction", type=float, default=0.70)
     sizing_group = dpa4.add_mutually_exclusive_group()

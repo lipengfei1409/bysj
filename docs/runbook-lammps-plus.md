@@ -63,7 +63,7 @@ ls "$WATER3000" "$MODEL_DIR/DPA4-Plus-OMol25-100M-v20260820.pt" \
    "$MODEL_DIR/DPA4-Air-OMol25-100M-v20260820.pt"
 ```
 
-预检不过的处置：直推模式若报 `Failed to load libcuda.so` 见 `tools/profile/README.md` 的排查节（不阻塞 LAMMPS 场景）；设备名不是 `K500SM_AI`（pod 换过）时给直推命令加 `--expected-dcu-name ''`；`device_count()` 不足 4 时把 4-rank 场景的 `--gpu-ids/--world-size` 降成实际卡数。
+预检不过的处置：直推模式若报 `Failed to load libcuda.so` 见 `tools/profile/README.md` 的排查节（不阻塞 LAMMPS 场景）；`device_count()` 不足 4 时把 4-rank 场景的 `--gpu-ids/--world-size` 降成实际卡数。
 
 ## 1. 冻结 .pt2（Plus 与 Air）并验证 with-comm artifact
 
@@ -325,8 +325,7 @@ tar czf "$OUT-results.tar.gz" -C "$(dirname "$OUT")" "$(basename "$OUT")"
 | 症状 | 处置 |
 | --- | --- |
 | 直推报 `Failed to load libcuda.so` | 见 `tools/profile/README.md` 的排查节；不阻塞 LAMMPS 场景（走 `.pt2` C++ 路径） |
-| 设备名不是 K500SM_AI | 直推命令加 `--expected-dcu-name ''` |
-| `dp freeze` 找不到命令/参数名 | `python3 -m deepmd.pt.entrypoint.main freeze -m ... -o ...` |
+| `dp freeze` 找不到命令/参数名 | `python3 -m deepmd.pt.entrypoints.main freeze -c ... -o ...` |
 | freeze 出的 .pt2 无 with-comm | SeZM 应自动生成；贴 freeze 全日志回来 |
 | LAMMPS lost atoms / nan（Fe） | 分布外所致：把 Fe 模板 `velocity ... 300.0` 降到 `1.0`，或先确认 D2 有限性；只影响物理不影响计时 |
 | 4 rank GPU 绑定报错 | 预检 `device_count`；`HIP_VISIBLE_DEVICES` 与 `CUDA_VISIBLE_DEVICES` 冲突时工具会明确报错，对齐后再跑 |
