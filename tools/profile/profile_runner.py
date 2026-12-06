@@ -192,6 +192,19 @@ def with_comm_ok(pt2: Path) -> bool:
         return any(n.endswith("model/extra/forward_lower_with_comm.pt2") for n in zf.namelist())
 
 
+def pt2_complete(pt2: Path) -> bool:
+    """A freeze that crashed mid-way leaves the AOTI package without
+    ``model/extra/metadata.json``; the runner must re-freeze those."""
+    import zipfile
+
+    try:
+        with zipfile.ZipFile(pt2) as zf:
+            names = zf.namelist()
+    except Exception:
+        return False
+    return any(n.endswith("model/extra/metadata.json") for n in names)
+
+
 def ensure_pt2(pt: Path, pt2: Path, cfg, log_dir: Path, *, require_with_comm: bool) -> Path:
     """Freeze the .pt checkpoint into a .pt2 (AOTI) and verify with-comm.
 
@@ -203,7 +216,17 @@ def ensure_pt2(pt: Path, pt2: Path, cfg, log_dir: Path, *, require_with_comm: bo
         if with_comm_ok(pt2):
             print(f"freeze: {label}: {pt2} exists with with-comm -- skip")
             return pt2
-        print(f"freeze: {label}: exists but without with-comm -- re-freezing")
+        if not pt2_complete(pt2):
+            print(f"freeze: {label}: exists but incomplete -- re-freezing")
+        elif not require_with_comm:
+            # The re-freeze would come back without with-comm anyway (its
+            # export is currently broken on torch 2.10); don't burn minutes
+            # of AOTI compile on every single-rank run.
+            print(f"freeze: {label}: {pt2} exists (single-rank, no with-comm) "
+                  f"-- skip; multi-rank would re-freeze")
+            return pt2
+        else:
+            print(f"freeze: {label}: exists but without with-comm -- re-freezing")
     dp = shutil.which("dp")
     argv = ([dp, "--pt", "freeze", "-c", str(pt), "-o", str(pt2)] if dp else
             [sys.executable, "-m", "deepmd.pt.entrypoints.main",
