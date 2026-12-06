@@ -3,17 +3,17 @@
 
 Split of responsibilities (the "one core, two entrypoints" layout):
 
-* ``tools/profile/test_dpa4_inference_profile.py`` -- the ONE capture core
+* ``tools/profile/test_dpa4_inference_profile.py`` -- the capture core
   (direct DeepMD inference, single-card LAMMPS, multi-rank LAMMPS). Never
   duplicated; everything below shells out to it.
-* ``tools/run_profile_single.py`` -- single-machine entrypoint: direct
-  inference (D1-D4) + single-card LAMMPS (L1/L3/L5), water and bcc Fe.
-* ``tools/run_profile_multi.py``  -- multi-card entrypoint: multi-rank
-  LAMMPS (L2/L4/L6, one rank per ``--gpu-ids`` entry), water and bcc Fe.
-* this module -- everything both entrypoints share: .pt2 freeze +
-  with-comm verification, the bcc-Fe system generator, resume detection,
-  per-scenario execution, per-trace analysis, packaging, manifest
-  bookkeeping, and GPU-count degradation.
+* ``tools/profile/run_profile_single.py`` -- single-machine entrypoint:
+  direct inference (D1-D4) + single-card LAMMPS (L1/L3/L5), water and bcc Fe.
+* ``tools/profile/run_profile_multi.py``  -- multi-card entrypoint:
+  multi-rank LAMMPS (L2/L4/L6, one rank per ``--gpu-ids`` entry), water and
+  bcc Fe.
+* this module -- what both entrypoints share: .pt2 freeze + with-comm
+  verification, the bcc-Fe and water generators, resume detection, per-case
+  execution, per-trace analysis, packaging, and manifest bookkeeping.
 
 Run everything from the project root, inside the DTK environment.
 """
@@ -74,18 +74,16 @@ run ${steps}
 
 
 # --------------------------------------------------------------------------- #
-# scenarios
+# cases
 
 
-class Scenario:
-    def __init__(self, name, mode, *, model, **kw):
-        self.name = name
-        self.mode = mode          # dpa4 | lammps-single | lammps
-        self.model = model
-        self.__dict__.update(kw)
+class Case:
+    def __init__(self, name, mode, model, **kw):
+        self.__dict__.update(name=name, mode=mode, model=model, **kw)
+        # mode: dpa4 | lammps-single | lammps
 
 
-def scenario_argv(sc: Scenario, cfg, out_dir: Path) -> list[str]:
+def case_argv(sc: Case, cfg, out_dir: Path) -> list[str]:
     argv = [sys.executable, str(PROFILE_TOOL), sc.mode]
     if sc.mode == "dpa4":
         argv += ["--model-file", str(sc.model), "--input-npz", str(sc.npz),
@@ -109,43 +107,46 @@ def scenario_argv(sc: Scenario, cfg, out_dir: Path) -> list[str]:
 # resume detection / output validation (same layout the capture core writes)
 
 
+def _read_json(path: Path):
+    try:
+        return json.loads(path.read_text())
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
 def direct_status(out_dir: Path):
     """(done, summary) for direct runs: latest summary with return_code 0."""
-    for path in reversed(sorted(out_dir.glob("dpa4_*/dpa4_inference_profile_summary.json"))):
-        try:
-            data = json.loads(path.read_text())
-        except json.JSONDecodeError:
-            continue
-        if data.get("return_code") == 0:
+    for path in sorted(out_dir.glob("dpa4_*/dpa4_inference_profile_summary.json"),
+                       reverse=True):
+        data = _read_json(path)
+        if data and data.get("return_code") == 0:
             return True, data
     return False, None
 
 
 def lammps_status(out_dir: Path, mode: str):
     """(done, run_dir, summary) for LAMMPS runs: latest run with profile_valid."""
-    base = out_dir / mode
-    if not base.is_dir():
-        return False, None, None
-    for run in sorted(base.glob("run_*"), reverse=True):
-        path = run / "profile_summary.json"
-        if not path.exists():
-            continue
-        try:
-            data = json.loads(path.read_text())
-        except json.JSONDecodeError:
-            continue
-        if data.get("return_code") == 0 and data.get("profile_valid"):
+    for run in sorted((out_dir / mode).glob("run_*"), reverse=True):
+        data = _read_json(run / "profile_summary.json")
+        if data and data.get("return_code") == 0 and data.get("profile_valid"):
             return True, run, data
     return False, None, None
 
 
-def scenario_status(sc: Scenario, out_dir: Path) -> bool:
+def case_status(sc: Case, out_dir: Path) -> bool:
     if sc.mode == "dpa4":
         return direct_status(out_dir)[0]
     return lammps_status(out_dir, sc.mode)[0]
 
 
-def find_traces(sc: Scenario, out_dir: Path) -> list[Path]:
+def _rank_no(p: Path) -> int:
+    for part in p.stem.split("_"):
+        if part.startswith("rank") and part[4:].isdigit():
+            return int(part[4:])
+    return 0
+
+
+def find_traces(sc: Case, out_dir: Path) -> list[Path]:
     """Traces to analyze, in rank order; empty when the run is not complete."""
     if sc.mode == "dpa4":
         return sorted(out_dir.glob("dpa4_*/dpa4_inference_trace.json"))[-1:]
@@ -155,12 +156,7 @@ def find_traces(sc: Scenario, out_dir: Path) -> list[Path]:
     traces = [p for p in sorted(run.glob("deepmd_profile_*.json"))
               if not p.name.endswith(".summary.json")]
     if len(sc.gpus) > 1:  # rank files carry _rankN_gpuM; keep rank order
-        def rank_no(p: Path) -> int:
-            for part in p.stem.split("_"):
-                if part.startswith("rank") and part[4:].isdigit():
-                    return int(part[4:])
-            return 0
-        traces.sort(key=rank_no)
+        traces.sort(key=_rank_no)
     return traces
 
 
@@ -184,7 +180,7 @@ def preflight(cfg) -> list[int]:
           f"{count} devices | {torch.cuda.get_device_name(0)}")
     if count < len(cfg.gpu_ids):
         print(f"preflight: {len(cfg.gpu_ids)} GPUs requested but {count} visible; "
-              f"degrading multi-rank scenarios to {count} ranks")
+              f"degrading multi-rank cases to {count} ranks")
         cfg.gpu_ids = list(range(count))
     return cfg.gpu_ids
 
@@ -193,8 +189,7 @@ def with_comm_ok(pt2: Path) -> bool:
     import zipfile
 
     with zipfile.ZipFile(pt2) as zf:
-        return any(n.endswith("model/extra/forward_lower_with_comm.pt2")
-                   for n in zf.namelist())
+        return any(n.endswith("model/extra/forward_lower_with_comm.pt2") for n in zf.namelist())
 
 
 def ensure_pt2(pt: Path, pt2: Path, cfg, log_dir: Path, *, require_with_comm: bool) -> Path:
@@ -296,8 +291,8 @@ def _validate_water_artifacts() -> bool:
 
 
 def generate_water(cfg) -> None:
-    """3000-atom SPC/E water npz for the direct scenarios, derived on demand
-    from the LAMMPS water data file (whole O-H-H molecules, type_map O,H)."""
+    """3000-atom SPC/E water npz for the direct cases, derived on demand from
+    the LAMMPS water data file (whole O-H-H molecules, type_map O,H)."""
     if WATER3000_NPZ.exists() and not cfg.force:
         if _validate_water_artifacts():
             print(f"water-input: {WATER3000_NPZ.name} present and valid -- skip")
@@ -321,45 +316,40 @@ def generate_water(cfg) -> None:
     print(f"water-input: 3000 atoms (1000 SPC/E molecules) from {WATER_DATA.name}")
 
 
-def run_scenario(sc: Scenario, cfg, out_dir: Path, log_path: Path) -> dict:
-    argv = scenario_argv(sc, cfg, out_dir)
+def run_case(sc: Case, cfg, out_dir: Path, log_path: Path) -> dict:
+    argv = case_argv(sc, cfg, out_dir)
     print(f"\n=== {sc.name}: {argv[2]} ... (log {log_path})")
     started = time.perf_counter()
     with log_path.open("w") as fh:
-        rc = subprocess.run(argv, cwd=ROOT, stdout=fh,
-                            stderr=subprocess.STDOUT).returncode
+        rc = subprocess.run(argv, cwd=ROOT, stdout=fh, stderr=subprocess.STDOUT).returncode
     record = {"command": argv, "return_code": rc,
               "elapsed_seconds": round(time.perf_counter() - started, 1)}
     if sc.mode == "dpa4":
         done, summary = direct_status(out_dir)
-        record["complete"] = done
         if done:
-            record["backend"] = summary.get("backend")
-            record["atom_count"] = summary.get("atom_count")
+            record.update(complete=True, backend=summary.get("backend"),
+                          atom_count=summary.get("atom_count"))
     else:
         done, run, summary = lammps_status(out_dir, sc.mode)
-        record["complete"] = done
         if done:
-            record["run_dir"] = str(run)
-            record["ranks"] = summary.get("ranks")
-    if rc != 0 and not done:
+            record.update(complete=True, run_dir=str(run), ranks=summary.get("ranks"))
+    record.setdefault("complete", False)
+    if rc != 0 and not record["complete"]:
         record["log_tail"] = log_path.read_text()[-1500:]
     return record
 
 
-def analyze_scenario(sc: Scenario, out_dir: Path) -> dict:
+def analyze_case(sc: Case, out_dir: Path) -> dict:
     traces = find_traces(sc, out_dir)
     record = {"traces": [str(t) for t in traces], "analyses": []}
+    single_rank = sc.mode == "dpa4" or len(sc.gpus) == 1
     for i, trace in enumerate(traces):
-        # single-rank trace files carry no _rank suffix; keep their old name
-        suffix = "analysis.json" if (sc.mode == "dpa4"
-                                     or len(trace.name.split("_rank")) == 1) \
-            else f"analysis-rank{i}.json"
+        suffix = "analysis.json" if single_rank else f"analysis-rank{i}.json"
         out_json = out_dir / suffix
         argv = [sys.executable, str(ANALYZE_TOOL), str(trace), "--json", str(out_json)]
         rc = subprocess.run(argv, cwd=ROOT, capture_output=True, text=True).returncode
         record["analyses"].append({"trace": str(trace), "json": str(out_json),
-                                    "return_code": rc})
+                                   "return_code": rc})
         print(f"analyze: {sc.name}: rank{i} -> {out_json} (rc={rc})")
     return record
 
@@ -383,7 +373,7 @@ def add_common_args(p: argparse.ArgumentParser, *, multi: bool) -> None:
                    help=f"target .pt2 (default {DEFAULT_MODEL_DIR}/{DEFAULT_PT2}; frozen on demand)")
     p.add_argument("--model-dir", default=DEFAULT_MODEL_DIR)
     p.add_argument("--water3000", default=DEFAULT_WATER3000,
-                   help="3000-atom water NPZ for the direct-inference scenarios")
+                   help="3000-atom water NPZ for the direct-inference cases")
     p.add_argument("--lammps-exe", default=DEFAULT_LMP_EXE)
     p.add_argument("--replicate", default="2,2,2",
                    help="same replication for single and multi so the global atom count matches")
@@ -410,75 +400,72 @@ def finalize_cfg(args):
         args.pt2 = str(model_dir / DEFAULT_PT2)
     args.air_pt = model_dir / AIR_PT_NAME
     args.air_pt2 = model_dir / DEFAULT_AIR_PT2
-    args.gpu_ids = [int(x) for x in
-                    (args.gpu_ids.split(",") if hasattr(args, "gpu_ids") else "0")
-                    if x.strip()]
+    args.gpu_ids = [int(x) for x in getattr(args, "gpu_ids", "0").split(",") if x.strip()]
     args.replicate = tuple(int(x) for x in args.replicate.split(",") if x)
     return args
 
 
-def _scenario_inputs(scenarios: list[Scenario], cfg) -> list[Path]:
-    inputs: set[Path] = set()
-    for sc in scenarios:
-        inputs.add(Path(sc.model))
-        if sc.mode == "dpa4":
-            inputs.add(Path(sc.npz))
-            if Path(sc.npz) == WATER3000_NPZ:
+def _case_inputs(cases: list[Case], cfg) -> list[Path]:
+    inputs = {Path(c.model) for c in cases}
+    lammps_cases = [c for c in cases if c.mode != "dpa4"]
+    for c in cases:
+        if c.mode == "dpa4":
+            inputs.add(Path(c.npz))
+            if Path(c.npz) == WATER3000_NPZ:
                 inputs.add(WATER_DATA)   # generation source
         else:
-            inputs |= {Path(sc.data), Path(sc.template)}
-    if any(sc.mode != "dpa4" for sc in scenarios):
+            inputs |= {Path(c.data), Path(c.template)}
+    if lammps_cases:
         inputs.add(Path(cfg.lammps_exe))
-        if any(sc.mode != "dpa4" and len(sc.gpus) > 1 for sc in scenarios):
+        if any(len(c.gpus) > 1 for c in lammps_cases):
             inputs.add(Path(cfg.mpi_exe))
     return sorted(inputs)
 
 
-def run_matrix(build_fn, cfg, *, freeze_targets, need_mpi: bool,
-               require_with_comm: bool, default_out: str) -> int:
-    """Shared main loop. ``build_fn(cfg) -> list[Scenario]`` is called once
+def run_matrix(build_fn, cfg, *, freeze_targets, require_with_comm: bool,
+               default_out: str) -> int:
+    """Shared main loop. ``build_fn(cfg) -> list[Case]`` is called once
     (dry-run/plan) and again after preflight, so GPU degradation renames the
-    multi-rank scenarios coherently."""
+    multi-rank cases coherently."""
     out_dir = Path(cfg.out or default_out).resolve()
 
-    scenarios = build_fn(cfg)
+    cases = build_fn(cfg)
 
     def print_plan():
-        print(f"plan: {len(scenarios)} scenarios -> {out_dir}")
-        for sc in scenarios:
+        print(f"plan: {len(cases)} cases -> {out_dir}")
+        for sc in cases:
             print(f"  - {sc.name:24s} {sc.mode}")
     print_plan()
 
     if cfg.dry_run:
-        for sc in scenarios:
-            print("\n" + " ".join(scenario_argv(sc, cfg, out_dir / sc.name)))
+        for sc in cases:
+            print("\n" + " ".join(case_argv(sc, cfg, out_dir / sc.name)))
         print("\ndry-run: nothing executed")
         return 0
 
     out_dir.mkdir(parents=True, exist_ok=True)
     manifest_path = out_dir / "manifest.json"
     manifest = {"argv": sys.argv, "started": time.strftime("%Y-%m-%d %H:%M:%S"),
-                "scenarios": {}}
+                "cases": {}}
     if manifest_path.exists() and not cfg.force:
-        try:
-            manifest["scenarios"] = json.loads(manifest_path.read_text()).get("scenarios", {})
-        except json.JSONDecodeError:
-            pass
+        old = _read_json(manifest_path) or {}
+        # accept the pre-rename key "scenarios" from earlier runs
+        manifest["cases"] = old.get("cases") or old.get("scenarios") or {}
 
     def save_manifest():
         manifest_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n")
 
     before = list(cfg.gpu_ids)
     preflight(cfg)
-    if cfg.gpu_ids != before:  # degraded: rebuild so scenario names match ranks
-        scenarios = build_fn(cfg)
+    if cfg.gpu_ids != before:  # degraded: rebuild so case names match ranks
+        cases = build_fn(cfg)
         print_plan()
 
-    # inputs the run itself produces: .pt2 via the freeze loop below, Fe
-    # artifacts via generate_fe(); only the rest must exist up front.
+    # inputs the run itself produces: .pt2 via the freeze loop below, Fe and
+    # water artifacts via their generators; only the rest must exist up front.
     producible = ({Path(pt2) for _, pt2 in freeze_targets}
                   | {FE_DATA, FE_NPZ, FE_TEMPLATE, WATER3000_NPZ})
-    missing = [p for p in _scenario_inputs(scenarios, cfg)
+    missing = [p for p in _case_inputs(cases, cfg)
                if not p.exists() and p not in producible]
     if missing:
         raise SystemExit(f"preflight: missing inputs: {[str(m) for m in missing]}")
@@ -489,35 +476,35 @@ def run_matrix(build_fn, cfg, *, freeze_targets, need_mpi: bool,
         manifest[f"pt2::{pt2.name}"] = str(pt2)
     if freeze_targets:
         save_manifest()
-    if any((sc.npz == FE_NPZ if sc.mode == "dpa4" else sc.data == FE_DATA)
-           for sc in scenarios):
+    if any((c.npz == FE_NPZ if c.mode == "dpa4" else c.data == FE_DATA)
+           for c in cases):
         generate_fe(cfg)
-    if any(sc.mode == "dpa4" and sc.npz == WATER3000_NPZ for sc in scenarios):
+    if any(c.mode == "dpa4" and c.npz == WATER3000_NPZ for c in cases):
         generate_water(cfg)
 
-    for sc in scenarios:
+    for sc in cases:
         sc_dir = out_dir / sc.name
         sc_dir.mkdir(parents=True, exist_ok=True)
-        if not cfg.force and scenario_status(sc, sc_dir):
+        if not cfg.force and case_status(sc, sc_dir):
             print(f"\n=== {sc.name}: already complete on disk -- skip (use --force)")
             continue
-        record = run_scenario(sc, cfg, sc_dir, sc_dir / "launch.log")
-        manifest["scenarios"][sc.name] = record
+        record = run_case(sc, cfg, sc_dir, sc_dir / "launch.log")
+        manifest["cases"][sc.name] = record
         save_manifest()
         print(f"=== {sc.name}: {'OK' if record.get('complete') else 'FAILED'} "
               f"in {record['elapsed_seconds']} s (rc={record['return_code']})")
 
     if cfg.analysis:
-        for sc in scenarios:
-            if not scenario_status(sc, out_dir / sc.name):
+        for sc in cases:
+            if not case_status(sc, out_dir / sc.name):
                 continue
-            rec = manifest["scenarios"].setdefault(sc.name, {})
-            rec["analysis"] = analyze_scenario(sc, out_dir / sc.name)
+            rec = manifest["cases"].setdefault(sc.name, {})
+            rec["analysis"] = analyze_case(sc, out_dir / sc.name)
             save_manifest()
 
     print("\nsummary")
-    for sc in scenarios:
-        rec = manifest["scenarios"].get(sc.name, {})
+    for sc in cases:
+        rec = manifest["cases"].get(sc.name, {})
         print(f"  {sc.name:24s} {'OK' if rec.get('complete') else 'failed/absent':12s} "
               f"{rec.get('elapsed_seconds', '-')} s")
     if cfg.pack:
