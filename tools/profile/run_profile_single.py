@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Single-machine profiling entrypoint (direct DeepMD inference + single-card
+"""Single-machine profiling entrypoint (direct DeepMD inference + single-rank
 LAMMPS), water and bcc Fe.
 
 The ONE capture core is tools/profile/test_dpa4_inference_profile.py -- this
-script only orchestrates. Multi-card LAMMPS lives in run_profile_multi.py;
+script only orchestrates. Multi-rank LAMMPS lives in run_profile_multi.py;
 everything shared is in tools/profile_runner.py.
 
 Cases (run from the project root, inside the DTK environment):
@@ -13,11 +13,11 @@ Cases (run from the project root, inside the DTK environment):
 * D3-air-triton-water3000  direct eval, Air + official Triton (--triton-infer
   --triton-parity: dense parity vs DP_TRITON_INFER=0 + kernel trace evidence)
 * D4-air-triton-fe3456  same, bcc Fe
-* L1-plus-water-single  LAMMPS single card, water (replicate 2,2,2 -> 36 000)
-* L3-plus-fe-single     LAMMPS single card, bcc Fe (replicate 2,2,2 -> 27 648)
-* L5-air-water-single   LAMMPS single card, water, Air control
+* L1-plus-water-single  LAMMPS single rank, water (replicate 2,2,2 -> 36 000)
+* L3-plus-fe-single     LAMMPS single rank, bcc Fe (replicate 2,2,2 -> 27 648)
+* L5-air-water-single   LAMMPS single rank, water, Air control
 
-Use the same --replicate in run_profile_multi.py so single-card and
+Use the same --replicate in run_profile_multi.py so single-rank and
 multi-rank keep the same global atom count.
 """
 import argparse

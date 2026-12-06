@@ -4,11 +4,11 @@
 Split of responsibilities (the "one core, two entrypoints" layout):
 
 * ``tools/profile/test_dpa4_inference_profile.py`` -- the capture core
-  (direct DeepMD inference, single-card LAMMPS, multi-rank LAMMPS). Never
+  (direct DeepMD inference, single-rank LAMMPS, multi-rank LAMMPS). Never
   duplicated; everything below shells out to it.
 * ``tools/profile/run_profile_single.py`` -- single-machine entrypoint:
-  direct inference (D1-D4) + single-card LAMMPS (L1/L3/L5), water and bcc Fe.
-* ``tools/profile/run_profile_multi.py``  -- multi-card entrypoint:
+  direct inference (D1-D4) + single-rank LAMMPS (L1/L3/L5), water and bcc Fe.
+* ``tools/profile/run_profile_multi.py``  -- multi-rank entrypoint:
   multi-rank LAMMPS (L2/L4/L6, one rank per ``--gpu-ids`` entry), water and
   bcc Fe.
 * this module -- what both entrypoints share: .pt2 freeze + with-comm

@@ -1,20 +1,20 @@
 #!/usr/bin/env python3
-"""Multi-card profiling entrypoint (multi-rank LAMMPS, one rank per GPU),
+"""Multi-rank profiling entrypoint (multi-rank LAMMPS, one rank per GPU),
 water and bcc Fe.
 
 The ONE capture core is tools/profile/test_dpa4_inference_profile.py -- this
-script only orchestrates. Single-machine (direct inference + single-card
+script only orchestrates. Single-machine (direct inference + single-rank
 LAMMPS) lives in run_profile_single.py; everything shared is in
 tools/profile_runner.py.
 
 Cases (run from the project root, inside the DTK environment), with
-N = len(--gpu-ids) = rank count (2 for a first two-card pass, then 4/8):
+N = len(--gpu-ids) = rank count (2 for a first two-rank pass, then 4/8):
 
 * L2-plus-water-Nr  LAMMPS N ranks, water (replicate 2,2,2 -> 36 000 global)
 * L4-plus-fe-Nr     LAMMPS N ranks, bcc Fe (replicate 2,2,2 -> 27 648 global)
 * L6-air-water-Nr   LAMMPS N ranks, water, Air control (--skip-air drops it)
 
-The rank count enters the case name and output directory, so 2/4/8-card
+The rank count enters the case name and output directory, so 2/4/8-rank
 runs never overwrite each other. Multi-rank requires the frozen .pt2 to carry
 the with-comm artifact (model/extra/forward_lower_with_comm.pt2); the runner
 verifies this after freezing and refuses to launch without it. Use the same
