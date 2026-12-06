@@ -293,22 +293,35 @@ def generate_fe(cfg) -> None:
         raise SystemExit("fe-system: round-trip validation failed")
 
 
+def _water_template_text() -> str:
+    sys.path.insert(0, str(PROFILE_DIR))
+    import test_dpa4_inference_profile as tool
+
+    return tool.WATER_TEMPLATE_TEXT
+
+
 def _validate_water_artifacts(cfg) -> bool:
-    if not (WATER3000_NPZ.exists() and WATER3000_DATA.exists()):
+    if not (WATER3000_NPZ.exists() and WATER3000_DATA.exists()
+            and WATER_TEMPLATE.exists()):
         return False
     sys.path.insert(0, str(PROFILE_DIR))
     import numpy as np
     import test_dpa4_inference_profile as tool
 
     coords, types, _ = tool._load_npz_system(WATER3000_NPZ)
-    return (coords.shape[1] == 3000
+    if not (coords.shape[1] == 3000
             and set(np.unique(types).tolist()) <= {0, 1}
-            and tool._lammps_atom_count(WATER3000_DATA) == 3000)
+            and tool._lammps_atom_count(WATER3000_DATA) == 3000):
+        return False
+    tool._validate_lammps_template(WATER_TEMPLATE.read_text(), cfg.replicate)
+    return True
 
 
 def generate_water(cfg) -> None:
     """3000-atom SPC/E water (1000 molecules) from the LAMMPS geometry: the
-    direct NPZ and the single/multi-rank LAMMPS data file."""
+    direct NPZ, the single/multi-rank data file and the LAMMPS input."""
+    if not WATER_TEMPLATE.exists() or cfg.force:
+        WATER_TEMPLATE.write_text(_water_template_text())
     if WATER3000_NPZ.exists() and WATER3000_DATA.exists() and not cfg.force:
         if _validate_water_artifacts(cfg):
             print("water-input: 3000 atoms present and valid, skip")
@@ -526,7 +539,8 @@ def run_matrix(cfg, mode: str) -> int:
 
     targets = freeze_targets(cfg) if mode != "direct" else []
     producible = ({Path(pt2) for _, pt2 in targets}
-                  | {cfg.fe_data, cfg.fe_npz, FE_TEMPLATE, WATER3000_NPZ, WATER3000_DATA})
+                  | {cfg.fe_data, cfg.fe_npz, FE_TEMPLATE,
+                     WATER3000_NPZ, WATER3000_DATA, WATER_TEMPLATE})
     missing = [p for p in _case_inputs(cases, cfg)
                if not p.exists() and p not in producible]
     if missing:

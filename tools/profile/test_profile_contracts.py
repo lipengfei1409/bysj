@@ -163,7 +163,7 @@ class ProfileContracts(unittest.TestCase):
         self.assertEqual(args.steps, 20)
         self.assertEqual(getattr(args, "profile_skip", None), 5)
         self.assertEqual(getattr(args, "profile_calls", None), 10)
-        template = Path(__file__).with_name("dpa4_water_profile.template").read_text()
+        template = cli.WATER_TEMPLATE_TEXT
         self.assertIn("fix integrate all nve", template)
         self.assertIn("timestep 0.25", template)
         self.assertIn("velocity all create 300.0 20261113", template)
@@ -610,11 +610,12 @@ class ProfileRunners(unittest.TestCase):
                 with zipfile.ZipFile(model, "w") as archive:
                     archive.writestr("metadata.json", '{"has_comm_artifact": true}')
                 (root / "water.data").write_text("2 atoms\n")
+                (root / "water.template").write_text(cli.WATER_TEMPLATE_TEXT)
                 executable = root / "lmp"
                 executable.touch()
                 args = cli.build_parser().parse_args([
                     "lammps", "--model-file", str(model), "--data-file", str(root / "water.data"),
-                    "--lammps-input", str(Path(__file__).with_name("dpa4_water_profile.template")),
+                    "--lammps-input", str(root / "water.template"),
                     "--lammps-exe", str(executable), "--mpi-exe", str(executable),
                     "--gpu-ids", ",".join(map(str, range(ranks))), "--world-size", str(ranks),
                     "--output-dir", str(root / "out"),

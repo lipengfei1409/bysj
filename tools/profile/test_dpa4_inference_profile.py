@@ -45,6 +45,35 @@ import torch
 _MIN_BYTES_PER_ATOM = 64 * 1024
 _MAX_SIZING_PROBES = 6
 
+WATER_TEMPLATE_TEXT = '''# DPA4 profiling template for the LAMMPS rdf-adf/data.spce water sample.
+units real
+atom_style full
+boundary p p p
+atom_modify map yes
+bond_style harmonic
+angle_style harmonic
+dihedral_style none
+improper_style none
+special_bonds lj/coul 1.0e-100 1.0e-100 1.0
+read_data ${data}
+replicate ${rx} ${ry} ${rz}
+bond_coeff 1 1000.00 1.000
+angle_coeff 1 100.0 109.47
+pair_style deepmd ${model}
+pair_coeff * * O H
+# Includes SPC/E harmonic bond and angle terms in addition to the DeepMD pair.
+velocity all create 300.0 20261113 mom yes rot yes dist gaussian
+timestep 0.25
+fix integrate all nve
+thermo 1
+thermo_style custom step atoms temp pe ke etotal
+# A trajectory supports checking that this is real MD, rather than run 0.
+dump trajectory all custom 1 trajectory.lammpstrj id type x y z
+dump_modify trajectory sort id
+run ${steps}
+'''
+
+
 
 def _normalize_system(coords: Any, atom_types: Any, cells: Any):
     coords = np.asarray(coords)
@@ -1989,9 +2018,8 @@ class DPA4ProfilerCLITests(unittest.TestCase):
             _validate_lammps_model_for_ranks(model, 2)
             _validate_lammps_model_for_ranks(model, 4)
 
-    def test_sample_water_template_matches_profile_contract(self):
-        template_path = Path(__file__).with_name("dpa4_water_profile.template")
-        template = template_path.read_text()
+    def test_water_template_matches_profile_contract(self):
+        template = WATER_TEMPLATE_TEXT
         self.assertIn("atom_style full", template)
         self.assertIn("pair_coeff * * O H", template)
         _validate_lammps_template(template, (2, 2, 2))

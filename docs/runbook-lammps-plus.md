@@ -58,8 +58,8 @@ PY
 /root/private_data/lipengfei/lammps-install/bin/lmp -h | grep -E 'PLUGIN' | head -2          # LAMMPS 须含 PLUGIN（deepmd 插件）
 command -v dp || echo "dp 不在 PATH：§1 有备选写法"
 ls /opt/mpi/bin/mpirun
-ls ../lammps/examples/rdf-adf/data.spce \
-   tools/profile/dpa4_water_profile.template
+ls ../lammps/examples/rdf-adf/data.spce
+# tools/profile/dpa4_water_profile.template 由 run_profile.py 首次运行时生成
 ls "$WATER3000" "$MODEL_DIR/DPA4-Plus-OMol25-100M-v20260820.pt" \
    "$MODEL_DIR/DPA4-Air-OMol25-100M-v20260820.pt"
 ```

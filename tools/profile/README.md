@@ -202,6 +202,12 @@ source /opt/dtk/env.sh && python3 tools/profile/test_dpa4_inference_profile.py l
 
 LAMMPS 默认运行 20 步，跳过前 5 次**后端模型调用**，采集随后 10 次；初始化力计算包含在跳过次数中。调用次数不是 MD 步数，窗口不会包含所有 LAMMPS 初始化。采集窗口内的邻居表更新、rank 内 PyTorch 活动以及可见的通信事件可在 trace 中检查；Kineto 并非整个 MPI 程序的系统级追踪器。
 
+水模板由 `tools/profile/run_profile.py` 首次运行时写入 `tools/profile/`（内容在采集核心的 `WATER_TEMPLATE_TEXT`），单独调用采集核心前用下面这行补出该文件，或先跑一次 `bash tools/profile/run_profile.sh single`。
+
+```bash
+python3 -c "import sys; sys.path.insert(0, 'tools/profile'); import test_dpa4_inference_profile as t; open('tools/profile/dpa4_water_profile.template', 'w').write(t.WATER_TEMPLATE_TEXT)"
+```
+
 水模板的 `pair_coeff * * O H` 按元素名映射 data 中的类型，模型须包含 O 和 H，并配合匹配的 full-style data；使用固定种子生成 300 K 初速、0.25 fs、NVE 积分。保留原 SPC/E harmonic bond/angle 项并叠加 DeepMD pair，作为现有样例的 profiling 配置，不代表纯 DeepMD 水模型。输出 `trajectory.lammpstrj` 可用于检查原子确实移动。其他体系应提供匹配的 MD 模板和积分设置。
 
 LAMMPS 扩胞使用 `--replicate`，不自动试跑最大体系；可先在单卡确定能运行的规模，然后固定该规模做单卡/多卡分析。当前工具仅支持单机多卡。
