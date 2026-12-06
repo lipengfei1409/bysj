@@ -210,9 +210,9 @@ def ensure_pt2(pt: Path, pt2: Path, cfg, log_dir: Path, *, require_with_comm: bo
             return pt2
         print(f"freeze: {label}: exists but without with-comm -- re-freezing")
     dp = shutil.which("dp")
-    argv = ([dp, "--pt", "freeze", "-m", str(pt), "-o", str(pt2)] if dp else
+    argv = ([dp, "--pt", "freeze", "-c", str(pt), "-o", str(pt2)] if dp else
             [sys.executable, "-m", "deepmd.pt.entrypoints.main",
-             "freeze", "-m", str(pt), "-o", str(pt2)])
+             "freeze", "-c", str(pt), "-o", str(pt2)])
     if dp is None:
         print("freeze: `dp` not on PATH; using deepmd.pt.entrypoints.main")
     log = log_dir / f"freeze-{label}.log"
