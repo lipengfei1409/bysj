@@ -26,12 +26,13 @@
 
 ## 0. 变量与预检
 
-本 runbook 的**可执行版**是 `tools/profile/run_profile.sh`（启动器）：一行命令跑 `run_profile_single.py`（单机：直推 D1–D4 + 单卡 L1/L3/L5）和 `run_profile_multi.py`（多卡：L2/L4/L6，rank 数 = `--gpu-ids` 个数，场景名带 `2r/4r/8r`），共享 `tools/profile/profile_runner.py`（冻结 / Fe 生成 / 续跑 / 分析 / 打包）。断点续跑（已完成的场景自动跳过），逐场景写 `<OUT>/manifest.json`。用法：
+本 runbook 的**可执行版**是 `tools/profile/run_profile.sh`，它调用 `run_profile.py` 的三种模式：`direct`（单卡 DeepMD 直推）、`single`（单卡 LAMMPS）、`multi-rank`（多卡 LAMMPS，rank 数 = `--gpu-ids` 个数）。每个模式两个 case：`fe-plus`（bcc Fe + Plus）与 `water-air`（SPC/E 水 3000 原子 + Air）。冻结（缺 `.pt2` 时）/ 输入生成（Fe 晶体、水 3000 原子）/ 断点续跑（已完成的 case 自动跳过）/ 分析 / 打包都由这一个脚本完成，逐 case 写 `<OUT>/manifest.json`。用法：
 
 ```bash
-bash tools/profile/run_profile.sh                             # all：先单机后两卡（启动器自带 DTK/插件环境）
-bash tools/profile/run_profile.sh multi --gpu-ids 0,1,2,3     # 4/8 卡改这里
-bash tools/profile/run_profile.sh single --skip-air --dry-run # 参数透传给入口
+bash tools/profile/run_profile.sh direct                 # 单卡直推（Triton 默认开）
+bash tools/profile/run_profile.sh single                 # 单卡 LAMMPS
+bash tools/profile/run_profile.sh multi-rank --gpu-ids 0,1   # 多卡：2/4/8 改卡列表
+bash tools/profile/run_profile.sh single --dry-run       # 只打印计划与命令
 ```
 
 命令参数（`--model-dir/--out/--water3000/--lammps-exe/--mpi-exe/--gpu-ids/--replicate` 等）与下面的变量一一对应；手动逐节执行时仍按本文档走。
@@ -186,7 +187,7 @@ python3 tools/profile/test_dpa4_inference_profile.py dpa4 \
 
 ## 3b. 官方 Triton 直推 + parity 门（D3、D4）
 
-`run_profile_single.py` 默认把这两个场景排在 D1/D2 之后（`--skip-triton` 可去掉，`--triton-level` 选级别，默认 2）。手动执行时在 D1/D2 的命令上加 `--triton-infer 2 --triton-parity`，模型换 Air：
+`run_profile.py direct` 自动把这两个 case（Air + 官方 Triton + parity）和 `fe-plus`/`water-air` 一起跑（`--skip-triton` 可去掉，`--triton-level` 选级别，默认 2），case 目录是 `profile-direct/water-air/` 与 `profile-direct/fe-plus/`。手动执行时在 §3 的命令上加 `--triton-infer 2 --triton-parity`，模型换 Air（D3/D4 只是本文档手动小节编号，工具输出里不出现）：
 
 ```bash
 # D3: Air + 水 3000（与旧 Air trace 同形，但走官方 Triton kernel）

@@ -1,0 +1,592 @@
+#!/usr/bin/env python3
+"""The profiling entrypoint: three run modes, two cases each.
+
+Modes (``bash tools/profile/run_profile.sh <mode>``):
+
+* ``direct``    -- single-GPU DeepMD direct inference (.pt, Triton on):
+  ``fe-plus`` (bcc Fe + Plus) and ``water-air`` (SPC/E water + Air).
+* ``single``    -- single-rank LAMMPS (.pt2): the same fe-plus / water-air pair.
+* ``multi-rank``-- multi-rank LAMMPS (one rank per ``--gpu-ids`` entry):
+  the same pair; the rank count enters the case name.
+
+All capture is done by the one core ``test_dpa4_inference_profile.py``. This
+script only orchestrates freeze, input generation, resume, analysis and
+packaging. Run from the project root, inside the DTK environment.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import shutil
+import subprocess
+import sys
+import tarfile
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+PROFILE_DIR = Path(__file__).resolve().parent
+PROFILE_TOOL = PROFILE_DIR / "test_dpa4_inference_profile.py"
+ANALYZE_TOOL = PROFILE_DIR / "analysis" / "analyze_trace.py"
+
+WATER_DATA = (ROOT.parent / "lammps" / "examples" / "rdf-adf" / "data.spce").resolve()
+WATER3000_NPZ = PROFILE_DIR / "water_spce_3000.npz"   # generated from WATER_DATA
+WATER3000_DATA = PROFILE_DIR / "water_spce_3000.data"  # same molecules, LAMMPS input
+WATER_TEMPLATE = PROFILE_DIR / "dpa4_water_profile.template"
+FE_DATA = PROFILE_DIR / "fe_bcc.data"
+FE_NPZ = PROFILE_DIR / "fe_bcc.npz"
+FE_TEMPLATE = PROFILE_DIR / "dpa4_fe_profile.template"
+
+DEFAULT_MODEL_DIR = "/root/private_data/lipengfei/model/DPA4-OMol"
+PLUS_PT_NAME = "DPA4-Plus-OMol25-100M-v20260820.pt"
+AIR_PT_NAME = "DPA4-Air-OMol25-100M-v20260820.pt"
+DEFAULT_PT2 = "DPA4-Plus.pt2"
+DEFAULT_AIR_PT2 = "DPA4-Air.pt2"
+DEFAULT_LMP_EXE = "/root/private_data/lipengfei/lammps-install/bin/lmp"
+DEFAULT_MPI_EXE = "/opt/mpi/bin/mpirun"
+
+OUT_DIRS = {
+    "direct": "/root/private_data/lipengfei/test_result/profile-direct",
+    "single": "/root/private_data/lipengfei/test_result/profile-single",
+    "multi-rank": "/root/private_data/lipengfei/test_result/profile-multi",
+}
+
+FE_TEMPLATE_TEXT = """\
+# DPA4 profiling template for the bcc Fe crystal (run_profile.py).
+# Profiling input only -- OMol25 models are molecular, forces on a metal are
+# out-of-distribution and carry no physical meaning. 20 steps x 0.25 fs never
+# rely on physical stability.
+units real
+atom_style atomic
+boundary p p p
+atom_modify map yes
+read_data ${data}
+replicate ${rx} ${ry} ${rz}
+pair_style deepmd ${model}
+pair_coeff * * Fe
+velocity all create 300.0 20261113 mom yes rot yes dist gaussian
+timestep 0.25
+fix integrate all nve
+thermo 1
+thermo_style custom step atoms temp pe ke etotal
+dump trajectory all custom 1 trajectory.lammpstrj id type x y z
+dump_modify trajectory sort id
+run ${steps}
+"""
+
+
+# --------------------------------------------------------------------------- #
+# cases
+
+
+class Case:
+    def __init__(self, name, mode, model, **kw):
+        self.__dict__.update(name=name, mode=mode, model=model, **kw)
+        # mode: dpa4 | lammps-single | lammps
+
+
+def case_argv(sc: Case, cfg, out_dir: Path) -> list[str]:
+    argv = [sys.executable, str(PROFILE_TOOL), sc.mode]
+    if sc.mode == "dpa4":
+        argv += ["--model-file", str(sc.model), "--input-npz", str(sc.npz),
+                 "--fixed-input", "--device", f"cuda:{sc.device}",
+                 "--output-dir", str(out_dir)]
+        if getattr(sc, "triton_infer", None) is not None:
+            argv += ["--triton-infer", str(sc.triton_infer)]
+        if getattr(sc, "triton_parity", False):
+            argv += ["--triton-parity"]
+        return argv
+    argv += ["--model-file", str(sc.model), "--data-file", str(sc.data),
+             "--lammps-input", str(sc.template), "--lammps-exe", cfg.lammps_exe,
+             "--gpu-ids", ",".join(map(str, sc.gpus)),
+             "--replicate", ",".join(map(str, cfg.replicate)),
+             "--steps", str(cfg.steps), "--profile-skip", str(cfg.profile_skip),
+             "--profile-calls", str(cfg.profile_calls), "--output-dir", str(out_dir)]
+    if len(sc.gpus) > 1:
+        argv += ["--world-size", str(len(sc.gpus)), "--mpi-exe", cfg.mpi_exe]
+    return argv
+
+
+# --------------------------------------------------------------------------- #
+# resume detection / output validation (same layout the capture core writes)
+
+
+def _read_json(path: Path):
+    try:
+        return json.loads(path.read_text())
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def direct_status(out_dir: Path):
+    for path in sorted(out_dir.glob("dpa4_*/dpa4_inference_profile_summary.json"),
+                       reverse=True):
+        data = _read_json(path)
+        if data and data.get("return_code") == 0:
+            return True, data
+    return False, None
+
+
+def lammps_status(out_dir: Path, mode: str):
+    for run in sorted((out_dir / mode).glob("run_*"), reverse=True):
+        data = _read_json(run / "profile_summary.json")
+        if data and data.get("return_code") == 0 and data.get("profile_valid"):
+            return True, run, data
+    return False, None, None
+
+
+def case_status(sc: Case, out_dir: Path) -> bool:
+    if sc.mode == "dpa4":
+        return direct_status(out_dir)[0]
+    return lammps_status(out_dir, sc.mode)[0]
+
+
+def _rank_no(p: Path) -> int:
+    for part in p.stem.split("_"):
+        if part.startswith("rank") and part[4:].isdigit():
+            return int(part[4:])
+    return 0
+
+
+def find_traces(sc: Case, out_dir: Path) -> list[Path]:
+    if sc.mode == "dpa4":
+        return sorted(out_dir.glob("dpa4_*/dpa4_inference_trace.json"))[-1:]
+    run = lammps_status(out_dir, sc.mode)[1]
+    if run is None:
+        return []
+    traces = [p for p in sorted(run.glob("deepmd_profile_*.json"))
+              if not p.name.endswith(".summary.json")]
+    if len(sc.gpus) > 1:
+        traces.sort(key=_rank_no)
+    return traces
+
+
+# --------------------------------------------------------------------------- #
+# freeze + input generation
+
+
+def preflight(cfg) -> None:
+    import torch
+
+    if not (torch.cuda.is_available() and torch.version.hip):
+        raise SystemExit("preflight: torch is not a HIP/DCU build -- run inside "
+                         "`source /opt/dtk/env.sh`")
+    count = torch.cuda.device_count()
+    print(f"preflight: torch {torch.__version__} | hip {torch.version.hip} | "
+          f"{count} devices | {torch.cuda.get_device_name(0)}")
+    if count < len(cfg.gpu_ids):
+        print(f"preflight: {len(cfg.gpu_ids)} GPUs requested but {count} visible; "
+              f"degrading multi-rank cases to {count} ranks")
+        cfg.gpu_ids = list(range(count))
+
+
+def with_comm_ok(pt2: Path) -> bool:
+    import zipfile
+
+    with zipfile.ZipFile(pt2) as zf:
+        return any(n.endswith("model/extra/forward_lower_with_comm.pt2") for n in zf.namelist())
+
+
+def pt2_complete(pt2: Path) -> bool:
+    import zipfile
+
+    try:
+        with zipfile.ZipFile(pt2) as zf:
+            names = zf.namelist()
+    except Exception:
+        return False
+    return any(n.endswith("model/extra/metadata.json") for n in names)
+
+
+def ensure_pt2(pt: Path, pt2: Path, cfg, log_dir: Path, *, require_with_comm: bool) -> Path:
+    """Freeze a .pt checkpoint into a .pt2 and verify the with-comm artifact."""
+    label = pt2.stem
+    if pt2.exists() and not cfg.force:
+        if with_comm_ok(pt2):
+            print(f"freeze: {label}: {pt2} exists with with-comm -- skip")
+            return pt2
+        if not pt2_complete(pt2):
+            print(f"freeze: {label}: exists but incomplete -- re-freezing")
+        elif not require_with_comm:
+            print(f"freeze: {label}: {pt2} exists (single-rank, no with-comm) "
+                  f"-- skip; multi-rank would re-freeze")
+            return pt2
+        else:
+            print(f"freeze: {label}: exists but without with-comm -- re-freezing")
+    dp = shutil.which("dp")
+    argv = ([dp, "--pt", "freeze", "-c", str(pt), "-o", str(pt2)] if dp else
+            [sys.executable, "-m", "deepmd.pt.entrypoints.main",
+             "freeze", "-c", str(pt), "-o", str(pt2)])
+    if dp is None:
+        print("freeze: `dp` not on PATH; using deepmd.pt.entrypoints.main")
+    log = log_dir / f"freeze-{label}.log"
+    print(f"freeze: {label}: running (log: {log}) -- AOTI takes minutes")
+    with log.open("w") as fh:
+        rc = subprocess.run(argv, cwd=ROOT, stdout=fh, stderr=subprocess.STDOUT).returncode
+    if rc != 0 or not pt2.exists():
+        sys.stdout.write(log.read_text()[-4000:])
+        raise SystemExit(f"freeze failed for {label} (rc={rc})")
+    if not with_comm_ok(pt2):
+        message = (f"{pt2} has no model/extra/forward_lower_with_comm.pt2; SeZM "
+                   f"should auto-export it -- attach freeze-{label}.log")
+        if require_with_comm:
+            raise SystemExit(message)
+        print(f"freeze: {label}: WARNING -- no with-comm artifact; single-rank only")
+    return pt2
+
+
+def _validate_fe_artifacts(cfg) -> bool:
+    if not all(p.exists() for p in (cfg.fe_data, cfg.fe_npz, FE_TEMPLATE)):
+        return False
+    sys.path.insert(0, str(PROFILE_DIR))
+    import numpy as np
+    import test_dpa4_inference_profile as tool
+
+    a = tool._read_lammps_system(cfg.fe_data)
+    b = tool._load_npz_system(cfg.fe_npz)
+    expected_cell = np.eye(3) * (cfg.fe_cells * 2.8665)
+    if (a[0].shape[1] != cfg.fe_atoms or b[0].shape[1] != cfg.fe_atoms
+            or not np.allclose(a[0], b[0])
+            or not np.allclose(np.asarray(a[2]), expected_cell.reshape(1, 9))
+            or not np.allclose(np.asarray(a[2]), np.asarray(b[2]))
+            or not np.all(a[1] == 0) or not np.all(b[1] == 0)
+            or tool._lammps_atom_count(cfg.fe_data) != cfg.fe_atoms):
+        return False
+    tool._validate_lammps_template(FE_TEMPLATE.read_text(), cfg.replicate)
+    return True
+
+
+def generate_fe(cfg) -> None:
+    if not cfg.force and _validate_fe_artifacts(cfg):
+        print(f"fe-system: {cfg.fe_atoms} atoms present and round-trip OK -- skip")
+        return
+    import numpy as np
+
+    cells, alat, rcut = cfg.fe_cells, 2.8665, 6.0
+    axis = np.arange(cells, dtype=np.float64) * alat
+    base = np.array([[0.0, 0.0, 0.0], [0.5, 0.5, 0.5]]) * alat
+    coords = np.concatenate([base + np.array([i, j, k])
+                             for i in axis for j in axis for k in axis])
+    box = cells * alat
+    lines = [f"bcc Fe {len(coords)} atoms, a={alat} A (profiling input, no physics)", "",
+             f"{len(coords)} atoms", "1 atom types", "",
+             f"0.0 {box:.6f} xlo xhi", f"0.0 {box:.6f} ylo yhi", f"0.0 {box:.6f} zlo zhi",
+             "", "Masses", "", "1 55.845", "", "Atoms # atomic", ""]
+    lines += [f"{n} 1 {x:.6f} {y:.6f} {z:.6f}" for n, (x, y, z) in enumerate(coords, 1)]
+    cfg.fe_data.write_text("\n".join(lines) + "\n")
+    np.savez(cfg.fe_npz, coords=coords[None].astype(np.float64),
+             atom_types=np.zeros((1, len(coords)), dtype=np.int32),
+             cells=np.array([[box, 0, 0, 0, box, 0, 0, 0, box]], dtype=np.float64),
+             type_map=np.asarray(["Fe"], dtype=np.str_))
+    FE_TEMPLATE.write_text(FE_TEMPLATE_TEXT)
+
+    n, edges = len(coords), 0
+    for s in range(0, n, 512):
+        d = coords[None, :, :] - coords[s:s + 512, None, :]
+        d -= box * np.round(d / box)
+        dist2 = np.einsum("ijk,ijk->ij", d, d)
+        edges += int(((dist2 < rcut * rcut) & (dist2 > 1e-8)).sum())
+    print(f"fe-system: atoms {n} | box {box:.4f} A | directed edges {edges} "
+          f"({edges / n:.1f}/atom, bcc expects 64)")
+    assert n == cfg.fe_atoms and edges == 64 * n, (n, edges)
+    if not _validate_fe_artifacts(cfg):
+        raise SystemExit("fe-system: round-trip validation failed")
+
+
+def _validate_water_artifacts(cfg) -> bool:
+    if not (WATER3000_NPZ.exists() and WATER3000_DATA.exists()):
+        return False
+    sys.path.insert(0, str(PROFILE_DIR))
+    import numpy as np
+    import test_dpa4_inference_profile as tool
+
+    coords, types, _ = tool._load_npz_system(WATER3000_NPZ)
+    return (coords.shape[1] == 3000
+            and set(np.unique(types).tolist()) <= {0, 1}
+            and tool._lammps_atom_count(WATER3000_DATA) == 3000)
+
+
+def generate_water(cfg) -> None:
+    """3000-atom SPC/E water (1000 molecules) from the LAMMPS geometry: the
+    direct NPZ and the single/multi-rank LAMMPS data file."""
+    if WATER3000_NPZ.exists() and WATER3000_DATA.exists() and not cfg.force:
+        if _validate_water_artifacts(cfg):
+            print("water-input: 3000 atoms present and valid -- skip")
+            return
+    WATER3000_NPZ.unlink(missing_ok=True)
+    WATER3000_DATA.unlink(missing_ok=True)
+    argv = [sys.executable, str(PROFILE_TOOL), "generate-data",
+            "--geometry", str(WATER_DATA), "--atoms", "3000",
+            "--output-data", str(WATER3000_DATA),
+            "--output-npz", str(WATER3000_NPZ),
+            "--input-type-map", "O,H"]
+    print("+", " ".join(argv))
+    done = subprocess.run(argv, check=False)
+    if done.returncode != 0:
+        raise SystemExit(f"generate-data failed rc={done.returncode} "
+                         f"(needs {WATER_DATA})")
+    if not _validate_water_artifacts(cfg):
+        raise SystemExit("water-input: validation failed "
+                         "(expected 3000 atoms, types O/H only)")
+    print(f"water-input: 3000 atoms (1000 SPC/E molecules) from {WATER_DATA.name}")
+
+
+def freeze_targets(cfg) -> list[tuple[Path, Path]]:
+    targets = [(Path(cfg.model_file), Path(cfg.pt2))]
+    targets.append((cfg.air_pt, cfg.air_pt2))
+    return targets
+
+
+# --------------------------------------------------------------------------- #
+# execution
+
+
+def run_case(sc: Case, cfg, out_dir: Path, log_path: Path) -> dict:
+    argv = case_argv(sc, cfg, out_dir)
+    print(f"\n=== {sc.name}: {argv[2]} ... (log {log_path})")
+    started = time.perf_counter()
+    with log_path.open("w") as fh:
+        rc = subprocess.run(argv, cwd=ROOT, stdout=fh, stderr=subprocess.STDOUT).returncode
+    record = {"command": argv, "return_code": rc,
+              "elapsed_seconds": round(time.perf_counter() - started, 1)}
+    if sc.mode == "dpa4":
+        done, summary = direct_status(out_dir)
+        if done:
+            record.update(complete=True, backend=summary.get("backend"),
+                          atom_count=summary.get("atom_count"),
+                          triton=summary.get("triton"),
+                          triton_parity=summary.get("triton_parity"))
+    else:
+        done, run, summary = lammps_status(out_dir, sc.mode)
+        if done:
+            record.update(complete=True, run_dir=str(run), ranks=summary.get("ranks"))
+    record.setdefault("complete", False)
+    if rc != 0 and not record["complete"]:
+        record["log_tail"] = log_path.read_text()[-1500:]
+    return record
+
+
+def analyze_case(sc: Case, out_dir: Path) -> dict:
+    traces = find_traces(sc, out_dir)
+    record = {"traces": [str(t) for t in traces], "analyses": []}
+    single_rank = sc.mode == "dpa4" or len(sc.gpus) == 1
+    for i, trace in enumerate(traces):
+        suffix = "analysis.json" if single_rank else f"analysis-rank{i}.json"
+        out_json = out_dir / suffix
+        argv = [sys.executable, str(ANALYZE_TOOL), str(trace), "--json", str(out_json)]
+        rc = subprocess.run(argv, cwd=ROOT, capture_output=True, text=True).returncode
+        record["analyses"].append({"trace": str(trace), "json": str(out_json),
+                                   "return_code": rc})
+        print(f"analyze: {sc.name}: rank{i} -> {out_json} (rc={rc})")
+    return record
+
+
+def pack(out_dir: Path) -> Path:
+    tar_path = out_dir.parent / f"{out_dir.name}-results.tar.gz"
+    with tarfile.open(tar_path, "w:gz") as tar:
+        tar.add(out_dir, arcname=out_dir.name)
+    print(f"pack: {tar_path} ({tar_path.stat().st_size / 1e6:.1f} MB)")
+    return tar_path
+
+
+# --------------------------------------------------------------------------- #
+# CLI
+
+
+def add_common_args(p: argparse.ArgumentParser, *, multi: bool) -> None:
+    p.add_argument("--model-file", default=None,
+                   help=f"Plus .pt checkpoint (default {DEFAULT_MODEL_DIR}/{PLUS_PT_NAME})")
+    p.add_argument("--pt2", default=None,
+                   help=f"Plus .pt2 target (default {DEFAULT_MODEL_DIR}/{DEFAULT_PT2})")
+    p.add_argument("--model-dir", default=DEFAULT_MODEL_DIR)
+    p.add_argument("--lammps-exe", default=DEFAULT_LMP_EXE)
+    p.add_argument("--fe-cells", type=int, default=12,
+                   help="bcc Fe conventional cells per axis; atoms = 2*N^3 "
+                        "(12: 3456 atoms; 8: 1024 for tight memory)")
+    p.add_argument("--replicate", default="1,1,1",
+                   help="LAMMPS replication of the input data file (default 1,1,1)")
+    p.add_argument("--steps", type=int, default=20)
+    p.add_argument("--profile-skip", dest="profile_skip", type=int, default=5)
+    p.add_argument("--profile-calls", dest="profile_calls", type=int, default=10)
+    p.add_argument("--out", default=None, help="output root (manifest lives here)")
+    p.add_argument("--no-analysis", dest="analysis", action="store_false")
+    p.add_argument("--no-pack", dest="pack", action="store_false")
+    p.add_argument("--force", action="store_true", help="rerun completed runs too")
+    p.add_argument("--dry-run", action="store_true",
+                   help="print the plan and every command; execute nothing")
+    if multi:
+        p.add_argument("--mpi-exe", default=DEFAULT_MPI_EXE)
+        p.add_argument("--gpu-ids", default="0,1",
+                       help="visible GPU indices; the count IS the rank count (2/4/8)")
+
+
+def finalize_cfg(args):
+    model_dir = Path(args.model_dir)
+    if args.model_file is None:
+        args.model_file = str(model_dir / PLUS_PT_NAME)
+    if args.pt2 is None:
+        args.pt2 = str(model_dir / DEFAULT_PT2)
+    args.air_pt = model_dir / AIR_PT_NAME
+    args.air_pt2 = model_dir / DEFAULT_AIR_PT2
+    args.gpu_ids = [int(x) for x in getattr(args, "gpu_ids", "0").split(",") if x.strip()]
+    args.replicate = tuple(int(x) for x in args.replicate.split(",") if x)
+    if len(args.replicate) != 3 or any(x < 1 for x in args.replicate):
+        raise ValueError("--replicate must contain three positive integers")
+    if args.fe_cells < 5:
+        raise ValueError("--fe-cells must be >= 5 (box must exceed twice the 6 A cutoff)")
+    args.fe_atoms = 2 * args.fe_cells ** 3
+    stem = "fe_bcc" if args.fe_cells == 12 else f"fe_bcc_{args.fe_atoms}"
+    args.fe_data = PROFILE_DIR / f"{stem}.data"
+    args.fe_npz = PROFILE_DIR / f"{stem}.npz"
+    args.fe_lammps_atoms = args.fe_atoms
+    args.water_lammps_atoms = 3000
+    for copies in args.replicate:
+        args.fe_lammps_atoms *= copies
+        args.water_lammps_atoms *= copies
+    args.triton_level = 2
+    args.parity = True
+    return args
+
+
+def build_cases(cfg, mode: str) -> list[Case]:
+    if mode == "direct":
+        pt, air = Path(cfg.model_file), cfg.air_pt
+        triton = dict(triton_infer=cfg.triton_level, triton_parity=cfg.parity)
+        return [
+            Case("fe-plus", "dpa4", model=pt, npz=cfg.fe_npz, device=0, **triton),
+            Case("water-air", "dpa4", model=air, npz=WATER3000_NPZ, device=0, **triton),
+        ]
+    gpus = cfg.gpu_ids if mode == "multi-rank" else [0]
+    rank_suffix = f"-{len(gpus)}r" if mode == "multi-rank" else ""
+    fe_name = ("fe-plus" if cfg.fe_lammps_atoms == 3456
+               else f"fe-plus-{cfg.fe_lammps_atoms}")
+    water_name = ("water-air" if cfg.water_lammps_atoms == 3000
+                  else f"water-air-{cfg.water_lammps_atoms}")
+    cases = [
+        Case(fe_name + rank_suffix, "lammps-single" if mode == "single" else "lammps",
+             model=Path(cfg.pt2), data=cfg.fe_data, template=FE_TEMPLATE, gpus=gpus),
+        Case(water_name + rank_suffix, "lammps-single" if mode == "single" else "lammps",
+             model=cfg.air_pt2, data=WATER3000_DATA, template=WATER_TEMPLATE, gpus=gpus),
+    ]
+    return cases
+
+
+def _case_inputs(cases: list[Case], cfg) -> list[Path]:
+    inputs = {Path(c.model) for c in cases}
+    lammps_cases = [c for c in cases if c.mode != "dpa4"]
+    for c in cases:
+        if c.mode == "dpa4":
+            inputs.add(Path(c.npz))
+            if Path(c.npz) == WATER3000_NPZ:
+                inputs.add(WATER_DATA)
+        else:
+            inputs |= {Path(c.data), Path(c.template)}
+            if Path(c.data) == WATER3000_DATA:
+                inputs.add(WATER_DATA)
+    if lammps_cases:
+        inputs.add(Path(cfg.lammps_exe))
+        if any(len(c.gpus) > 1 for c in lammps_cases):
+            inputs.add(Path(cfg.mpi_exe))
+    return sorted(inputs)
+
+
+def run_matrix(cfg, mode: str) -> int:
+    out_dir = Path(cfg.out or OUT_DIRS[mode]).resolve()
+    cases = build_cases(cfg, mode)
+
+    def print_plan():
+        print(f"plan: {len(cases)} cases -> {out_dir}")
+        for sc in cases:
+            print(f"  - {sc.name:24s} {sc.mode}")
+    print_plan()
+
+    if cfg.dry_run:
+        for sc in cases:
+            print("\n" + " ".join(case_argv(sc, cfg, out_dir / sc.name)))
+        print("\ndry-run: nothing executed")
+        return 0
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    manifest_path = out_dir / "manifest.json"
+    manifest = {"argv": sys.argv, "started": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "mode": mode, "cases": {}}
+    if manifest_path.exists() and not cfg.force:
+        old = _read_json(manifest_path) or {}
+        manifest["cases"] = old.get("cases") or old.get("scenarios") or {}
+
+    def save_manifest():
+        manifest_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n")
+
+    before = list(cfg.gpu_ids)
+    if mode == "multi-rank":
+        preflight(cfg)
+    if cfg.gpu_ids != before:
+        cases = build_cases(cfg, mode)
+        print_plan()
+
+    targets = freeze_targets(cfg) if mode != "direct" else []
+    producible = ({Path(pt2) for _, pt2 in targets}
+                  | {cfg.fe_data, cfg.fe_npz, FE_TEMPLATE, WATER3000_NPZ, WATER3000_DATA})
+    missing = [p for p in _case_inputs(cases, cfg)
+               if not p.exists() and p not in producible]
+    if missing:
+        raise SystemExit(f"preflight: missing inputs: {[str(m) for m in missing]}")
+
+    for pt, pt2 in targets:
+        pt2 = ensure_pt2(Path(pt), Path(pt2), cfg, out_dir,
+                         require_with_comm=(mode == "multi-rank"))
+        manifest[f"pt2::{pt2.name}"] = str(pt2)
+    if targets:
+        save_manifest()
+    if any((c.npz if c.mode == "dpa4" else c.data) == cfg.fe_npz or
+           (c.mode != "dpa4" and c.data == cfg.fe_data) for c in cases):
+        generate_fe(cfg)
+    generate_water(cfg)
+
+    for sc in cases:
+        sc_dir = out_dir / sc.name
+        sc_dir.mkdir(parents=True, exist_ok=True)
+        if not cfg.force and case_status(sc, sc_dir):
+            print(f"\n=== {sc.name}: already complete on disk -- skip (use --force)")
+            continue
+        record = run_case(sc, cfg, sc_dir, sc_dir / "launch.log")
+        manifest["cases"][sc.name] = record
+        save_manifest()
+        print(f"=== {sc.name}: {'OK' if record.get('complete') else 'FAILED'} "
+              f"in {record['elapsed_seconds']} s (rc={record['return_code']})")
+
+    if cfg.analysis:
+        for sc in cases:
+            if not case_status(sc, out_dir / sc.name):
+                continue
+            rec = manifest["cases"].setdefault(sc.name, {})
+            rec["analysis"] = analyze_case(sc, out_dir / sc.name)
+            save_manifest()
+
+    print("\nsummary")
+    for sc in cases:
+        rec = manifest["cases"].get(sc.name, {})
+        print(f"  {sc.name:24s} {'OK' if rec.get('complete') else 'failed/absent':12s} "
+              f"{rec.get('elapsed_seconds', '-')} s")
+    if cfg.pack:
+        pack(out_dir)
+    print("\nnext: bring back the tar + manifest.json; then check fe-plus energy/"
+          "force finiteness before trusting Fe timings.")
+    return 0
+
+
+def main() -> int:
+    p = argparse.ArgumentParser(
+        description=__doc__.split("\n", 1)[0],
+        formatter_class=argparse.RawDescriptionHelpFormatter, epilog=__doc__)
+    sub = p.add_subparsers(dest="mode", required=True)
+    for name in ("direct", "single", "multi-rank"):
+        sp = sub.add_parser(name, help=__doc__.split(name, 1)[-1].strip()[:120])
+        add_common_args(sp, multi=(name == "multi-rank"))
+    args = p.parse_args()
+    cfg = finalize_cfg(args)
+    return run_matrix(cfg, args.mode)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

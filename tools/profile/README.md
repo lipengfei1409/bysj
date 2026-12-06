@@ -1,6 +1,6 @@
 # DPA4 热点分析：三种场景
 
-> 注：入口是 [run_profile_single.py](run_profile_single.py)（单机）与 [run_profile_multi.py](run_profile_multi.py)（多卡），共享 `tools/profile_runner.py`；[run_profile.sh](run_profile.sh) 一键启动（`single` / `multi` / `all`）。
+> 注：入口是 [run_profile.py](run_profile.py)，一个脚本三种模式：`direct`（单卡 DeepMD 直推）、`single`（单卡 LAMMPS）、`multi-rank`（多卡 LAMMPS），每模式两个 case（`fe-plus`、`water-air`）。[run_profile.sh](run_profile.sh) 一键启动并配好环境：`bash tools/profile/run_profile.sh {direct|single|multi-rank}`。
 
 从项目根目录执行下面命令。三种场景均测试原始 DeepMD：直接模式调用 `deepmd.infer.DeepPot`，由 DeepMD 自动选择 `pt` 或 `pt_expt` 等后端；LAMMPS 使用 DeepMD 导出模型及 C++ 后端。测试入口不导入本仓库模型适配器，也不加载本仓库 HIP 算子扩展。这里分析热点，不计算加速比；采集墙钟耗时包含 profiler 开销。
 
@@ -111,7 +111,7 @@ summary 新增两块内容：
 - `triton.trace_evidence`（带 `--profile` 时）：从**已安装的 DeepMD** 的 sezm/dpa1/env_mat Triton 模块收集 JIT kernel 名（不从 trace 里猜，ATen 也有 `*_kernel` 符号），与 Chrome trace 的 device kernel 事件对表，给出命中 kernel 的调用次数与设备耗时。`matched_kernel_count == 0` 且注册表非空时，note 明确写"该次跑的是稠密参考路径"，调优结论作废。
 - `bmm_attribution`（`--bmm-attribution`，需 `--profile`）：把 `aten::bmm/mm/matmul/addmm` 按"op + 输入形状 + DeepMD 栈帧"分组计数。栈帧取含 `deepmd/pt/` 或 `deepmd/pt_expt/` 的第一个 frame；找不到记 `?`，不推断。计数含 ATen 嵌套包装（不是设备 launch 数）。用于把"gemm 族均值"拆成逐形状站点（配套 [docs/gemm.md](../../docs/gemm.md) 的归因入口）。
 
-不一致时 summary 写 `return_code: 2` 并抛错退出；`run_profile_single.py` 据此把场景标为 FAILED，rerun 会重跑而不是跳过。单机入口新增 D3/D4（Air + 官方 Triton + parity）两个场景，`--triton-level` 选级别（默认 2），`--skip-triton` 可去掉。
+不一致时 summary 写 `return_code: 2` 并抛错退出；`run_profile.py direct` 据此把该 case 标为 FAILED，rerun 会重跑而不是跳过。直推模式的 `fe-plus` 与 `water-air` 都带 `--triton-infer 2 --triton-parity`（`--triton-level` 选级别，`--skip-triton` 可去掉）。
 
 ### 已移除：融合接缝 A/B（`--fused`）
 
@@ -280,11 +280,13 @@ done
 | --- | --- | --- |
 | `pt_expt`，`lower_input_kind=graph` | 构造时传 `neighbor_graph_method='ase'`；已编译相应 DeepMD CPU op 时也可 `'cell'` | CPU 构图、图传回 HIP，模型仍在 DCU 执行；ASE 必须已安装 |
 | `pt_expt`，nlist 路径 | 构造时传 `nlist_backend='native'` | dense 邻居搜索可能耗用大量主机内存，先固定基础输入规模 |
-| 旧 `pt` SeZM 自建邻居 | 在 DeepMD 内部修邻居选择/搜索，或用经验证的 graph 导出模型 | 外层 `nlist_backend='native'` 被忽略，解决不了内部 vesin/nv 调用 |
+| 旧 `pt` SeZM 自建邻居 | profiling 在 eval 期间临时接入普通 `vesin` 的 CPU 搜索 | 不改 DeepMD 源文件；外层 `nlist_backend='native'` 仍会被 SeZM 忽略 |
 
 手动验证第一种路径时改 `_construct_deepmd_model` 的构造（`neighbor_graph_method='ase'`），随后原命令加 `--fixed-input` 先验证 4500 原子完整推理。CLI 没有 `--neighbor-graph-method` / `--nlist-backend` 参数；不要给 graph 模型同时传 `nlist_backend='native'`（DeepMD 会拒绝）。长期修复落点是 DeepMD 共享的 `vesin_search_ijs`：无 HIP 实现时明确把坐标/盒移到 CPU 搜索、`i,j,S` 返回原设备，且选择器按设备执行能力筛 `nv`；该方案含 CPU 搜索与传输，不能宣称全程 GPU 构图。
 
-2026-12-06 更新：旧 `pt` 路径（直推 `dpa4` case 走的）已在 deepmd-kit `46adfd33` 修复——`sezm_model.py::_select_neighbor_builder` 在 HIP 运行时改选 `CpuVesinNeighborList`（CPU 搜索、返回原设备张量；`vesin` 包仍需 `pip install 'vesin[torch]'`，只需 import 成功）。pt_expt 的 graph 路径（`vesin_search_ijs`）尚未修，用到 `lower_input_kind=graph` 时仍按上表处理。
+HIP 的旧 `pt` SeZM 直推由 profiling 脚本临时适配，不再修改 deepmd-kit 源文件。脚本在 eval 期间选择原有 `VesinNeighborList`，只把原始 `(i,j,S)` 搜索切到普通 `vesin` 的 NumPy/CPU 接口。DeepMD 仍在原设备上构造边向量、执行模型和求导；正常结束或异常退出都会恢复原函数。Triton parity 的 baseline 和被测阶段使用同一适配。
+
+只需在已有 HIP PyTorch 环境中补装 `python3 -m pip install vesin`，无需 `vesin[torch]` 或重装 torch。summary 的 `neighbor_search` 会记录 CPU 搜索、运行时适配和计时范围。CPU 搜索及主机/设备传输都计入 eval 时间，不能把整次 eval 称为纯 GPU 推理，也不能预先承诺搜索只需几毫秒。LAMMPS 的邻居表和 `.pt2` 导出不走该适配；`pt_expt` graph 路径仍按上表单独配置。
 
 ### Segmentation fault 判断
 
