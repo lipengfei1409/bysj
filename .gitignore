@@ -19,6 +19,6 @@ test-results/
 kernels/gemm/gemm_bench
 kernels/gemm/gemm_kernel.o
 
-# tools/profile: on-demand profiling inputs (generate_fe / generate_water)
 *.data
 *.npz
+*.template
