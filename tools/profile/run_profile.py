@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
-"""The profiling entrypoint: three run modes, two cases each.
+"""Profile DeepMD in three run modes, two cases each.
 
-Modes (``bash tools/profile/run_profile.sh <mode>``):
+    bash tools/profile/run_profile.sh direct|single|multi-rank
 
-* ``direct``    -- single-GPU DeepMD direct inference (.pt, Triton on):
-  ``fe-plus`` (bcc Fe + Plus) and ``water-air`` (SPC/E water + Air).
-* ``single``    -- single-rank LAMMPS (.pt2): the same fe-plus / water-air pair.
-* ``multi-rank``-- multi-rank LAMMPS (one rank per ``--gpu-ids`` entry):
-  the same pair; the rank count enters the case name.
+direct runs single-GPU DeepMD inference on the .pt checkpoints, with Triton
+level 2 and the parity gate on. single runs single-rank LAMMPS on the .pt2
+files. multi-rank runs LAMMPS with one rank per --gpu-ids entry, and the
+rank count goes into the case name. Every mode profiles the same pair:
+fe-plus (bcc Fe + Plus) and water-air (SPC/E water + Air).
 
-All capture is done by the one core ``test_dpa4_inference_profile.py``. This
-script only orchestrates freeze, input generation, resume, analysis and
-packaging. Run from the project root, inside the DTK environment.
+Capture lives in test_dpa4_inference_profile.py. This file handles the
+freeze, input generation, resume, analysis and packaging around it. Run it
+from the project root inside the DTK environment.
 """
 from __future__ import annotations
 
@@ -53,9 +53,9 @@ OUT_DIRS = {
 
 FE_TEMPLATE_TEXT = """\
 # DPA4 profiling template for the bcc Fe crystal (run_profile.py).
-# Profiling input only -- OMol25 models are molecular, forces on a metal are
-# out-of-distribution and carry no physical meaning. 20 steps x 0.25 fs never
-# rely on physical stability.
+# Profiling input only. OMol25 models are molecular, so forces on a metal
+# carry no physical meaning. The 20 steps at 0.25 fs never rely on physical
+# stability.
 units real
 atom_style atomic
 boundary p p p
@@ -169,7 +169,7 @@ def preflight(cfg) -> None:
     import torch
 
     if not (torch.cuda.is_available() and torch.version.hip):
-        raise SystemExit("preflight: torch is not a HIP/DCU build -- run inside "
+        raise SystemExit("preflight: torch is not a HIP/DCU build; run inside "
                          "`source /opt/dtk/env.sh`")
     count = torch.cuda.device_count()
     print(f"preflight: torch {torch.__version__} | hip {torch.version.hip} | "
@@ -203,16 +203,16 @@ def ensure_pt2(pt: Path, pt2: Path, cfg, log_dir: Path, *, require_with_comm: bo
     label = pt2.stem
     if pt2.exists() and not cfg.force:
         if with_comm_ok(pt2):
-            print(f"freeze: {label}: {pt2} exists with with-comm -- skip")
+            print(f"freeze: {label}: exists with with-comm, skip")
             return pt2
         if not pt2_complete(pt2):
-            print(f"freeze: {label}: exists but incomplete -- re-freezing")
+            print(f"freeze: {label}: exists but incomplete, re-freezing")
         elif not require_with_comm:
-            print(f"freeze: {label}: {pt2} exists (single-rank, no with-comm) "
-                  f"-- skip; multi-rank would re-freeze")
+            print(f"freeze: {label}: single-rank copy without with-comm, skip; "
+                  f"multi-rank re-freezes")
             return pt2
         else:
-            print(f"freeze: {label}: exists but without with-comm -- re-freezing")
+            print(f"freeze: {label}: without with-comm, re-freezing")
     dp = shutil.which("dp")
     argv = ([dp, "--pt", "freeze", "-c", str(pt), "-o", str(pt2)] if dp else
             [sys.executable, "-m", "deepmd.pt.entrypoints.main",
@@ -220,7 +220,7 @@ def ensure_pt2(pt: Path, pt2: Path, cfg, log_dir: Path, *, require_with_comm: bo
     if dp is None:
         print("freeze: `dp` not on PATH; using deepmd.pt.entrypoints.main")
     log = log_dir / f"freeze-{label}.log"
-    print(f"freeze: {label}: running (log: {log}) -- AOTI takes minutes")
+    print(f"freeze: {label}: running (log {log}); AOTI takes minutes")
     with log.open("w") as fh:
         rc = subprocess.run(argv, cwd=ROOT, stdout=fh, stderr=subprocess.STDOUT).returncode
     if rc != 0 or not pt2.exists():
@@ -228,10 +228,10 @@ def ensure_pt2(pt: Path, pt2: Path, cfg, log_dir: Path, *, require_with_comm: bo
         raise SystemExit(f"freeze failed for {label} (rc={rc})")
     if not with_comm_ok(pt2):
         message = (f"{pt2} has no model/extra/forward_lower_with_comm.pt2; SeZM "
-                   f"should auto-export it -- attach freeze-{label}.log")
+                   f"should auto-export it; attach freeze-{label}.log")
         if require_with_comm:
             raise SystemExit(message)
-        print(f"freeze: {label}: WARNING -- no with-comm artifact; single-rank only")
+        print(f"freeze: {label}: WARNING: no with-comm artifact, single-rank only")
     return pt2
 
 
@@ -258,7 +258,7 @@ def _validate_fe_artifacts(cfg) -> bool:
 
 def generate_fe(cfg) -> None:
     if not cfg.force and _validate_fe_artifacts(cfg):
-        print(f"fe-system: {cfg.fe_atoms} atoms present and round-trip OK -- skip")
+        print(f"fe-system: {cfg.fe_atoms} atoms present, round-trip OK, skip")
         return
     import numpy as np
 
@@ -311,7 +311,7 @@ def generate_water(cfg) -> None:
     direct NPZ and the single/multi-rank LAMMPS data file."""
     if WATER3000_NPZ.exists() and WATER3000_DATA.exists() and not cfg.force:
         if _validate_water_artifacts(cfg):
-            print("water-input: 3000 atoms present and valid -- skip")
+            print("water-input: 3000 atoms present and valid, skip")
             return
     WATER3000_NPZ.unlink(missing_ok=True)
     WATER3000_DATA.unlink(missing_ok=True)
@@ -343,7 +343,7 @@ def freeze_targets(cfg) -> list[tuple[Path, Path]]:
 
 def run_case(sc: Case, cfg, out_dir: Path, log_path: Path) -> dict:
     argv = case_argv(sc, cfg, out_dir)
-    print(f"\n=== {sc.name}: {argv[2]} ... (log {log_path})")
+    print(f"\n=== {sc.name}: {argv[2]}, log at {log_path}")
     started = time.perf_counter()
     with log_path.open("w") as fh:
         rc = subprocess.run(argv, cwd=ROOT, stdout=fh, stderr=subprocess.STDOUT).returncode
@@ -402,7 +402,7 @@ def add_common_args(p: argparse.ArgumentParser, *, multi: bool) -> None:
     p.add_argument("--lammps-exe", default=DEFAULT_LMP_EXE)
     p.add_argument("--fe-cells", type=int, default=12,
                    help="bcc Fe conventional cells per axis; atoms = 2*N^3 "
-                        "(12: 3456 atoms; 8: 1024 for tight memory)")
+                        "(12 gives 3456, 8 gives 1024 when memory is tight)")
     p.add_argument("--replicate", default="1,1,1",
                    help="LAMMPS replication of the input data file (default 1,1,1)")
     p.add_argument("--steps", type=int, default=20)
@@ -417,7 +417,7 @@ def add_common_args(p: argparse.ArgumentParser, *, multi: bool) -> None:
     if multi:
         p.add_argument("--mpi-exe", default=DEFAULT_MPI_EXE)
         p.add_argument("--gpu-ids", default="0,1",
-                       help="visible GPU indices; the count IS the rank count (2/4/8)")
+                       help="visible GPU indices; the count is the rank count (2/4/8)")
 
 
 def finalize_cfg(args):
@@ -538,8 +538,12 @@ def run_matrix(cfg, mode: str) -> int:
         manifest[f"pt2::{pt2.name}"] = str(pt2)
     if targets:
         save_manifest()
-    if any((c.npz if c.mode == "dpa4" else c.data) == cfg.fe_npz or
-           (c.mode != "dpa4" and c.data == cfg.fe_data) for c in cases):
+    needs_fe = any(
+        (c.mode == "dpa4" and Path(c.npz) == cfg.fe_npz)
+        or (c.mode != "dpa4" and Path(c.data) == cfg.fe_data)
+        for c in cases
+    )
+    if needs_fe:
         generate_fe(cfg)
     generate_water(cfg)
 
@@ -547,7 +551,7 @@ def run_matrix(cfg, mode: str) -> int:
         sc_dir = out_dir / sc.name
         sc_dir.mkdir(parents=True, exist_ok=True)
         if not cfg.force and case_status(sc, sc_dir):
-            print(f"\n=== {sc.name}: already complete on disk -- skip (use --force)")
+            print(f"\n=== {sc.name}: complete on disk, skip (use --force)")
             continue
         record = run_case(sc, cfg, sc_dir, sc_dir / "launch.log")
         manifest["cases"][sc.name] = record
@@ -570,9 +574,16 @@ def run_matrix(cfg, mode: str) -> int:
               f"{rec.get('elapsed_seconds', '-')} s")
     if cfg.pack:
         pack(out_dir)
-    print("\nnext: bring back the tar + manifest.json; then check fe-plus energy/"
-          "force finiteness before trusting Fe timings.")
+    print("\nnext: send back the tar and manifest.json, then check that fe-plus "
+          "energy and force are finite before trusting the Fe timings.")
     return 0
+
+
+SUBCOMMAND_HELP = {
+    "direct": "single-GPU DeepMD inference on the .pt checkpoints",
+    "single": "single-rank LAMMPS on the .pt2 files",
+    "multi-rank": "LAMMPS with one rank per --gpu-ids entry",
+}
 
 
 def main() -> int:
@@ -580,8 +591,8 @@ def main() -> int:
         description=__doc__.split("\n", 1)[0],
         formatter_class=argparse.RawDescriptionHelpFormatter, epilog=__doc__)
     sub = p.add_subparsers(dest="mode", required=True)
-    for name in ("direct", "single", "multi-rank"):
-        sp = sub.add_parser(name, help=__doc__.split(name, 1)[-1].strip()[:120])
+    for name in SUBCOMMAND_HELP:
+        sp = sub.add_parser(name, help=SUBCOMMAND_HELP[name])
         add_common_args(sp, multi=(name == "multi-rank"))
     args = p.parse_args()
     cfg = finalize_cfg(args)
