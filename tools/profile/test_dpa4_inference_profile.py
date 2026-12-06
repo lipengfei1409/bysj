@@ -5,6 +5,8 @@ Direct inference defaults to memory-based periodic replication (70% of available
 memory), followed by 5 same-size warmup calls and exactly one recorded eval.
 Use --fixed-input to disable scaling. The direct path calls deepmd.infer.DeepPot
 without importing this project's model adapter or installing native patches.
+On HIP/pt SeZM, a scoped runtime adapter uses ordinary vesin for CPU neighbor
+search and restores the original functions afterward; DeepMD source is untouched.
 --bmm-attribution adds matmul shape/source counts to the same capture and summary.
 --triton-parity first captures a DP_TRITON_INFER=0 dense baseline on the same
 input, then gates the measured run on energy/force/virial agreement and on
@@ -32,7 +34,7 @@ import tempfile
 import time
 import unittest
 import zipfile
-from contextlib import redirect_stdout
+from contextlib import ExitStack, contextmanager, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -849,6 +851,74 @@ def _compare_inference_outputs(baseline, candidate, atol: float, rtol: float):
             "atol": float(atol), "rtol": float(rtol)}
 
 
+def _vesin_cpu_search_ijs(positions, cell, periodic, rcut, device):
+    """Search detached geometry on CPU; DeepMD rebuilds differentiable edges."""
+    from vesin import NeighborList
+
+    points = np.ascontiguousarray(positions.detach().cpu().numpy(), dtype=np.float64)
+    box = (np.ascontiguousarray(cell.detach().cpu().numpy(), dtype=np.float64)
+           if periodic else np.zeros((3, 3), dtype=np.float64))
+    if not len(points):
+        arrays = (np.empty(0, dtype=np.int64), np.empty(0, dtype=np.int64),
+                  np.empty((0, 3), dtype=np.int64))
+    else:
+        arrays = NeighborList(cutoff=float(rcut), full_list=True).compute(
+            points=points, box=box, periodic=periodic, quantities="ijS",
+        )
+    # Copy vesin-owned arrays before another search can reuse their storage.
+    return tuple(torch.as_tensor(np.array(a, dtype=np.int64, copy=True), device=device)
+                 for a in arrays)
+
+
+@contextmanager
+def _profile_neighbor_search(model):
+    """Scoped HIP/pt compatibility adapter; never writes DeepMD source files.
+
+    Only the nondifferentiable i/j/shift search runs on CPU. Model operators,
+    geometry reconstruction and force/virial differentiation remain in DeepMD.
+    """
+    report = {"backend": "DeepMD default", "runtime_adapter": False}
+    if torch.version.hip is None or _deepmd_backend_name(model) != "pt":
+        yield report
+        return
+    wrapper = getattr(model.deep_eval, "dp", None)
+    if wrapper is None:
+        yield report
+        return
+    inner = wrapper.model["Default"]
+    self_built = getattr(inner, "use_self_built_nlist", None)
+    if not callable(self_built) or not self_built():
+        yield report
+        return
+    try:
+        import vesin
+    except ImportError as error:
+        raise RuntimeError(
+            "HIP direct profiling needs the CPU neighbor-search package: "
+            "python3 -m pip install vesin (vesin[torch] is not required)"
+        ) from error
+    if not hasattr(vesin, "NeighborList"):
+        raise RuntimeError("Installed vesin does not provide NeighborList")
+    sez_module = importlib.import_module("deepmd.pt.model.model.sezm_model")
+    nlist_module = importlib.import_module("deepmd.pt_expt.utils.vesin_neighbor_list")
+    graph_module = importlib.import_module("deepmd.pt_expt.utils.vesin_graph_builder")
+    old_builder = sez_module._select_neighbor_builder
+    old_search = graph_module.vesin_search_ijs
+    report = {
+        "backend": "vesin", "search_device": "cpu", "runtime_adapter": True,
+        "deepmd_source_modified": False,
+        "note": "CPU search and host/device transfers are included in eval timing",
+    }
+    print("Neighbor search: " + json.dumps(report), flush=True)
+    try:
+        sez_module._select_neighbor_builder = lambda nf, device: nlist_module.VesinNeighborList()
+        graph_module.vesin_search_ijs = _vesin_cpu_search_ijs
+        yield report
+    finally:
+        sez_module._select_neighbor_builder = old_builder
+        graph_module.vesin_search_ijs = old_search
+
+
 def _capture_triton_parity_baseline(args, source_system, device):
     """Capture DP_TRITON_INFER=0 reference outputs on the identical input.
 
@@ -859,7 +929,9 @@ def _capture_triton_parity_baseline(args, source_system, device):
     baseline_args = SimpleNamespace(**vars(args))
     baseline_args.triton_infer = 0
     model = _construct_deepmd_model(baseline_args)
+    neighbors = ExitStack()
     try:
+        neighbors.enter_context(_profile_neighbor_search(model))
         backend = model.deep_eval
         lower_input_kind = (getattr(backend, "metadata", None) or {}).get(
             "lower_input_kind"
@@ -880,6 +952,7 @@ def _capture_triton_parity_baseline(args, source_system, device):
             model.eval(selected_system[0], selected_system[2], selected_system[1])
         )
     finally:
+        neighbors.close()
         close = getattr(model, "close", None)
         if callable(close):
             close()
@@ -968,7 +1041,9 @@ def _run_dpa4(args) -> int:
             _capture_triton_parity_baseline(args, source_system, device)
         )
     model = _construct_deepmd_model(args)
+    neighbors = ExitStack()
     try:
+        neighbor_report = neighbors.enter_context(_profile_neighbor_search(model))
         backend = model.deep_eval
         lower_input_kind = (getattr(backend, "metadata", None) or {}).get(
             "lower_input_kind"
@@ -1093,6 +1168,7 @@ def _run_dpa4(args) -> int:
             "model_format": Path(args.model_file).suffix.lower(),
             "model_implementation": "deepmd.infer.DeepPot",
             "operator_source": "original DeepMD",
+            "neighbor_search": neighbor_report,
             "type_mapping": type_mapping,
             "device": str(device),
             "device_name": device_name,
@@ -1140,6 +1216,7 @@ def _run_dpa4(args) -> int:
             )
         return 0
     finally:
+        neighbors.close()
         close = getattr(model, "close", None)
         if callable(close):
             close()

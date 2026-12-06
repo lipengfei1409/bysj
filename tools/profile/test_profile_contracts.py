@@ -363,8 +363,11 @@ class ProfileContracts(unittest.TestCase):
     def test_generate_data_preserves_water_element_labels_for_profiling(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "expanded.npz"
+            source = Path(tmp) / "water.npz"
+            np.savez(source, coords=np.zeros((1, 4500, 3)),
+                     atom_types=np.tile([0, 1, 1], 1500), cells=np.eye(3) * 35)
             self.assertEqual(cli.main([
-                "generate-data", "--input-npz", str(Path(__file__).with_name("water_spce_4500.npz")),
+                "generate-data", "--input-npz", str(source),
                 "--replicate", "2,1,1", "--output-npz", str(path),
                 "--input-type-map", "O,H",
             ]), 0)
