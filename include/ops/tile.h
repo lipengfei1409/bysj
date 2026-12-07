@@ -55,20 +55,20 @@ struct TileView {
     Shape<Rank> shape{};
     StridedLayout<Rank> layout{};
 
-    DMK_HOST_DEVICE constexpr size_t numel() const { return shape.numel(); }
+    HIP_HOST_DEVICE constexpr size_t numel() const { return shape.numel(); }
 
-    DMK_HOST_DEVICE constexpr size_t offset(const Shape<Rank>& index) const {
+    HIP_HOST_DEVICE constexpr size_t offset(const Shape<Rank>& index) const {
         return layout.offset(shape, index);
     }
 
-    DMK_HOST_DEVICE constexpr bool is_contiguous() const {
+    HIP_HOST_DEVICE constexpr bool is_contiguous() const {
         return layout.is_contiguous(shape);
     }
 };
 
 // Number of tiles that cover `shape` along `axis`.
 template <size_t Rank>
-DMK_HOST_DEVICE constexpr size_t tile_count(const Shape<Rank>& shape,
+HIP_HOST_DEVICE constexpr size_t tile_count(const Shape<Rank>& shape,
                                             const TileShape<Rank>& tile,
                                             size_t axis) {
     return tile.dims[axis] == 0
@@ -79,7 +79,7 @@ DMK_HOST_DEVICE constexpr size_t tile_count(const Shape<Rank>& shape,
 // A dense LDS tile (row-major) or one with explicit strides, e.g. the padded
 // attention pages.
 template <typename T, size_t Rank>
-DMK_HOST_DEVICE inline TileView<T, Rank, MemorySpace::Shmem> make_lds_view(
+HIP_HOST_DEVICE inline TileView<T, Rank, MemorySpace::Shmem> make_lds_view(
     T* data, const Shape<Rank>& shape) {
     TileView<T, Rank, MemorySpace::Shmem> view;
     view.data = data;
@@ -89,7 +89,7 @@ DMK_HOST_DEVICE inline TileView<T, Rank, MemorySpace::Shmem> make_lds_view(
 }
 
 template <typename T, size_t Rank>
-DMK_HOST_DEVICE inline TileView<T, Rank, MemorySpace::Shmem> make_lds_view(
+HIP_HOST_DEVICE inline TileView<T, Rank, MemorySpace::Shmem> make_lds_view(
     T* data, const Shape<Rank>& shape, const StridedLayout<Rank>& layout) {
     TileView<T, Rank, MemorySpace::Shmem> view;
     view.data = data;
@@ -101,7 +101,7 @@ DMK_HOST_DEVICE inline TileView<T, Rank, MemorySpace::Shmem> make_lds_view(
 // The tile at `coord` of a tensor tiled with `tile`. The result is clamped to
 // the tensor edge and is empty when the coordinate is past the end.
 template <typename T, size_t Rank, MemorySpace Space, typename Layout>
-DMK_HOST_DEVICE inline TileView<T, Rank, Space> make_tile(
+HIP_HOST_DEVICE inline TileView<T, Rank, Space> make_tile(
     const Tensor<T, Rank, Space, Layout>& tensor, const TileShape<Rank>& tile,
     const size_t (&coord)[Rank]) {
     Shape<Rank> origin{};
@@ -128,7 +128,7 @@ DMK_HOST_DEVICE inline TileView<T, Rank, Space> make_tile(
 // require a tile-aligned origin, which is what instruction words carry: e.g.
 // a GEMM op asks for the 16x16 block at (m0, n0).
 template <typename T, size_t Rank, MemorySpace Space, typename Layout>
-DMK_HOST_DEVICE inline TileView<T, Rank, Space> make_tile_at(
+HIP_HOST_DEVICE inline TileView<T, Rank, Space> make_tile_at(
     const Tensor<T, Rank, Space, Layout>& tensor, const TileShape<Rank>& tile,
     const size_t (&origin)[Rank]) {
     TileView<T, Rank, Space> view;
@@ -151,7 +151,7 @@ DMK_HOST_DEVICE inline TileView<T, Rank, Space> make_tile_at(
 
 // Offset of the `linear`-th element of a view in row-major order.
 template <typename View>
-DMK_HOST_DEVICE inline size_t row_major_offset(const View& view,
+HIP_HOST_DEVICE inline size_t row_major_offset(const View& view,
                                                size_t linear) {
     constexpr size_t Rank = View::rank;
     Shape<Rank> index{};
@@ -165,7 +165,7 @@ DMK_HOST_DEVICE inline size_t row_major_offset(const View& view,
 
 // Fill every element of a view.
 template <typename View, typename T>
-DMK_HOST_DEVICE inline void fill_tile(const View& view, T value,
+HIP_HOST_DEVICE inline void fill_tile(const View& view, T value,
                                       size_t worker_id,
                                       size_t worker_count) {
     if (worker_count == 0 || worker_id >= worker_count) return;
@@ -178,7 +178,7 @@ DMK_HOST_DEVICE inline void fill_tile(const View& view, T value,
 // views are inconsistent (shape mismatch, null data) or the worker is idle;
 // the caller can use the return value to fall back to a masked path.
 template <typename Dst, typename Src>
-DMK_HOST_DEVICE inline bool copy_tile(const Dst& dst, const Src& src,
+HIP_HOST_DEVICE inline bool copy_tile(const Dst& dst, const Src& src,
                                       size_t worker_id, size_t worker_count) {
     static_assert(Dst::rank == Src::rank,
                   "tile views must have the same rank");
@@ -264,7 +264,7 @@ DMK_HOST_DEVICE inline bool copy_tile(const Dst& dst, const Src& src,
 // source shape, so no worker ever zeroes another worker's data. The source
 // must not be larger than the destination, which is what make_tile returns.
 template <typename Dst, typename Src>
-DMK_HOST_DEVICE inline bool load_tile(const Dst& dst, const Src& src,
+HIP_HOST_DEVICE inline bool load_tile(const Dst& dst, const Src& src,
                                       size_t worker_id, size_t worker_count) {
     static_assert(Dst::rank == Src::rank,
                   "tile views must have the same rank");

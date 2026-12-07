@@ -94,7 +94,7 @@ protected:
     // No user-declared destructor: derived ops must stay trivially
     // destructible because the VM reuses the op buffer without destroying it.
 
-    DMK_HOST_DEVICE const int* instruction() const { return instruction_; }
+    HIP_HOST_DEVICE const int* instruction() const { return instruction_; }
 
 private:
     const int* instruction_;

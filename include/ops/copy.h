@@ -25,30 +25,30 @@
 
 #include <cstdint>
 
-#ifndef DMK_HOST_DEVICE
+#ifndef HIP_HOST_DEVICE
 #if defined(__HIPCC__)
-#define DMK_HOST_DEVICE __host__ __device__
+#define HIP_HOST_DEVICE __host__ __device__
 #else
-#define DMK_HOST_DEVICE
+#define HIP_HOST_DEVICE
 #endif
 #endif
 
 namespace ops::copy {
 
 template <typename Vec, typename T>
-DMK_HOST_DEVICE inline bool aligned(const T* pointer) {
+HIP_HOST_DEVICE inline bool aligned(const T* pointer) {
     return (reinterpret_cast<std::uintptr_t>(pointer) & (alignof(Vec) - 1)) == 0;
 }
 
 template <typename Vec, typename T>
-DMK_HOST_DEVICE inline Vec load_vec(const T* pointer) {
+HIP_HOST_DEVICE inline Vec load_vec(const T* pointer) {
     static_assert(sizeof(Vec) % sizeof(T) == 0,
                   "the vector must be a whole number of elements");
     return *reinterpret_cast<const Vec*>(pointer);
 }
 
 template <typename Vec, typename T>
-DMK_HOST_DEVICE inline void store_vec(T* pointer, Vec value) {
+HIP_HOST_DEVICE inline void store_vec(T* pointer, Vec value) {
     static_assert(sizeof(Vec) % sizeof(T) == 0,
                   "the vector must be a whole number of elements");
     *reinterpret_cast<Vec*>(pointer) = value;

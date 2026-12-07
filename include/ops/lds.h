@@ -30,11 +30,11 @@
 #include <cstddef>
 #include <cstdint>
 
-#ifndef DMK_HOST_DEVICE
+#ifndef HIP_HOST_DEVICE
 #if defined(__HIPCC__)
-#define DMK_HOST_DEVICE __host__ __device__
+#define HIP_HOST_DEVICE __host__ __device__
 #else
-#define DMK_HOST_DEVICE
+#define HIP_HOST_DEVICE
 #endif
 #endif
 

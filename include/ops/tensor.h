@@ -11,9 +11,9 @@ struct Shape {
     static_assert(Rank > 0, "Shape rank must be positive");
     size_t dims[Rank]{};
 
-    DMK_HOST_DEVICE constexpr size_t ndim() const { return Rank; }
+    HIP_HOST_DEVICE constexpr size_t ndim() const { return Rank; }
 
-    DMK_HOST_DEVICE constexpr bool try_numel(size_t& result) const {
+    HIP_HOST_DEVICE constexpr bool try_numel(size_t& result) const {
         for (size_t axis = 0; axis < Rank; ++axis) {
             if (dims[axis] == 0) {
                 result = 0;
@@ -28,7 +28,7 @@ struct Shape {
         return true;
     }
 
-    DMK_HOST_DEVICE constexpr size_t numel() const {
+    HIP_HOST_DEVICE constexpr size_t numel() const {
         size_t result = 0;
         const bool valid = try_numel(result);
         assert(valid && "Shape element count overflow");
@@ -41,7 +41,7 @@ template <size_t Rank>
 struct StridedLayout {
     size_t strides[Rank]{};
 
-    DMK_HOST_DEVICE static constexpr StridedLayout contiguous(const Shape<Rank>& shape) {
+    HIP_HOST_DEVICE static constexpr StridedLayout contiguous(const Shape<Rank>& shape) {
         StridedLayout result{};
         size_t step = 1;
         for (size_t axis = Rank; axis-- > 0;) {
@@ -51,14 +51,14 @@ struct StridedLayout {
         return result;
     }
 
-    DMK_HOST_DEVICE constexpr size_t offset(const Shape<Rank>&, const Shape<Rank>& indices) const {
+    HIP_HOST_DEVICE constexpr size_t offset(const Shape<Rank>&, const Shape<Rank>& indices) const {
         size_t result = 0;
         for (size_t axis = 0; axis < Rank; ++axis)
             result += indices.dims[axis] * strides[axis];
         return result;
     }
 
-    DMK_HOST_DEVICE constexpr bool is_contiguous(const Shape<Rank>& shape) const {
+    HIP_HOST_DEVICE constexpr bool is_contiguous(const Shape<Rank>& shape) const {
         for (size_t axis = 0; axis < Rank; ++axis)
             if (shape.dims[axis] == 0) return true;
         size_t step = 1;
@@ -91,16 +91,16 @@ struct ShmemSwizzleLayout {
 
     uint32_t row_xor_mask = bank_count - 1;
 
-    DMK_HOST_DEVICE constexpr size_t row_stride(const Shape<2>& shape) const {
+    HIP_HOST_DEVICE constexpr size_t row_stride(const Shape<2>& shape) const {
         const size_t cols = shape.dims[1];
         return (cols / group_elements + (cols % group_elements != 0)) * group_elements;
     }
 
-    DMK_HOST_DEVICE constexpr size_t required_elements(const Shape<2>& shape) const {
+    HIP_HOST_DEVICE constexpr size_t required_elements(const Shape<2>& shape) const {
         return shape.dims[0] * row_stride(shape);
     }
 
-    DMK_HOST_DEVICE constexpr bool try_required_elements(const Shape<2>& shape,
+    HIP_HOST_DEVICE constexpr bool try_required_elements(const Shape<2>& shape,
                                                         size_t& result) const {
         const size_t groups = shape.dims[1] / group_elements +
                                    (shape.dims[1] % group_elements != 0);
@@ -111,7 +111,7 @@ struct ShmemSwizzleLayout {
         return true;
     }
 
-    DMK_HOST_DEVICE constexpr size_t offset(const Shape<2>& shape,
+    HIP_HOST_DEVICE constexpr size_t offset(const Shape<2>& shape,
                                                 const Shape<2>& indices) const {
         const size_t row = indices.dims[0];
         const size_t col = indices.dims[1];
@@ -123,7 +123,7 @@ struct ShmemSwizzleLayout {
         return row * row_stride(shape) + physical_word * elements_per_bank + lane;
     }
 
-    DMK_HOST_DEVICE constexpr bool is_contiguous(const Shape<2>&) const { return false; }
+    HIP_HOST_DEVICE constexpr bool is_contiguous(const Shape<2>&) const { return false; }
 };
 
 template <typename Layout>
@@ -164,18 +164,18 @@ struct Tensor {
     Shape<Rank> shape{};
     Layout layout{};
 
-    DMK_HOST_DEVICE constexpr size_t numel() const { return shape.numel(); }
+    HIP_HOST_DEVICE constexpr size_t numel() const { return shape.numel(); }
 
-    DMK_HOST_DEVICE constexpr size_t offset(const Shape<Rank>& indices) const {
+    HIP_HOST_DEVICE constexpr size_t offset(const Shape<Rank>& indices) const {
         return layout.offset(shape, indices);
     }
 
-    DMK_HOST_DEVICE constexpr bool is_contiguous() const {
+    HIP_HOST_DEVICE constexpr bool is_contiguous() const {
         return layout.is_contiguous(shape);
     }
 
     template <size_t NewRank>
-    DMK_HOST_DEVICE constexpr bool reshape(
+    HIP_HOST_DEVICE constexpr bool reshape(
         const Shape<NewRank>& new_shape,
         Tensor<T, NewRank, Space, StridedLayout<NewRank>>& result) const {
         if constexpr (!is_same<Layout, StridedLayout<Rank>>::value) {
@@ -191,7 +191,7 @@ struct Tensor {
         }
     }
 
-    DMK_HOST_DEVICE constexpr Tensor transpose(size_t first,
+    HIP_HOST_DEVICE constexpr Tensor transpose(size_t first,
                                              size_t second) const {
         static_assert(is_same<Layout, StridedLayout<Rank>>::value,
                       "Transpose of swizzled LDS requires a new physical layout");
@@ -214,7 +214,7 @@ struct Tensor<Fragment, Rank, MemorySpace::Register, Layout> {
     Shape<Rank> shape;
     Layout layout;
 
-    DMK_HOST_DEVICE constexpr size_t numel() const { return shape.numel(); }
+    HIP_HOST_DEVICE constexpr size_t numel() const { return shape.numel(); }
 };
 
 
@@ -248,7 +248,7 @@ inline void from_torch(at::Tensor& src, Tensor<T, Rank, Space, Layout>& out) {
     out.data = src.data_ptr<Element>();
 }
 
-// Reinterpret the same Torch-owned storage with the DMK view's shape/strides.
+// Reinterpret the same Torch-owned storage with the HIP view's shape/strides.
 // `out` must already own the same starting pointer; as_strided keeps that
 // storage alive and allocates no new HBM buffer.
 template <typename T, size_t Rank, MemorySpace Space,
@@ -259,7 +259,7 @@ inline void to_torch(const Tensor<T, Rank, Space, Layout>& src,
     static_assert(is_same<Layout, StridedLayout<Rank>>::value,
                   "Torch data requires a strided HBM layout");
     static_assert(!is_const<T>::value,
-                  "A const DMK tensor cannot become a mutable Torch tensor");
+                  "A const HIP tensor cannot become a mutable Torch tensor");
     TORCH_CHECK(out.defined(),
                 "to_torch requires an existing Torch tensor owning the storage");
     TORCH_CHECK(out.is_cuda(), "to_torch requires a DCU/CUDA owner");
