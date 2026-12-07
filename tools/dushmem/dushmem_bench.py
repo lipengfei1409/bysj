@@ -13,11 +13,11 @@ MPI 基线使用主机内存，pair 与 DUSHMEM 同为单向发送，get 对照�
 RCCL 测量 ncclSend/ncclRecv 点对点带宽（--modes rccl-put,rccl-get）：
 pair 下推/拉方向与 DUSHMEM 相同，ring 下每个 rank 在同一 group 内
 向下一 rank 发送并从上一 rank 接收；unique id 由 rank 0 生成后经 MPI 广播。
-默认数据量为 128MiB、256MiB、512MiB、1GiB、2GiB、4GiB、8GiB。
+默认数据量为 128MiB、256MiB、512MiB、1GiB（默认上限 1GiB，更大可用 --sizes 手动指定）。
 --chunk-bytes 默认 256MiB，两种通信均按此分块，速率按完整数据量计算。
 --blocks 默认 1（单块逐 chunk 传输）；大于 1 时设备侧一条消息改用一次 grid 启动，
 每个 block 搬一个等分切片，用于测试 dushmemx_putmem_block 多块并发能否重叠（最多 80 CU）。
-最大数据量 8GiB、window=1 时，每 PE 需要 16GiB 主机缓冲和 16GiB 设备对称缓冲。
+默认最大数据量 1GiB、window=1 时，每 PE 需要 2GiB 主机缓冲和 2GiB 设备对称缓冲。
 临时数据生成和校验按 1MiB 分块，均在计时外。
 默认生成 comparison.png 和 comparison.svg：横轴数据量、左轴利用率%、右轴 GB/s，
 MPI 与 DUSHMEM 各一条线。--peak-gbps 必须填写实际参考峰值；--no-plot 可跳过绘图。
@@ -53,7 +53,7 @@ MODES = ("device-put", "device-get", "stream-put", "stream-get", "device-barrier
          "rccl-put", "rccl-get")
 MPI_MODES = ("mpi-host-put", "mpi-host-get", "mpi-barrier")
 RCCL_ID_BYTES = 128  # NCCL_UNIQUE_ID_BYTES; rccl_unique_id validates the real sizeof.
-DEFAULT_SIZES = "128MiB,256MiB,512MiB,1GiB,2GiB,4GiB,8GiB"
+DEFAULT_SIZES = "128MiB,256MiB,512MiB,1GiB"
 CHECK_BLOCK = 1 << 20  # Keep payload generation and validation temporary storage bounded.
 RDC_FALLBACKS = ("-fgpu-rdc", "--rdc=true", "-rdc", "")  # hipcc/dcc dialects differ; manual documents -rdc=true.
 CODE_OBJECT_FLAG = "-mcode-object-version=4"  # DUSHMEM libraries ship v4 objects; dcc's default is v5 (user guide).
