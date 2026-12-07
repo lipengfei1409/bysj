@@ -44,6 +44,23 @@ __global__ void put_kernel(void* dst, const void* src, size_t bytes, int peer) {
 __global__ void get_kernel(void* dst, const void* src, size_t bytes, int peer) {
     dushmemx_getmem_block(dst, src, bytes, peer);
 }
+// Grid-parallel transfers (--blocks > 1): one launch puts `blocks` blocks on
+// the device together and each moves one slice, testing whether concurrent
+// putmem_block/getmem_block calls overlap (multiple CUs copying at once).
+__global__ void put_blocks_kernel(void* dst, const void* src, size_t bytes, int peer, size_t slice) {
+    size_t offset = static_cast<size_t>(blockIdx.x) * slice;
+    if (offset >= bytes) return;
+    size_t length = bytes - offset < slice ? bytes - offset : slice;
+    dushmemx_putmem_block(static_cast<char*>(dst) + offset, static_cast<const char*>(src) + offset,
+                           length, peer);
+}
+__global__ void get_blocks_kernel(void* dst, const void* src, size_t bytes, int peer, size_t slice) {
+    size_t offset = static_cast<size_t>(blockIdx.x) * slice;
+    if (offset >= bytes) return;
+    size_t length = bytes - offset < slice ? bytes - offset : slice;
+    dushmemx_getmem_block(static_cast<char*>(dst) + offset, static_cast<const char*>(src) + offset,
+                           length, peer);
+}
 __global__ void barrier_kernel() { dushmemx_barrier_all_block(); }
 }
 
@@ -143,6 +160,24 @@ int ds_get(void* dst, const void* src, size_t bytes, int peer, int device_api) {
         require_init();
         if (device_api) get_kernel<<<1, block_threads, 0, stream>>>(dst, src, bytes, peer);
         else dushmemx_getmem_on_stream(dst, src, bytes, peer, stream);
+        hip_check(hipGetLastError());
+    });
+}
+int ds_put_blocks(void* dst, const void* src, size_t bytes, int peer, int blocks) {
+    return checked([&] {
+        require_init();
+        if (blocks < 1) throw std::runtime_error("ds_put_blocks requires a positive block count");
+        const size_t slice = (bytes + static_cast<size_t>(blocks) - 1) / blocks;
+        put_blocks_kernel<<<blocks, block_threads, 0, stream>>>(dst, src, bytes, peer, slice);
+        hip_check(hipGetLastError());
+    });
+}
+int ds_get_blocks(void* dst, const void* src, size_t bytes, int peer, int blocks) {
+    return checked([&] {
+        require_init();
+        if (blocks < 1) throw std::runtime_error("ds_get_blocks requires a positive block count");
+        const size_t slice = (bytes + static_cast<size_t>(blocks) - 1) / blocks;
+        get_blocks_kernel<<<blocks, block_threads, 0, stream>>>(dst, src, bytes, peer, slice);
         hip_check(hipGetLastError());
     });
 }
