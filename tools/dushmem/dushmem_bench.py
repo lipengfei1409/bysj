@@ -58,6 +58,8 @@ HERE = Path(__file__).resolve().parent
 MODES = ("device-put", "device-get", "stream-put", "stream-get", "device-barrier", "stream-barrier",
          "rccl-put", "rccl-get")
 MPI_MODES = ("mpi-host-put", "mpi-host-get", "mpi-barrier")
+# 自动基线只测单向传输；mpi-barrier 仅在显式 --modes 里才跑
+MPI_BASELINE = ("mpi-host-put", "mpi-host-get")
 RCCL_ID_BYTES = 128  # NCCL_UNIQUE_ID_BYTES; rccl_unique_id validates the real sizeof.
 DEFAULT_SIZES = "128MiB,256MiB,512MiB,1GiB"
 CHECK_BLOCK = 1 << 20  # Keep payload generation and validation temporary storage bounded.
@@ -420,7 +422,7 @@ def worker(args, modes):
         if mpi.size != args.np:
             raise RuntimeError("launched MPI rank count differs from --np")
         dus = None if args.mpi_only else DUSHMEM(args.dushmem_lib, mpi, args)
-        selected = list(dict.fromkeys(([] if args.mpi_only else modes) + (list(MPI_MODES) if args.mpi_baseline else [])))
+        selected = list(dict.fromkeys(([] if args.mpi_only else modes) + (list(MPI_BASELINE) if args.mpi_baseline else [])))
         rcc = RCCL(args.rccl_lib) if any(m.startswith("rccl-") for m in selected) else None
         if rcc:
             ident = C.create_string_buffer(RCCL_ID_BYTES)
@@ -627,7 +629,7 @@ def parse_results(text, args, modes):
             rows.append(json.loads(line[len("BENCH_RESULT "):]))
         elif line.startswith("BENCH_DEVICE "):
             devices.append(json.loads(line[len("BENCH_DEVICE "):]))
-    selected = list(dict.fromkeys(([] if args.mpi_only else modes) + (list(MPI_MODES) if args.mpi_baseline else [])))
+    selected = list(dict.fromkeys(([] if args.mpi_only else modes) + (list(MPI_BASELINE) if args.mpi_baseline else [])))
     expected = {(m, n) for m in selected for n in ([0] if m.endswith("barrier") else args.sizes)}
     keys = [(r["mode"], r["bytes"]) for r in rows]
     if set(keys) != expected or len(keys) != len(expected):
