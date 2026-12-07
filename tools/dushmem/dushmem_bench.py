@@ -15,8 +15,8 @@ pair 下推/拉方向与 DUSHMEM 相同，ring 下每个 rank 在同一 group �
 向下一 rank 发送并从上一 rank 接收；unique id 由 rank 0 生成后经 MPI 广播。
 默认数据量为 128MiB、256MiB、512MiB、1GiB（默认上限 1GiB，更大可用 --sizes 手动指定）。
 --chunk-bytes 默认 256MiB，两种通信均按此分块，速率按完整数据量计算。
---blocks 默认 1（单块逐 chunk 传输）；大于 1 时设备侧一条消息改用一次 grid 启动，
-每个 block 搬一个等分切片，用于测试 dushmemx_putmem_block 多块并发能否重叠（最多 80 CU）。
+--blocks 默认 80（DCU 单卡 CU 数，一次 grid 启动全部并发）；设为 1 即回到单块逐 chunk 传输，
+大于 1 时每个 block 搬一个等分切片，测试 dushmemx_putmem_block 多块并发能否重叠。
 默认最大数据量 1GiB、window=1 时，每 PE 需要 2GiB 主机缓冲和 2GiB 设备对称缓冲。
 临时数据生成和校验按 1MiB 分块，均在计时外。
 默认生成 comparison.png 和 comparison.svg：横轴数据量、左轴利用率%、右轴 GB/s，
@@ -100,7 +100,7 @@ def parser():
                    help="same transfer chunk limit for MPI and DUSHMEM; at most INT_MAX")
     p.add_argument("--window", type=positive, default=1)
     p.add_argument("--threads", type=positive, default=256)
-    p.add_argument("--blocks", type=positive, default=1,
+    p.add_argument("--blocks", type=positive, default=80,
                    help="device-side grid blocks per message; each block moves one slice in parallel")
     p.add_argument("--peak-gbps", type=positive_float, help="reference one-way GB/s per sender, required for utilization plot")
     p.add_argument("--calibrate-peak", action="store_true",
