@@ -117,7 +117,7 @@ summary 新增两块内容：
 - `triton.trace_evidence`（带 `--profile` 时）：从**已安装的 DeepMD** 的 sezm/dpa1/env_mat Triton 模块收集 JIT kernel 名（不从 trace 里猜，ATen 也有 `*_kernel` 符号），与 Chrome trace 的 device kernel 事件对表，给出命中 kernel 的调用次数与设备耗时。`matched_kernel_count == 0` 且注册表非空时，note 明确写"该次跑的是稠密参考路径"，调优结论作废。
 - `bmm_attribution`（`--bmm-attribution`，需 `--profile`）：把 `aten::bmm/mm/matmul/addmm` 按"op + 输入形状 + DeepMD 栈帧"分组计数。栈帧取含 `deepmd/pt/` 或 `deepmd/pt_expt/` 的第一个 frame；找不到记 `?`，不推断。计数含 ATen 嵌套包装（不是设备 launch 数）。用于把"gemm 族均值"拆成逐形状站点（配套 [docs/gemm.md](../../docs/gemm.md) 的归因入口）。
 
-不一致时 summary 写 `return_code: 2` 并抛错退出；`run_profile.py direct` 据此把该 case 标为 FAILED，rerun 会重跑而不是跳过。直推模式的 `fe-plus` 与 `water-air` 都带 `--triton-infer 2 --triton-parity`（`--triton-level` 选级别，`--skip-triton` 可去掉）。
+不一致时 summary 写 `return_code: 2` 并抛错退出；`run_profile.py direct` 据此把该 case 标为 FAILED，rerun 会重跑而不是跳过。直推模式两个 case 都带 `--triton-infer 2`（`--triton-level` 选级别，`--skip-triton` 可去掉），但只有 `water-air` 带 `--triton-parity`：Fe 对 OMol25 是分布外输入，力/能量在 1e5–1e10 量级本身就是无意义的垃圾值，灾难性抵消会把 fp32 求和顺序差异放大到 O(1) 相对误差——在 Fe 上跑 parity 只测出抵消噪声（gfx928 实测：water 三输出全过、force 相对差 1.9e-3，同一 kernel 在 Fe 上 rel 差 2.0）。Fe case 只计时不设数值门。
 
 ### 已移除：融合接缝 A/B（`--fused`）
 
