@@ -54,6 +54,7 @@ RCCL_ID_BYTES = 128  # NCCL_UNIQUE_ID_BYTES; rccl_unique_id validates the real s
 DEFAULT_SIZES = "128MiB,256MiB,512MiB,1GiB,2GiB,4GiB,8GiB"
 CHECK_BLOCK = 1 << 20  # Keep payload generation and validation temporary storage bounded.
 RDC_FALLBACKS = ("-fgpu-rdc", "--rdc=true", "-rdc", "")  # hipcc/dcc dialects differ; manual documents -rdc=true.
+CODE_OBJECT_FLAG = "-mcode-object-version=4"  # DUSHMEM libraries ship v4 objects; dcc's default is v5 (user guide).
 
 
 def parse_size(text):
@@ -544,7 +545,10 @@ def run_logged(command, path, timeout, env):
 
 
 def build_with_fallback(args, out, env, commands, rdc_candidates, inc, lib, flags, only_dushmem=False):
-    """Run the build commands; if the compiler rejects the RDC flag spelling, retry with the next one.
+    """Run the build commands, retrying two documented dcc quirks: an RDC flag
+    spelling the compiler rejects outright, and the amdgcn-link failure caused
+    by the code-object version mismatch between our objects and the v4 DUSHMEM
+    libraries (fix: -mcode-object-version=4, per the user guide).
 
     Returns the commands that were actually run successfully."""
     used = []
@@ -554,19 +558,29 @@ def build_with_fallback(args, out, env, commands, rdc_candidates, inc, lib, flag
         Path(build[-1]).parent.mkdir(parents=True, exist_ok=True)
         log_path = out / f"build-{index}.log"
         is_dushmem = any(str(part).endswith("dushmem.cpp") for part in build)
-        candidates = rdc_candidates if is_dushmem else [rdc_candidates[0]]
-        for rdc in candidates:
+        attempts = []
+        for rdc in (rdc_candidates if is_dushmem else [rdc_candidates[0]]):
             command = build if rdc == rdc_candidates[0] else build_commands(args, inc, lib, flags, rdc)[index]
+            attempts.append((command, rdc))
+        while attempts:
+            command, rdc = attempts.pop(0)
             print("BUILD:", shlex.join(command), flush=True)
             try:
                 run_logged(command, log_path, args.build_timeout, env)
             except RuntimeError:
                 text = log_path.read_text()
                 rejected = rdc and any(m in text for m in ("unknown argument", "unknown option", "unrecognized")) and rdc in text
-                if not rejected:
-                    raise
-                print(f"compiler rejected '{rdc}'; trying the next RDC flag spelling", flush=True)
-                continue
+                if rejected:
+                    print(f"compiler rejected '{rdc}'; trying the next RDC flag spelling", flush=True)
+                    continue
+                conflict = CODE_OBJECT_FLAG not in command and any(
+                    m in text for m in ("amdgcn-link", "code_object_version", "code object version", "conflicting"))
+                if conflict:
+                    print(f"amdgcn-link failed; retrying with {CODE_OBJECT_FLAG} "
+                          "(DUSHMEM libraries ship v4 code objects)", flush=True)
+                    attempts.insert(0, (command + [CODE_OBJECT_FLAG], rdc))
+                    continue
+                raise
             used.append(command)
             break
         else:
@@ -826,6 +840,7 @@ def execute(args, modes):
         if not args.no_build and not args.mpi_only:
             print("RDC flag:", args.hip_rdc_flag or "(none)",
                   "; if rejected, retries:", ", ".join(x or "(none)" for x in RDC_FALLBACKS))
+            print(f"Link retry: {CODE_OBJECT_FLAG} if amdgcn-link reports a code-object version conflict.")
         if not args.build_only:
             print("RUN:", shlex.join(command))
         capacity = 2 * max(args.sizes) * args.window
