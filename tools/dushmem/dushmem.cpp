@@ -177,6 +177,12 @@ int ds_close() {
 // must be single-process: hipMemcpyPeerAsync originates from one address
 // space that can reach both devices.
 // ---------------------------------------------------------------------------
+namespace {
+// hipError_t is [[nodiscard]] in this DTK; route every ignored call through
+// here so the result counts as used.
+inline hipError_t ignore(hipError_t err) { return err; }
+}  // namespace
+
 extern "C" {
 int ds_count_devices() {
     int count = 0;
@@ -188,29 +194,29 @@ int ds_peer_access(int src_dev, int dst_dev) {
 }
 int ds_peer_enable(int dev, int peer) {
     int current = 0;
-    hipGetDevice(&current);
-    if (current != dev) hipSetDevice(dev);
+    ignore(hipGetDevice(&current));
+    if (current != dev) ignore(hipSetDevice(dev));
     hipError_t err = hipDeviceEnablePeerAccess(peer, 0);
-    if (current != dev) hipSetDevice(current);
+    if (current != dev) ignore(hipSetDevice(current));
     // Failure (including "already enabled") is harmless; the caller ignores it.
     return err == hipSuccess ? 0 : -1;
 }
 void* ds_device_malloc(int dev, size_t bytes) {
     int current = 0;
-    hipGetDevice(&current);
-    if (current != dev) hipSetDevice(dev);
+    ignore(hipGetDevice(&current));
+    if (current != dev) ignore(hipSetDevice(dev));
     void* ptr = nullptr;
     hipError_t err = hipMalloc(&ptr, bytes);
-    if (current != dev) hipSetDevice(current);
+    if (current != dev) ignore(hipSetDevice(current));
     return err == hipSuccess ? ptr : nullptr;
 }
 void ds_device_free(int dev, void* ptr) {
     if (!ptr) return;
     int current = 0;
-    hipGetDevice(&current);
-    if (current != dev) hipSetDevice(dev);
-    hipFree(ptr);
-    if (current != dev) hipSetDevice(current);
+    ignore(hipGetDevice(&current));
+    if (current != dev) ignore(hipSetDevice(dev));
+    ignore(hipFree(ptr));
+    if (current != dev) ignore(hipSetDevice(current));
 }
 int ds_copy_peer(int dst_dev, void* dst, int src_dev, const void* src, size_t bytes) {
     static hipStream_t calib_stream = nullptr;  // created on first use

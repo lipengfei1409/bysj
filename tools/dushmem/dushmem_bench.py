@@ -489,7 +489,12 @@ def build_commands(args, include=None, lib=None, flags=(), rdc_flag="-rdc=true",
     # The MPI wrapper already provides its own flags; no duplicate host compiler flags.
     commands = [[args.mpi_cxx, "-O3", "-std=c++17", "-shared", "-fPIC", str(HERE / "mpi.cpp"), "-o", str(args.mpi_lib)]]
     if not args.mpi_only:
-        commands.append([args.hipcc, "-O3", "-std=c++17", "-shared", "-fPIC", *([rdc_flag] if rdc_flag else []),
+        # -DHIP_ENABLE_WARP_SYNC_BUILTINS: the DUSHMEM device headers call warp
+        # intrinsics (__shfl_sync, __activemask, __match_all_sync, __all_sync)
+        # that HIP only exposes with this define (user guide's compile line).
+        commands.append([args.hipcc, "-O3", "-std=c++17", "-shared", "-fPIC",
+                         "-DHIP_ENABLE_WARP_SYNC_BUILTINS",
+                         *([rdc_flag] if rdc_flag else []),
                          *([f"--offload-arch={args.arch}"] if args.arch else []),
                          str(HERE / "dushmem.cpp"), f"-I{include}", *flags,
                          f"-L{lib}", f"-Wl,-rpath,{lib}", "-ldushmem_host", "-ldushmem_device",
