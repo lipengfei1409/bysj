@@ -1,11 +1,15 @@
-"""Python 管理 DUSHMEM/MPI 的预热、计时、校验和结果对比。
+"""Python 管理 DUSHMEM/MPI/RCCL 的预热、计时、校验和结果对比。
 
     python3 tools/dushmem/dushmem_bench.py --dry-run
     python3 tools/dushmem/dushmem_bench.py --calibrate-peak
     python3 tools/dushmem/dushmem_bench.py --np 2 --peak-gbps "$PEAK_GBPS" --dushmem-root /opt/dtk/dushmem
-    python3 tools/dushmem/dushmem_bench.py --plot-only path/to/results.json --peak-gbps "$PEAK_GBPS"
-    python3 tools/dushmem/dushmem_bench.py --mpi-only --np 4 --pattern ring
+    python3 tools/dushmem/dushmem_bench.py --backend rccl --np 8 --pattern ring --peak-gbps "$PEAK_GBPS"
+    python3 tools/dushmem/dushmem_bench.py --backend mpi --np 4 --pattern ring
     python3 tools/dushmem/dushmem_bench.py --np 2 --modes device-put,rccl-put --peak-gbps "$PEAK_GBPS"
+
+--backend 选择被测协议：dushmem（默认，等价 --modes device-put,device-get）、
+mpi（等价 --mpi-only，测 mpi-host-put/mpi-host-get）、rccl（测 rccl-put/rccl-get）；
+显式 --modes 优先于 --backend 的默认模式表。
 
 C++ 只提供共享库通信接口。所有计时使用 Python perf_counter_ns，包含
 Python/ctypes 调度、kernel 启动和每轮完成屏障，不能视为纯互连延迟。
@@ -19,8 +23,10 @@ pair 下推/拉方向与 DUSHMEM 相同，ring 下每个 rank 在同一 group �
 大于 1 时每个 block 搬一个等分切片，测试 dushmemx_putmem_block 多块并发能否重叠。
 默认最大数据量 1GiB、window=1 时，每 PE 需要 2GiB 主机缓冲和 2GiB 设备对称缓冲。
 临时数据生成和校验按 1MiB 分块，均在计时外。
-默认生成 comparison.png 和 comparison.svg：横轴数据量、左轴利用率%、右轴 GB/s，
-MPI 与 DUSHMEM 各一条线。--peak-gbps 必须填写实际参考峰值；--no-plot 可跳过绘图。
+跑完在输出目录写 results.json/results.csv/comparison.csv；出图用独立脚本：
+    python3 tools/dushmem/dushmem_plot.py <output>/results.json --plot-mode device-put
+横轴数据量、左轴利用率 %、右轴 GB/s，MPI 与被测协议各一条线、有 RCCL 行时补第三条，
+--peak-gbps 缺省读 manifest 保存的 peak_GBps_per_sender。
 --calibrate-peak 单进程实测一对卡的单向可达带宽并打印建议 --peak-gbps：
 设备对用 --calibrate-devices（默认 0,1），单次拷贝量用 --calibrate-bytes（默认 1GiB）。
 RDC 编译标志默认按手册用 -rdc=true；编译器拒绝时自动依次尝试 -fgpu-rdc、--rdc=true、-rdc
@@ -92,7 +98,9 @@ def parser():
     p.add_argument("--np", type=positive, default=2)
     p.add_argument("--pattern", choices=("pair", "ring"), default="pair")
     p.add_argument("--sizes", type=lambda s: sorted(set(parse_size(x) for x in s.split(","))), default=DEFAULT_SIZES)
-    p.add_argument("--modes", default="device-put", help="comma-separated modes incl. rccl-put,rccl-get")
+    p.add_argument("--backend", choices=("dushmem", "mpi", "rccl"), default="dushmem",
+                   help="protocol under test; sets the default mode list (explicit --modes wins)")
+    p.add_argument("--modes", help="comma-separated modes incl. rccl-put,rccl-get,mpi-host-put,mpi-host-get")
     p.add_argument("--iterations", type=positive, default=10)
     p.add_argument("--warmup", type=warmup_count, default=2)
     p.add_argument("--repeats", type=positive, default=3)
@@ -102,15 +110,13 @@ def parser():
     p.add_argument("--threads", type=positive, default=256)
     p.add_argument("--blocks", type=positive, default=80,
                    help="device-side grid blocks per message; each block moves one slice in parallel")
-    p.add_argument("--peak-gbps", type=positive_float, help="reference one-way GB/s per sender, required for utilization plot")
+    p.add_argument("--peak-gbps", type=positive_float,
+                   help="reference one-way GB/s per sender; each row's utilization_pct and the manifest use it")
     p.add_argument("--calibrate-peak", action="store_true",
                    help="measure one-way peer-copy bandwidth (hipMemcpyPeerAsync) and print a suggested --peak-gbps")
     p.add_argument("--calibrate-devices", default="0,1", help="two distinct device ids for --calibrate-peak")
     p.add_argument("--calibrate-bytes", type=parse_size, default=parse_size("1GiB"),
                    help="bytes per timed copy for --calibrate-peak")
-    p.add_argument("--plot", action=argparse.BooleanOptionalAction, default=True)
-    p.add_argument("--plot-mode", choices=[m for m in MODES if not m.endswith("barrier")], default="device-put")
-    p.add_argument("--plot-only", type=Path, help="plot an existing results.json without MPI/HIP")
     p.add_argument("--mpi-baseline", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--mpi-only", action="store_true")
     p.add_argument("--hipcc", default=os.environ.get("HIPCXX", "hipcc"))
@@ -138,9 +144,14 @@ def parser():
 
 
 def validate(args):
+    if args.modes is None:
+        args.modes = {"dushmem": "device-put,device-get", "mpi": "mpi-host-put,mpi-host-get",
+                      "rccl": "rccl-put,rccl-get"}[args.backend]
+    if args.backend == "mpi":
+        args.mpi_only = True
     modes = list(dict.fromkeys(x.strip() for x in args.modes.split(",")))
-    if any(x not in MODES for x in modes):
-        raise ValueError("invalid DUSHMEM mode")
+    if any(x not in MODES + MPI_MODES for x in modes):
+        raise ValueError("invalid mode; pick from --backend or the device-/stream-/rccl-/mpi-host mode names")
     if args.np < 2 or (args.pattern == "pair" and args.np != 2):
         raise ValueError("pair requires --np 2; ring requires at least two ranks")
     if args.window > 32768 or args.threads > 1024:
@@ -149,8 +160,6 @@ def validate(args):
         raise ValueError("blocks must fit the grid dimension (at most 2147483647)")
     if args.mpi_only and not args.mpi_baseline:
         raise ValueError("--mpi-only requires --mpi-baseline")
-    if args.plot_only and (not args.plot or args.worker):
-        raise ValueError("--plot-only conflicts with --no-plot or --worker")
     if args.no_build and args.build_only:
         raise ValueError("--no-build conflicts with --build-only")
     if 2 * max(args.sizes) * args.window >= 2**63:
@@ -159,11 +168,6 @@ def validate(args):
         raise ValueError("--chunk-bytes must fit MPI's int count (at most 2147483647)")
     if 2 * args.window * ((max(args.sizes) + args.chunk_bytes - 1) // args.chunk_bytes) > 2**31 - 1:
         raise ValueError("too many outstanding MPI requests; increase chunk size or reduce window")
-    if args.plot and not args.plot_only and not args.mpi_only and args.mpi_baseline:
-        if args.plot_mode not in modes:
-            raise ValueError("--plot-mode must be included in --modes")
-        if args.peak_gbps is None and not (args.dry_run or args.build_only or args.worker):
-            raise ValueError("utilization plot requires --peak-gbps; use --no-plot to measure without a reference")
     args.modes = ",".join(modes)
     return modes
 
@@ -416,7 +420,7 @@ def worker(args, modes):
         if mpi.size != args.np:
             raise RuntimeError("launched MPI rank count differs from --np")
         dus = None if args.mpi_only else DUSHMEM(args.dushmem_lib, mpi, args)
-        selected = ([] if args.mpi_only else modes) + (list(MPI_MODES) if args.mpi_baseline else [])
+        selected = list(dict.fromkeys(([] if args.mpi_only else modes) + (list(MPI_MODES) if args.mpi_baseline else [])))
         rcc = RCCL(args.rccl_lib) if any(m.startswith("rccl-") for m in selected) else None
         if rcc:
             ident = C.create_string_buffer(RCCL_ID_BYTES)
@@ -545,7 +549,7 @@ def run_command(args, modes):
                "--pattern", args.pattern, "--sizes", ",".join(map(str, args.sizes)), "--modes", ",".join(modes),
                "--iterations", str(args.iterations), "--warmup", str(args.warmup), "--repeats", str(args.repeats),
                "--window", str(args.window), "--threads", str(args.threads), "--blocks", str(args.blocks),
-               "--chunk-bytes", str(args.chunk_bytes), "--no-plot"]
+               "--chunk-bytes", str(args.chunk_bytes)]
     if args.mpi_only:
         command.append("--mpi-only")
     if not args.mpi_baseline:
@@ -623,7 +627,7 @@ def parse_results(text, args, modes):
             rows.append(json.loads(line[len("BENCH_RESULT "):]))
         elif line.startswith("BENCH_DEVICE "):
             devices.append(json.loads(line[len("BENCH_DEVICE "):]))
-    selected = ([] if args.mpi_only else modes) + (list(MPI_MODES) if args.mpi_baseline else [])
+    selected = list(dict.fromkeys(([] if args.mpi_only else modes) + (list(MPI_MODES) if args.mpi_baseline else [])))
     expected = {(m, n) for m in selected for n in ([0] if m.endswith("barrier") else args.sizes)}
     keys = [(r["mode"], r["bytes"]) for r in rows]
     if set(keys) != expected or len(keys) != len(expected):
@@ -680,105 +684,10 @@ def write_csv(path, rows):
             writer.writerows(rows)
 
 
-def plot_series(rows, mode):
-    baseline = "mpi-host-get" if mode.endswith("get") else "mpi-host-put"
-    # When the plotted mode is RCCL itself, it already is the RCCL curve.
-    rccl_mode = None if mode.startswith("rccl-") else ("rccl-get" if mode.endswith("get") else "rccl-put")
-    indexed = {}
-    for row in rows:
-        if row.get("mode") not in (mode, baseline, rccl_mode) or row.get("bytes", 0) <= 0:
-            continue
-        key = row["mode"], row["bytes"]
-        if key in indexed:
-            raise ValueError("duplicate plot data points")
-        value = row.get("per_sender_GBps")
-        if row.get("correct") is not True or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
-            raise ValueError("plot requires validated, finite positive throughput data")
-        indexed[key] = row
-    sizes = sorted(n for m, n in indexed if m == mode)
-    if not sizes or set(sizes) != {n for m, n in indexed if m == baseline}:
-        raise ValueError(f"plot requires matching {mode} and {baseline} payload sizes")
-    # RCCL is an optional third curve: absent is fine, partial data is not.
-    rccl_sizes = {n for m, n in indexed if m == rccl_mode}
-    if rccl_sizes and rccl_sizes != set(sizes):
-        raise ValueError(f"plot requires matching {mode} and {rccl_mode} payload sizes")
-    selected = [indexed[m, n] for n in sizes for m in (mode, baseline)]
-    # --blocks governs device-side slicing (blocks>1 records per-block slices);
-    # with blocks=1 all rows share --chunk-bytes, checked per row in parse_results.
-    contexts = {(r.get("pattern"), r.get("npes"), r.get("window"), r.get("blocks", 1)) for r in selected}
-    if len(contexts) != 1:
-        raise ValueError("plot data have mismatched patterns, rank counts, windows or block counts")
-    rccl = [indexed[rccl_mode, n]["per_sender_GBps"] for n in sizes] if rccl_sizes else None
-    return sizes, [indexed[mode, n]["per_sender_GBps"] for n in sizes], [indexed[baseline, n]["per_sender_GBps"] for n in sizes], rccl, selected[0]
-
-
-def plot_backend():
-    try:
-        import matplotlib
-        matplotlib.use("Agg")
-        import matplotlib.pyplot as plt
-    except ImportError as exc:
-        raise RuntimeError("plotting needs matplotlib: python3 -m pip install matplotlib; or use --no-plot") from exc
-    return plt
-
-
-def size_label(size):
-    for unit, scale in (("GiB", 2**30), ("MiB", 2**20), ("KiB", 2**10)):
-        if size >= scale:
-            return f"{size / scale:g} {unit}"
-    return f"{size} B"
-
-
-def plot_results(rows, mode, peak_gbps, output):
-    if peak_gbps is None or not math.isfinite(peak_gbps) or peak_gbps <= 0:
-        raise ValueError("--peak-gbps (or a saved reference peak) is required for the utilization axis")
-    sizes, dus, mpi, rccl, context = plot_series(rows, mode)
-    plt = plot_backend()
-    label = "RCCL" if mode.startswith("rccl-") else "DUSHMEM"
-    with plt.rc_context({"font.size": 11, "axes.spines.top": False, "figure.facecolor": "white"}):
-        fig, left = plt.subplots(figsize=(10.5, 5.8))
-        try:
-            # Each curve has two equivalent units. A secondary-axis transform
-            # prevents inconsistent auto-scaling or drawing duplicate curves.
-            left.plot(sizes, [100 * v / peak_gbps for v in mpi], "s-", color="#e58b24", linewidth=2.2,
-                      markersize=6, label="MPI (host memory)")
-            left.plot(sizes, [100 * v / peak_gbps for v in dus], "o-", color="#2878b5", linewidth=2.2,
-                      markersize=6, label=f"{label} ({mode})")
-            if rccl:
-                left.plot(sizes, [100 * v / peak_gbps for v in rccl], "^-", color="#59a14f", linewidth=2.2,
-                          markersize=6, label="RCCL (point-to-point)")
-            left.set_xscale("log", base=2)
-            left.set_xticks(sizes)
-            left.set_xticklabels([size_label(n) for n in sizes])
-            left.minorticks_off()
-            left.set_xlabel("Transfer data size per message")
-            left.set_ylabel("Bandwidth utilization (%)")
-            peaks = [max(dus + mpi) / peak_gbps] + ([max(rccl) / peak_gbps] if rccl else [])
-            left.set_ylim(0, max(105, max(peaks) * 115))
-            left.grid(axis="both", alpha=0.22)
-            right = left.secondary_yaxis("right", functions=(lambda u: u * peak_gbps / 100,
-                                                            lambda speed: speed * 100 / peak_gbps))
-            right.set_ylabel("Transfer speed (GB/s per sender)")
-            left.legend(loc="best", frameon=False)
-            protocols = "MPI vs " + label + (" vs RCCL" if rccl and label != "RCCL" else "")
-            left.set_title(f"{protocols} | {context.get('pattern')} | {context.get('npes')} ranks")
-            fig.text(0.5, 0.025, f"Reference: {peak_gbps:g} GB/s/sender; window={context.get('window')}. "
-                     "Python wall-clock timing includes completion barrier.", ha="center", fontsize=9, color="#555555")
-            fig.tight_layout(rect=(0, 0.06, 1, 1))
-            output = Path(output)
-            output.mkdir(parents=True, exist_ok=True)
-            paths = [output / "comparison.png", output / "comparison.svg"]
-            for path in paths:
-                fig.savefig(path, dpi=180, bbox_inches="tight")
-        finally:
-            plt.close(fig)
-    return paths
-
-
 def calibrate_peak(args):
     """Single-process hipMemcpyPeerAsync measurement of one-way link bandwidth."""
-    if args.worker or args.plot_only or args.build_only or args.dry_run or args.mpi_only:
-        raise RuntimeError("--calibrate-peak runs standalone; drop --worker/--plot-only/--build-only/--dry-run/--mpi-only")
+    if args.worker or args.build_only or args.dry_run or args.mpi_only:
+        raise RuntimeError("--calibrate-peak runs standalone; drop --worker/--build-only/--dry-run/--mpi-only")
     lib_path = args.dushmem_lib.expanduser().resolve()
     if not lib_path.is_file():
         if args.no_build:
@@ -855,13 +764,6 @@ def calibrate_peak(args):
 
 
 def execute(args, modes):
-    if args.plot_only:
-        saved = args.plot_only.expanduser().resolve()
-        document = json.loads(saved.read_text())
-        peak = args.peak_gbps if args.peak_gbps is not None else document.get("peak_GBps_per_sender")
-        paths = plot_results(document["results"], args.plot_mode, peak, args.output or saved.parent)
-        print("Plots:", ", ".join(map(str, paths)))
-        return 0
     args.mpi_lib = args.mpi_lib.expanduser().resolve()
     args.dushmem_lib = args.dushmem_lib.expanduser().resolve()
     args.rccl_lib = args.rccl_lib.expanduser().resolve()
@@ -883,14 +785,9 @@ def execute(args, modes):
         capacity = 2 * max(args.sizes) * args.window
         print(f"Per PE: {capacity / 2**30:g} GiB host buffers; "
               f"{0 if args.mpi_only else capacity / 2**30:g} GiB symmetric buffers (+ library headroom).")
-        if args.plot and not args.mpi_only and args.mpi_baseline:
-            print("PLOT: comparison.png / comparison.svg; x=payload, left=utilization %, right=GB/s; "
-                  "one curve per protocol (MPI, DUSHMEM, RCCL when measured). Requires --peak-gbps.")
-            print("PEAK: run --calibrate-peak first to measure the per-link reference bandwidth.")
+        print("Plot afterwards: python3 tools/dushmem/dushmem_plot.py <output>/results.json --plot-mode <mode>")
+        print("PEAK: run --calibrate-peak first to measure the per-link reference bandwidth.")
         return 0
-    want_plot = args.plot and not args.mpi_only and args.mpi_baseline
-    if want_plot and not args.build_only:
-        plot_backend()  # Fail before expensive measurement if matplotlib is absent.
     env = dict(os.environ)
     env.setdefault("DUSHMEM_BOOTSTRAP", "MPI")
     env.setdefault("DUSHMEM_SYMMETRIC_SIZE", str(max(2**30, 2 * max(args.sizes) * args.window + 128 * 2**20)))
@@ -933,7 +830,6 @@ def execute(args, modes):
                     measurement="Python perf_counter_ns; per-repeat maximum rank then median; completed window + global barrier; includes Python/ctypes and launch overhead",
                     baseline_memory="host", peak_GBps_per_sender=args.peak_gbps,
                     sizes_bytes=args.sizes, chunk_bytes=args.chunk_bytes, blocks=args.blocks, window=args.window,
-                    plot_mode=args.plot_mode if want_plot else None,
                     environment={k: v for k, v in env.items() if k.startswith(("DUSHMEM_", "HIP_", "ROCR_"))})
     (out / "manifest.json").write_text(json.dumps(metadata, indent=2) + "\n")
     print("RUN:", shlex.join(command), flush=True)
@@ -952,9 +848,10 @@ def execute(args, modes):
         for r in comparison:
             bandwidth = "n/a" if r["bandwidth_ratio"] is None else f"{r['bandwidth_ratio']:.3f}"
             print(f"{r['mode']:18} {r['bytes']:10d} bytes  latency={r['latency_ratio']:.3f}  bandwidth={bandwidth}")
-    if want_plot:
-        paths = plot_results(rows, args.plot_mode, args.peak_gbps, out)
-        print("Plots:", ", ".join(map(str, paths)))
+    first_mode = next((m for m in modes if not m.endswith("barrier")), None)
+    if first_mode:
+        peak_note = "" if args.peak_gbps is None else f" --peak-gbps {args.peak_gbps:g}"
+        print(f"Plot: python3 {HERE / 'dushmem_plot.py'} {out / 'results.json'} --plot-mode {first_mode}{peak_note}")
     print(f"Results: {out}")
     return 0
 
