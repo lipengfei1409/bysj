@@ -1,12 +1,14 @@
-# DPA4 热点分析：三种场景
+# DPA4 热点分析：三种场景 + 体系轴 + 经典势参照
 
-> 注：入口是 [run_profile.py](run_profile.py)，一个脚本三种模式：`direct`（单卡 DeepMD 直推）、`single`（单卡 LAMMPS）、`multi-rank`（多卡 LAMMPS），每模式两个 case（`fe-plus`、`water-air`）。[run_profile.sh](run_profile.sh) 一键启动并配好环境：`bash tools/profile/run_profile.sh {direct|single|multi-rank}`。
+> 注：入口是 [run_profile.py](run_profile.py)，一个脚本四种模式：`direct`（单卡 DeepMD 直推）、`single`（单卡 LAMMPS）、`multi-rank`（多卡 LAMMPS）、`baseline`（经典势物理参照），每模式最多四个 case（`fe-plus`、`w-plus`、`ni-plus`、`water-air`），`--systems fe,w,ni,water` 选择子集。[run_profile.sh](run_profile.sh) 一键启动并配好环境：`bash tools/profile/run_profile.sh {direct|single|multi-rank|baseline}`。
 
-两个 case 的基础输入都是 **3000 原子**：Fe 使用 `10×10×15` 个 BCC 晶胞（每胞两个原子，晶格常数 2.8665 Å），water 使用 1000 个完整水分子。单 rank 默认 `--replicate 1,1,1`。多 rank 采用弱扩展，自动扩胞使全局原子数为 `3000 × rank 数`，即每 rank 平均拥有 3000 原子，不含额外的 ghost 原子；LAMMPS 域分解后的实际 owned 数量可能有差异。
+金属体系固定走 Plus（融合最不利变体：CF=64/lmax=4/rank-2 径向），水走 Air；三金属同是 3000 原子但邻居密度拉开体系轴：Fe BCC 64 条定向边/原子、W BCC 58、Ni FCC 78、水 60.6——覆盖 58–78 的边密度带宽，供 megakernel 判断的 F 轴（体系可迁移性）使用。Fe 用 `10×10×15` 个 BCC 晶胞（2.8665 Å），W 用 `10×10×15` 个 BCC 晶胞（3.165 Å），Ni 用 `5×10×15` 个 FCC 晶胞（3.52 Å，每胞 4 原子）；三者各 3000 原子。water 使用 1000 个完整水分子。单 rank 默认 `--replicate 1,1,1`。多 rank 采用弱扩展，自动扩胞使全局原子数为 `3000 × rank 数`，即每 rank 平均拥有 3000 原子，不含额外的 ghost 原子；LAMMPS 域分解后的实际 owned 数量可能有差异。
 
 默认 2/4/8 rank 分别使用 `--replicate 1,1,2`、`1,2,2`、`2,2,2`，全局各为 6000/12000/24000 原子。多 rank 手动指定 `--replicate` 时，其乘积必须等于 rank 数；可见 GPU 不足时直接报错，不再自动降低 rank 数。
 
-Fe 数据按基础原子数命名，旧 3456 原子的文件不会被默认配置复用；已有运行结果也须匹配当前全局原子数才跳过，因此旧的全局 3000 原子多 rank 结果会重跑。`--fe-cells 8` 会把 Fe 基础输入改为 1024 原子，此时 Fe 的名义每 rank 规模也相应改变。
+Fe 数据按基础原子数命名，旧 3456 原子的文件不会被默认配置复用；已有运行结果也须匹配当前全局原子数才跳过，因此旧的全局 3000 原子多 rank 结果会重跑。`--fe-cells 8` 会把 Fe 基础输入改为 1024 原子，此时 Fe 的名义每 rank 规模也相应改变。W/Ni 的晶胞数固定为上述默认值，`--fe-cells` 只影响 Fe。
+
+w/ni 的 `.data`/`.npz`/模板由 `run_profile.py` 首次运行时生成（`w_bcc_3000.*`、`ni_fcc_3000.*`），与 fe 的生成路径相同：直推和 LAMMPS 共用同一几何。
 
 从项目根目录执行下面命令。三种场景均测试原始 DeepMD：直接模式调用 `deepmd.infer.DeepPot`，由 DeepMD 自动选择 `pt` 或 `pt_expt` 等后端；LAMMPS 使用 DeepMD 导出模型及 C++ 后端。测试入口不导入本仓库模型适配器，也不加载本仓库 HIP 算子扩展。这里分析热点，不计算加速比；采集墙钟耗时包含 profiler 开销。
 
@@ -217,6 +219,16 @@ python3 -c "import sys; sys.path.insert(0, 'tools/profile'); import test_dpa4_in
 水模板的 `pair_coeff * * O H` 按元素名映射 data 中的类型，模型须包含 O 和 H，并配合匹配的 full-style data；使用固定种子生成 300 K 初速、0.25 fs、NVE 积分。保留原 SPC/E harmonic bond/angle 项并叠加 DeepMD pair，作为现有样例的 profiling 配置，不代表纯 DeepMD 水模型。输出 `trajectory.lammpstrj` 可用于检查原子确实移动。其他体系应提供匹配的 MD 模板和积分设置。
 
 LAMMPS 扩胞使用 `--replicate`，不自动试跑最大体系；可先在单卡确定能运行的规模，然后固定该规模做单卡/多卡分析。当前工具仅支持单机多卡。
+
+## 4. 经典势物理参照（baseline）
+
+```bash
+bash tools/profile/run_profile.sh baseline [--systems fe,w,ni,water] [--potentials-dir DIR]
+```
+
+对每个选中体系，在同一 t=0 几何上跑两组：LAMMPS 经典势 `run 0`（Fe 用 `Fe_mm.eam.fs`，W 用 `W_zhou.eam.alloy`，Ni 用 `Ni_u3.eam`，water 用 stock SPC/E：`lj/cut/coul/long` + pppm + harmonic 键角 + 1e-100 special_bonds，与 DPA4 水模板同一约定），`write_dump` 落逐原子力；DPA4 直推同一 NPZ 一次（`--no-profile --iterations 1`，不带 Triton 路径，eager 最干净）。[analysis/compare_baseline.py](analysis/compare_baseline.py) 把两边换到 eV/eV·Å 后算力的相关系数/RMSD/max、per-atom 能量差、压强（baseline 取 thermo，DPA4 侧直接由力算 P = Σr·f / 3V），结果写 `profile-baseline/<case>/comparison.json`。
+
+用途是信息性参照，不是 pass/fail 门：water 检验 in-distribution 合理性（力应同量级、高相关）；Fe/W/Ni 是 OMol25 分布外体系，DPA4 的力/能量本身无物理意义，这一步量化的是与经典势的偏离量级，同时给单卡/多卡 profile 提供一套**不含神经网络的同规模 LAMMPS 参照**。EAM 势文件按序查找 `--potentials-dir`、`/root/private_data/lipengfei/lammps-install/share/lammps/potentials`、`/opt/lammps/potentials`、`/opt/lammps/share/lammps/potentials`、`tools/profile/potentials`；找不到会列出已搜目录并报错——从本 checkout 的 `lammps/potentials` 拷过去即可（每个几百 KB）。数据文件无速度项，run 0 的压强纯来自位形项，与 DPA4 侧力算公式同口径。
 
 ## DeepMD 后端构建要求
 

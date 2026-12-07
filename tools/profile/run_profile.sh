@@ -26,12 +26,12 @@ fi
 
 mode="${1:-}"
 case "$mode" in
-    single|multi-rank|direct)
+    single|multi-rank|direct|baseline)
         shift
         exec python3 tools/profile/run_profile.py "$mode" "$@"
         ;;
     *)
-        echo "usage: $0 {direct|single|multi-rank} [options]" >&2
+        echo "usage: $0 {direct|single|multi-rank|baseline} [options]" >&2
         echo "options and defaults: python3 tools/profile/run_profile.py -h" >&2
         exit 2
         ;;

@@ -1,15 +1,20 @@
 #!/usr/bin/env python3
-"""Profile DeepMD in three run modes, two cases each.
+"""Profile DeepMD across systems and run modes, with a classical baseline.
 
-    bash tools/profile/run_profile.sh direct|single|multi-rank
+    bash tools/profile/run_profile.sh direct|single|multi-rank|baseline
 
 direct runs single-GPU DeepMD inference on the .pt checkpoints, with Triton
 level 2 and the parity gate on. single runs single-rank LAMMPS on the .pt2
-files. multi-rank runs LAMMPS with one rank per --gpu-ids entry, and the
-rank count goes into the case name. Every mode profiles the same pair:
-fe-plus (bcc Fe + Plus) and water-air (SPC/E water + Air). Both default to
-3000 atoms for one rank. Multi-rank replicates the system to 3000*N global
-atoms for N ranks (nominal owned atoms per rank; ghost atoms are additional).
+files. multi-rank runs LAMMPS with one rank per --gpu-ids entry, and the rank
+count goes into the case name. baseline runs the classical potentials
+(EAM metals, SPC/E water) and the .pt models on the same t=0 geometries and
+compares forces, per-atom energy and pressure (informational reference).
+
+The system axis is bcc Fe (64 directed edges/atom at 6 A), bcc W (58) and fcc
+Ni (78) on the Plus model, plus SPC/E water (60.6) on Air; select it with
+--systems fe,w,ni,water. Metals default to 3000 atoms per rank. Multi-rank
+replicates the system to 3000*N global atoms for N ranks (nominal owned atoms
+per rank; ghost atoms are additional).
 
 Capture lives in test_dpa4_inference_profile.py. This file handles the
 freeze, input generation, resume, analysis and packaging around it. Run it
@@ -31,14 +36,12 @@ ROOT = Path(__file__).resolve().parents[2]
 PROFILE_DIR = Path(__file__).resolve().parent
 PROFILE_TOOL = PROFILE_DIR / "test_dpa4_inference_profile.py"
 ANALYZE_TOOL = PROFILE_DIR / "analysis" / "analyze_trace.py"
+COMPARE_TOOL = PROFILE_DIR / "analysis" / "compare_baseline.py"
 
 WATER_DATA = (ROOT.parent / "lammps" / "examples" / "rdf-adf" / "data.spce").resolve()
 WATER3000_NPZ = PROFILE_DIR / "water_spce_3000.npz"   # generated from WATER_DATA
 WATER3000_DATA = PROFILE_DIR / "water_spce_3000.data"  # same molecules, LAMMPS input
 WATER_TEMPLATE = PROFILE_DIR / "dpa4_water_profile.template"
-FE_DATA = PROFILE_DIR / "fe_bcc.data"
-FE_NPZ = PROFILE_DIR / "fe_bcc.npz"
-FE_TEMPLATE = PROFILE_DIR / "dpa4_fe_profile.template"
 
 DEFAULT_MODEL_DIR = "/root/private_data/lipengfei/model/DPA4-OMol"
 PLUS_PT_NAME = "DPA4-Plus-OMol25-100M-v20260820.pt"
@@ -52,10 +55,35 @@ OUT_DIRS = {
     "direct": "/root/private_data/lipengfei/test_result/profile-direct",
     "single": "/root/private_data/lipengfei/test_result/profile-single",
     "multi-rank": "/root/private_data/lipengfei/test_result/profile-multi",
+    "baseline": "/root/private_data/lipengfei/test_result/profile-baseline",
 }
 
-FE_TEMPLATE_TEXT = """\
-# DPA4 profiling template for the bcc Fe crystal (run_profile.py).
+# Lattice-built metal systems on the Plus model, ordered by edge density at
+# rcut 6.0 A: fe 64, w 58, ni 78 directed edges/atom. All are out-of-
+# distribution for the molecular OMol25 models; forces carry no physics.
+# key: element, lattice, alat A, mass amu, default cells, edges/atom.
+CRYSTAL_SYSTEMS = {
+    "fe": ("Fe", "bcc", 2.8665, 55.845, (10, 10, 15), 64),
+    "w": ("W", "bcc", 3.165, 183.84, (10, 10, 15), 58),
+    "ni": ("Ni", "fcc", 3.52, 58.71, (5, 10, 15), 78),
+}
+METAL_ORDER = ("fe", "w", "ni")
+
+# Classical baselines: pair_style, potential file, element.
+BASELINE_POTENTIALS = {
+    "fe": ("eam/fs", "Fe_mm.eam.fs", "Fe"),
+    "w": ("eam/alloy", "W_zhou.eam.alloy", "W"),
+    "ni": ("eam", "Ni_u3.eam", "Ni"),
+}
+POTENTIALS_CANDIDATES = (
+    Path("/root/private_data/lipengfei/lammps-install/share/lammps/potentials"),
+    Path("/opt/lammps/potentials"),
+    Path("/opt/lammps/share/lammps/potentials"),
+    PROFILE_DIR / "potentials",
+)
+
+CRYSTAL_TEMPLATE_TEXT = """\
+# DPA4 profiling template for the {lattice} {element} crystal (run_profile.py).
 # Profiling input only. OMol25 models are molecular, so forces on a metal
 # carry no physical meaning. The 20 steps at 0.25 fs never rely on physical
 # stability.
@@ -63,10 +91,10 @@ units real
 atom_style atomic
 boundary p p p
 atom_modify map yes
-read_data ${data}
-replicate ${rx} ${ry} ${rz}
-pair_style deepmd ${model}
-pair_coeff * * Fe
+read_data ${{data}}
+replicate ${{rx}} ${{ry}} ${{rz}}
+pair_style deepmd ${{model}}
+pair_coeff * * {element}
 velocity all create 300.0 20261113 mom yes rot yes dist gaussian
 timestep 0.25
 fix integrate all nve
@@ -74,7 +102,46 @@ thermo 1
 thermo_style custom step atoms temp pe ke etotal
 dump trajectory all custom 1 trajectory.lammpstrj id type x y z
 dump_modify trajectory sort id
-run ${steps}
+run ${{steps}}
+"""
+
+METAL_BASELINE_TEXT = """\
+# Classical-potential reference at the same t=0 geometry (run_profile.py baseline).
+# units metal: energy in eV, forces in eV/A, pressure in bar.
+units metal
+atom_style atomic
+boundary p p p
+atom_modify map yes
+read_data ${data}
+pair_style ${pair_style}
+pair_coeff * * ${potfile} ${element}
+thermo_style custom step pe press
+run 0
+write_dump all custom ${dump} id type x y z fx fy fz modify sort id
+"""
+
+WATER_BASELINE_TEXT = """\
+# SPC/E reference at the same t=0 geometry (run_profile.py baseline).
+# units real: energy in kcal/mol, forces in kcal/mol/A, pressure in atm.
+# Parameters follow the stock LAMMPS SPC/E example, including the same
+# special_bonds convention as the DPA4 water template.
+units real
+atom_style full
+boundary p p p
+atom_modify map yes
+bond_style harmonic
+angle_style harmonic
+special_bonds lj/coul 1.0e-100 1.0e-100 1.0
+read_data ${data}
+bond_coeff 1 1000.00 1.000
+angle_coeff 1 100.0 109.47
+pair_style lj/cut/coul/long 10.0
+pair_coeff 1 1 0.1553 3.166
+pair_coeff 2 2 0.0 0.0
+kspace_style pppm 1.0e-4
+thermo_style custom step pe press
+run 0
+write_dump all custom ${dump} id type q x y z fx fy fz modify sort id
 """
 
 
@@ -85,7 +152,7 @@ run ${steps}
 class Case:
     def __init__(self, name, mode, model, **kw):
         self.__dict__.update(name=name, mode=mode, model=model, **kw)
-        # mode: dpa4 | lammps-single | lammps
+        # mode: dpa4 | lammps-single | lammps | baseline
 
 
 def case_argv(sc: Case, cfg, out_dir: Path) -> list[str]:
@@ -242,51 +309,71 @@ def ensure_pt2(pt: Path, pt2: Path, cfg, log_dir: Path, *, require_with_comm: bo
     return pt2
 
 
-def _validate_fe_artifacts(cfg) -> bool:
-    if not all(p.exists() for p in (cfg.fe_data, cfg.fe_npz, FE_TEMPLATE)):
+def _crystal_paths(key: str, lattice: str, atoms: int):
+    stem = f"{key}_{lattice}_{atoms}"
+    return {"data": PROFILE_DIR / f"{stem}.data",
+            "npz": PROFILE_DIR / f"{stem}.npz",
+            "template": PROFILE_DIR / f"dpa4_{key}_profile.template"}
+
+
+def _validate_crystal_artifacts(cfg, key: str) -> bool:
+    crystal = cfg.crystal[key]
+    if not all(p.exists() for p in (crystal.data, crystal.npz, crystal.template)):
         return False
     sys.path.insert(0, str(PROFILE_DIR))
     import numpy as np
     import test_dpa4_inference_profile as tool
 
-    a = tool._read_lammps_system(cfg.fe_data)
-    b = tool._load_npz_system(cfg.fe_npz)
-    expected_cell = np.diag(np.asarray(cfg.fe_cells) * 2.8665)
-    if (a[0].shape[1] != cfg.fe_atoms or b[0].shape[1] != cfg.fe_atoms
+    a = tool._read_lammps_system(crystal.data)
+    b = tool._load_npz_system(crystal.npz)
+    expected_cell = np.diag(np.asarray(crystal.cells) * crystal.alat)
+    if (a[0].shape[1] != crystal.atoms or b[0].shape[1] != crystal.atoms
             or not np.allclose(a[0], b[0])
             or not np.allclose(np.asarray(a[2]), expected_cell.reshape(1, 9))
             or not np.allclose(np.asarray(a[2]), np.asarray(b[2]))
             or not np.all(a[1] == 0) or not np.all(b[1] == 0)
-            or tool._lammps_atom_count(cfg.fe_data) != cfg.fe_atoms):
+            or tool._lammps_atom_count(crystal.data) != crystal.atoms):
         return False
-    tool._validate_lammps_template(FE_TEMPLATE.read_text(), cfg.replicate)
+    tool._validate_lammps_template(crystal.template.read_text(), cfg.replicate)
     return True
 
 
-def generate_fe(cfg) -> None:
-    if not cfg.force and _validate_fe_artifacts(cfg):
-        print(f"fe-system: {cfg.fe_atoms} atoms present, round-trip OK, skip")
+def _lattice_points(lattice: str, alat: float):
+    import numpy as np
+
+    if lattice == "bcc":
+        return np.array([[0.0, 0.0, 0.0], [0.5, 0.5, 0.5]]) * alat, 2
+    return (np.array([[0.0, 0.0, 0.0], [0.0, 0.5, 0.5],
+                      [0.5, 0.0, 0.5], [0.5, 0.5, 0.0]]) * alat, 4)
+
+
+def generate_crystal(cfg, key: str) -> None:
+    crystal = cfg.crystal[key]
+    if not cfg.force and _validate_crystal_artifacts(cfg, key):
+        print(f"{key}-system: {crystal.atoms} atoms present, round-trip OK, skip")
         return
     import numpy as np
 
-    cells, alat, rcut = cfg.fe_cells, 2.8665, 6.0
+    cells, alat, rcut = crystal.cells, crystal.alat, 6.0
+    base, _ = _lattice_points(crystal.lattice, alat)
     axes = [np.arange(n, dtype=np.float64) * alat for n in cells]
-    base = np.array([[0.0, 0.0, 0.0], [0.5, 0.5, 0.5]]) * alat
     coords = np.concatenate([base + np.array([i, j, k])
                              for i in axes[0] for j in axes[1] for k in axes[2]])
     box = np.asarray(cells) * alat
-    lines = [f"bcc Fe {len(coords)} atoms, a={alat} A (profiling input, no physics)", "",
+    lines = [f"{crystal.lattice} {crystal.element} {len(coords)} atoms, "
+             f"a={alat} A (profiling input, no physics)", "",
              f"{len(coords)} atoms", "1 atom types", "",
              f"0.0 {box[0]:.6f} xlo xhi", f"0.0 {box[1]:.6f} ylo yhi",
              f"0.0 {box[2]:.6f} zlo zhi",
-             "", "Masses", "", "1 55.845", "", "Atoms # atomic", ""]
+             "", "Masses", "", f"1 {crystal.mass}", "", "Atoms # atomic", ""]
     lines += [f"{n} 1 {x:.6f} {y:.6f} {z:.6f}" for n, (x, y, z) in enumerate(coords, 1)]
-    cfg.fe_data.write_text("\n".join(lines) + "\n")
-    np.savez(cfg.fe_npz, coords=coords[None].astype(np.float64),
+    crystal.data.write_text("\n".join(lines) + "\n")
+    np.savez(crystal.npz, coords=coords[None].astype(np.float64),
              atom_types=np.zeros((1, len(coords)), dtype=np.int32),
              cells=np.diag(box).reshape(1, 9),
-             type_map=np.asarray(["Fe"], dtype=np.str_))
-    FE_TEMPLATE.write_text(FE_TEMPLATE_TEXT)
+             type_map=np.asarray([crystal.element], dtype=np.str_))
+    crystal.template.write_text(CRYSTAL_TEMPLATE_TEXT.format(
+        lattice=crystal.lattice, element=crystal.element))
 
     n, edges = len(coords), 0
     for s in range(0, n, 512):
@@ -294,11 +381,11 @@ def generate_fe(cfg) -> None:
         d -= box * np.round(d / box)
         dist2 = np.einsum("ijk,ijk->ij", d, d)
         edges += int(((dist2 < rcut * rcut) & (dist2 > 1e-8)).sum())
-    print(f"fe-system: atoms {n} | box {box.tolist()} A | directed edges {edges} "
-          f"({edges / n:.1f}/atom, bcc expects 64)")
-    assert n == cfg.fe_atoms and edges == 64 * n, (n, edges)
-    if not _validate_fe_artifacts(cfg):
-        raise SystemExit("fe-system: round-trip validation failed")
+    print(f"{key}-system: atoms {n} | box {box.tolist()} A | directed edges {edges} "
+          f"({edges / n:.1f}/atom, {crystal.lattice} expects {crystal.edges_per_atom})")
+    assert n == crystal.atoms and edges == crystal.edges_per_atom * n, (n, edges)
+    if not _validate_crystal_artifacts(cfg, key):
+        raise SystemExit(f"{key}-system: round-trip validation failed")
 
 
 def _water_template_text() -> str:
@@ -411,6 +498,191 @@ def pack(out_dir: Path) -> Path:
 
 
 # --------------------------------------------------------------------------- #
+# baseline mode: classical potential + .pt model on the same t=0 geometry
+
+
+def find_potfile(cfg, name: str) -> Path | None:
+    bases = ([Path(cfg.potentials_dir)] if cfg.potentials_dir else []) + \
+        list(POTENTIALS_CANDIDATES)
+    for base in bases:
+        if (base / name).is_file():
+            return (base / name).resolve()
+    return None
+
+
+def build_baseline_cases(cfg) -> list[Case]:
+    cases = []
+    for key in (k for k in METAL_ORDER if k in cfg.systems):
+        crystal = cfg.crystal[key]
+        pair_style, potname, element = BASELINE_POTENTIALS[key]
+        cases.append(Case(f"{key}-baseline", "baseline",
+                          model=Path(cfg.model_file), npz=crystal.npz, data=crystal.data,
+                          units="metal", element=element, pair_style=pair_style,
+                          potfile=find_potfile(cfg, potname), potname=potname,
+                          template_text=METAL_BASELINE_TEXT, atom_count=crystal.atoms))
+    if "water" in cfg.systems:
+        cases.append(Case("water-baseline", "baseline", model=cfg.air_pt,
+                          npz=WATER3000_NPZ, data=WATER3000_DATA, units="real",
+                          element="SPC/E", pair_style=None, potfile=None,
+                          potname=None, template_text=WATER_BASELINE_TEXT,
+                          atom_count=3000))
+    return cases
+
+
+def baseline_status(sc: Case, case_dir: Path) -> bool:
+    data = _read_json(case_dir / "comparison.json")
+    expected = getattr(sc, "atom_count", None)
+    return bool(data and data.get("return_code") == 0
+                and (expected is None or data.get("atom_count") == expected))
+
+
+def baseline_lmp_argv(sc: Case, cfg) -> list[str]:
+    argv = [cfg.lammps_exe, "-in", "in.baseline",
+            "-var", "data", str(Path(sc.data).resolve()),
+            "-var", "dump", "forces.dump", "-log", "lammps-baseline.log"]
+    if sc.potfile is not None:
+        argv += ["-var", "potfile", str(sc.potfile), "-var", "element", sc.element]
+    return argv
+
+
+def baseline_dpa4_argv(sc: Case, case_dir: Path) -> list[str]:
+    return [sys.executable, str(PROFILE_TOOL), "dpa4",
+            "--model-file", str(sc.model), "--input-npz", str(sc.npz),
+            "--fixed-input", "--device", "cuda:0",
+            "--output-dir", str(case_dir / "dpa4"),
+            "--no-profile", "--iterations", "1",
+            "--save-outputs-npz", str(case_dir / "dpa4-outputs.npz")]
+
+
+def baseline_compare_argv(sc: Case, case_dir: Path) -> list[str]:
+    return [sys.executable, str(COMPARE_TOOL),
+            "--dump", str(case_dir / "forces.dump"),
+            "--lammps-log", str(case_dir / "lammps-baseline.log"),
+            "--units", sc.units,
+            "--dpa4-npz", str(case_dir / "dpa4-outputs.npz"),
+            "--input-npz", str(sc.npz),
+            "--json", str(case_dir / "comparison.json")]
+
+
+def _run(argv: list[str], cwd: Path, log_path: Path) -> int:
+    with log_path.open("w") as fh:
+        return subprocess.run(argv, cwd=cwd, stdout=fh,
+                              stderr=subprocess.STDOUT).returncode
+
+
+def run_baseline(cfg) -> int:
+    out_dir = Path(cfg.out or OUT_DIRS["baseline"]).resolve()
+    cases = build_baseline_cases(cfg)
+
+    print(f"plan: {len(cases)} baseline cases -> {out_dir}")
+    for sc in cases:
+        pot = sc.potname if sc.potfile is None else f"{sc.potname} ({sc.potfile})"
+        print(f"  - {sc.name:16s} {sc.pair_style or 'spce'} | {pot or 'inline'} | "
+              f"{sc.atom_count} atoms")
+
+    if cfg.dry_run:
+        for sc in cases:
+            case_dir = out_dir / sc.name
+            print("\n" + " ".join(baseline_lmp_argv(sc, cfg)))
+            print(" ".join(baseline_dpa4_argv(sc, case_dir)))
+            print(" ".join(baseline_compare_argv(sc, case_dir)))
+        print("\ndry-run: nothing executed")
+        return 0
+
+    missing_potfiles = [sc.potname for sc in cases
+                        if sc.potname is not None and sc.potfile is None]
+    if missing_potfiles:
+        bases = [str(b) for b in POTENTIALS_CANDIDATES]
+        if cfg.potentials_dir:
+            bases.insert(0, str(Path(cfg.potentials_dir)))
+        raise SystemExit(f"baseline: missing EAM potential files {missing_potfiles}; "
+                         f"looked in {bases}; copy them from the lammps checkout "
+                         f"(lammps/potentials) into one of those directories")
+
+    preflight(cfg)
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    manifest_path = out_dir / "manifest.json"
+    manifest = {"argv": sys.argv, "started": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "mode": "baseline", "cases": {}}
+    if manifest_path.exists() and not cfg.force:
+        old = _read_json(manifest_path) or {}
+        manifest["cases"] = old.get("cases") or {}
+
+    def save_manifest():
+        manifest_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n")
+
+    for key in (k for k in METAL_ORDER if k in cfg.systems):
+        generate_crystal(cfg, key)
+    if "water" in cfg.systems:
+        generate_water(cfg)
+
+    missing = [p for p in _baseline_inputs(cases, cfg) if not p.exists()]
+    if missing:
+        raise SystemExit(f"preflight: missing inputs: {[str(m) for m in missing]}")
+
+    for sc in cases:
+        case_dir = out_dir / sc.name
+        case_dir.mkdir(parents=True, exist_ok=True)
+        if not cfg.force and baseline_status(sc, case_dir):
+            print(f"\n=== {sc.name}: complete on disk, skip (use --force)")
+            continue
+        (case_dir / "in.baseline").write_text(sc.template_text)
+        started = time.perf_counter()
+
+        rc_lmp = _run(baseline_lmp_argv(sc, cfg), case_dir, case_dir / "launch-lmp.log")
+        rc_dpa4 = (_run(baseline_dpa4_argv(sc, case_dir), ROOT,
+                        case_dir / "launch-dpa4.log")
+                   if rc_lmp == 0 else 1)
+        rc_cmp = (_run(baseline_compare_argv(sc, case_dir), ROOT,
+                       case_dir / "launch-compare.log")
+                  if rc_lmp == 0 and rc_dpa4 == 0 else 1)
+        if rc_lmp != 0:
+            print((case_dir / "launch-lmp.log").read_text()[-1500:])
+        elif rc_dpa4 != 0:
+            print((case_dir / "launch-dpa4.log").read_text()[-1500:])
+
+        comparison = _read_json(case_dir / "comparison.json") or {}
+        record = {"lammps_return_code": rc_lmp, "dpa4_return_code": rc_dpa4,
+                  "compare_return_code": rc_cmp,
+                  "elapsed_seconds": round(time.perf_counter() - started, 1),
+                  "complete": bool(rc_lmp == 0 and rc_dpa4 == 0 and rc_cmp == 0
+                                   and baseline_status(sc, case_dir)),
+                  "summary": {k: comparison.get(k) for k in
+                              ("force", "energy", "pressure")}}
+        manifest["cases"][sc.name] = record
+        save_manifest()
+        ok = record["complete"] and comparison
+        line = (f"force corr {comparison['force']['corr_xyz']:.4f} | "
+                f"rmsd {comparison['force']['rmsd_ev_per_ang']:.3e} eV/A"
+                ) if ok else "no comparison"
+        print(f"=== {sc.name}: {'OK' if record['complete'] else 'FAILED'} "
+              f"in {record['elapsed_seconds']} s | {line}")
+
+    print("\nsummary")
+    for sc in cases:
+        rec = manifest["cases"].get(sc.name, {})
+        print(f"  {sc.name:16s} {'OK' if rec.get('complete') else 'failed/absent':12s} "
+              f"{rec.get('elapsed_seconds', '-')} s")
+    if cfg.pack:
+        pack(out_dir)
+    print("\nnext: the comparison is informational; for the metals expect large "
+          "deviations (out-of-distribution), for water the force correlation is "
+          "the in-distribution plausibility check.")
+    return 0
+
+
+def _baseline_inputs(cases: list[Case], cfg) -> list[Path]:
+    inputs = set()
+    for sc in cases:
+        inputs |= {Path(sc.model), Path(sc.npz), Path(sc.data)}
+        if sc.potfile is not None:
+            inputs.add(Path(sc.potfile))
+    inputs.add(Path(cfg.lammps_exe))
+    return sorted(inputs)
+
+
+# --------------------------------------------------------------------------- #
 # CLI
 
 
@@ -421,6 +693,12 @@ def add_common_args(p: argparse.ArgumentParser, *, multi: bool) -> None:
                    help=f"Plus .pt2 target (default {DEFAULT_MODEL_DIR}/{DEFAULT_PT2})")
     p.add_argument("--model-dir", default=DEFAULT_MODEL_DIR)
     p.add_argument("--lammps-exe", default=DEFAULT_LMP_EXE)
+    p.add_argument("--systems", default="fe,w,ni,water",
+                   help="comma list among fe,w,ni,water; the metal systems run on "
+                        "Plus, water on Air (default all four)")
+    p.add_argument("--potentials-dir", default=None,
+                   help="extra directory for EAM potential files (baseline mode; "
+                        "searched first, then the built-in candidates)")
     p.add_argument("--fe-cells", default="10,10,15",
                    help="bcc Fe cells nx,ny,nz; default 10,10,15 gives 3000 atoms. "
                         "One integer selects a cube (8 gives 1024 atoms).")
@@ -473,54 +751,77 @@ def finalize_cfg(args):
     if multi and math.prod(args.replicate) != ranks:
         raise ValueError("multi-rank --replicate product must equal the rank count "
                          "to keep one base input per rank")
-    cells = tuple(int(x) for x in str(args.fe_cells).split(","))
-    args.fe_cells = cells * 3 if len(cells) == 1 else cells
-    if len(args.fe_cells) != 3 or min(args.fe_cells) < 5:
+
+    systems = [s.strip().lower() for s in str(args.systems).split(",") if s.strip()]
+    unknown = [s for s in systems if s not in CRYSTAL_SYSTEMS and s != "water"]
+    if unknown or not systems:
+        raise ValueError(f"--systems accepts fe,w,ni,water; got {args.systems}")
+    args.systems = list(dict.fromkeys(systems))
+
+    fe_cells = tuple(int(x) for x in str(args.fe_cells).split(","))
+    fe_cells = fe_cells * 3 if len(fe_cells) == 1 else fe_cells
+    if len(fe_cells) != 3 or min(fe_cells) < 5:
         raise ValueError("--fe-cells needs three counts >= 5 "
                          "(box must exceed twice the 6 A cutoff)")
-    args.fe_atoms = 2 * math.prod(args.fe_cells)
-    stem = f"fe_bcc_{args.fe_atoms}"
-    args.fe_data = PROFILE_DIR / f"{stem}.data"
-    args.fe_npz = PROFILE_DIR / f"{stem}.npz"
-    args.fe_lammps_atoms = args.fe_atoms
-    args.water_lammps_atoms = 3000
+
+    args.crystal = {}
+    for key, (element, lattice, alat, mass, cells, edges) in CRYSTAL_SYSTEMS.items():
+        cells = fe_cells if key == "fe" else cells
+        per_cell = 2 if lattice == "bcc" else 4
+        atoms = per_cell * math.prod(cells)
+        crystal = {"element": element, "lattice": lattice, "alat": alat,
+                   "mass": mass, "cells": cells, "edges_per_atom": edges,
+                   "atoms": atoms, "lammps_atoms": atoms}
+        crystal.update(_crystal_paths(key, lattice, atoms))
+        args.crystal[key] = argparse.Namespace(**crystal)
     for copies in args.replicate:
-        args.fe_lammps_atoms *= copies
-        args.water_lammps_atoms *= copies
+        for crystal in args.crystal.values():
+            crystal.lammps_atoms *= copies
+    args.water_lammps_atoms = 3000 * math.prod(args.replicate)
     args.triton_level = 2
     return args
 
 
+def _selected_metals(cfg):
+    return [k for k in METAL_ORDER if k in cfg.systems]
+
+
 def build_cases(cfg, mode: str) -> list[Case]:
     if mode == "direct":
-        pt, air = Path(cfg.model_file), cfg.air_pt
-        return [
-            # Fe is out-of-distribution for the OMol25 models: forces and
+        cases = []
+        for key in _selected_metals(cfg):
+            crystal = cfg.crystal[key]
+            # Metals are out-of-distribution for the OMol25 models: forces and
             # energies are physically meaningless garbage at ~1e5-1e10 scale,
             # where fp32 summation-order differences amplify to O(1) relative
-            # error. Parity there only measures cancellation noise, so the fe
-            # case runs timing-only; water keeps the numeric gate.
-            Case("fe-plus", "dpa4", model=pt, npz=cfg.fe_npz, device=0,
-                 atom_count=cfg.fe_atoms, triton_infer=cfg.triton_level),
-            Case("water-air", "dpa4", model=air, npz=WATER3000_NPZ, device=0,
-                 atom_count=3000, triton_infer=cfg.triton_level,
-                 triton_parity=True),
-        ]
+            # error. Parity there only measures cancellation noise, so the
+            # metal cases run timing-only; water keeps the numeric gate.
+            cases.append(Case(f"{key}-plus", "dpa4", model=Path(cfg.model_file),
+                              npz=crystal.npz, device=0, atom_count=crystal.atoms,
+                              triton_infer=cfg.triton_level))
+        if "water" in cfg.systems:
+            cases.append(Case("water-air", "dpa4", model=cfg.air_pt,
+                              npz=WATER3000_NPZ, device=0, atom_count=3000,
+                              triton_infer=cfg.triton_level, triton_parity=True))
+        return cases
     gpus = cfg.gpu_ids if mode == "multi-rank" else [0]
     rank_suffix = f"-{len(gpus)}r" if mode == "multi-rank" else ""
     default_total = 3000 * len(gpus)
-    fe_name = ("fe-plus" if cfg.fe_lammps_atoms == default_total
-               else f"fe-plus-{cfg.fe_lammps_atoms}")
-    water_name = ("water-air" if cfg.water_lammps_atoms == default_total
-                  else f"water-air-{cfg.water_lammps_atoms}")
-    cases = [
-        Case(fe_name + rank_suffix, "lammps-single" if mode == "single" else "lammps",
-             model=Path(cfg.pt2), data=cfg.fe_data, template=FE_TEMPLATE, gpus=gpus,
-             atom_count=cfg.fe_lammps_atoms),
-        Case(water_name + rank_suffix, "lammps-single" if mode == "single" else "lammps",
-             model=cfg.air_pt2, data=WATER3000_DATA, template=WATER_TEMPLATE, gpus=gpus,
-             atom_count=cfg.water_lammps_atoms),
-    ]
+    lammps_mode = "lammps-single" if mode == "single" else "lammps"
+    cases = []
+    for key in _selected_metals(cfg):
+        crystal = cfg.crystal[key]
+        name = (f"{key}-plus" if crystal.lammps_atoms == default_total
+                else f"{key}-plus-{crystal.lammps_atoms}")
+        cases.append(Case(name + rank_suffix, lammps_mode, model=Path(cfg.pt2),
+                          data=crystal.data, template=crystal.template, gpus=gpus,
+                          atom_count=crystal.lammps_atoms))
+    if "water" in cfg.systems:
+        water_name = ("water-air" if cfg.water_lammps_atoms == default_total
+                      else f"water-air-{cfg.water_lammps_atoms}")
+        cases.append(Case(water_name + rank_suffix, lammps_mode, model=cfg.air_pt2,
+                          data=WATER3000_DATA, template=WATER_TEMPLATE, gpus=gpus,
+                          atom_count=cfg.water_lammps_atoms))
     return cases
 
 
@@ -564,7 +865,7 @@ def run_matrix(cfg, mode: str) -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
     manifest_path = out_dir / "manifest.json"
     manifest = {"argv": sys.argv, "started": time.strftime("%Y-%m-%d %H:%M:%S"),
-                "mode": mode, "cases": {}}
+                 "mode": mode, "cases": {}}
     if manifest_path.exists() and not cfg.force:
         old = _read_json(manifest_path) or {}
         manifest["cases"] = old.get("cases") or old.get("scenarios") or {}
@@ -575,10 +876,12 @@ def run_matrix(cfg, mode: str) -> int:
     if mode == "multi-rank":
         preflight(cfg)
 
-    targets = freeze_targets(cfg) if mode != "direct" else []
-    producible = ({Path(pt2) for _, pt2 in targets}
-                  | {cfg.fe_data, cfg.fe_npz, FE_TEMPLATE,
-                     WATER3000_NPZ, WATER3000_DATA, WATER_TEMPLATE})
+    targets = freeze_targets(cfg) if mode in ("single", "multi-rank") else []
+    producible = ({Path(pt2) for _, pt2 in targets} | {WATER3000_NPZ, WATER3000_DATA,
+                                                       WATER_TEMPLATE})
+    for key in _selected_metals(cfg):
+        crystal = cfg.crystal[key]
+        producible |= {crystal.data, crystal.npz, crystal.template}
     missing = [p for p in _case_inputs(cases, cfg)
                if not p.exists() and p not in producible]
     if missing:
@@ -586,18 +889,14 @@ def run_matrix(cfg, mode: str) -> int:
 
     for pt, pt2 in targets:
         pt2 = ensure_pt2(Path(pt), Path(pt2), cfg, out_dir,
-                         require_with_comm=(mode == "multi-rank"))
+                          require_with_comm=(mode == "multi-rank"))
         manifest[f"pt2::{pt2.name}"] = str(pt2)
     if targets:
         save_manifest()
-    needs_fe = any(
-        (c.mode == "dpa4" and Path(c.npz) == cfg.fe_npz)
-        or (c.mode != "dpa4" and Path(c.data) == cfg.fe_data)
-        for c in cases
-    )
-    if needs_fe:
-        generate_fe(cfg)
-    generate_water(cfg)
+    for key in _selected_metals(cfg):
+        generate_crystal(cfg, key)
+    if "water" in cfg.systems:
+        generate_water(cfg)
 
     for sc in cases:
         sc_dir = out_dir / sc.name
@@ -635,6 +934,7 @@ SUBCOMMAND_HELP = {
     "direct": "single-GPU DeepMD inference on the .pt checkpoints",
     "single": "single-rank LAMMPS on the .pt2 files",
     "multi-rank": "LAMMPS with one rank per --gpu-ids entry",
+    "baseline": "classical potentials (EAM, SPC/E) vs the .pt models at t=0",
 }
 
 
@@ -648,6 +948,8 @@ def main() -> int:
         add_common_args(sp, multi=(name == "multi-rank"))
     args = p.parse_args()
     cfg = finalize_cfg(args)
+    if args.mode == "baseline":
+        return run_baseline(cfg)
     return run_matrix(cfg, args.mode)
 
 

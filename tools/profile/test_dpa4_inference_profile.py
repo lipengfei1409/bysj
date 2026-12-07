@@ -1166,6 +1166,12 @@ def _run_dpa4(args) -> int:
                 "inference_wall_ms_note": "Measured without torch.profiler; each iteration is synchronized before and after DeepPot.eval.",
             }
 
+        outputs_npz = getattr(args, "save_outputs_npz", None)
+        if outputs_npz is not None:
+            outputs_npz.parent.mkdir(parents=True, exist_ok=True)
+            np.savez(outputs_npz, **arrays)
+            print(f"DPA4 outputs: {outputs_npz}", flush=True)
+
         if profiled:
             memory_report = {
                 "profile_peak_allocated_bytes": peak_memory,
@@ -1224,6 +1230,8 @@ def _run_dpa4(args) -> int:
             **memory_report,
             **timing_report,
         }
+        if outputs_npz is not None:
+            report["outputs_npz"] = str(outputs_npz)
         if profiled:
             report["analysis_goal"] = "hotspots"
             profiler.export_chrome_trace(str(trace_path))
@@ -1758,6 +1766,11 @@ def build_parser() -> argparse.ArgumentParser:
     dpa4.add_argument(
         "--iterations", type=int, default=10,
         help="timed inference calls in --no-profile mode (default 10)",
+    )
+    dpa4.add_argument(
+        "--save-outputs-npz", type=Path, default=None,
+        help="save the final energy/force/virial arrays of the measured run to "
+             "this NPZ; supports the classical-potential comparison",
     )
     dpa4.add_argument(
         "--input-type-map", default=None,
