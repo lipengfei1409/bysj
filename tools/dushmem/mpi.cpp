@@ -276,6 +276,19 @@ int bm_sum(int local, int *result) noexcept {
     });
 }
 
+int bm_bcast(void *buffer, std::size_t bytes, int root) noexcept {
+    return guarded([&]() {
+        if (require_ready()) return 1;
+        if (bytes > static_cast<std::size_t>(INT_MAX))
+            return fail("broadcast byte count exceeds INT_MAX");
+        if (root < 0 || root >= world_size)
+            return fail("root rank is outside MPI_COMM_WORLD");
+        const int code = MPI_Bcast(buffer, static_cast<int>(bytes), MPI_BYTE, root,
+                                   MPI_COMM_WORLD);
+        return code == MPI_SUCCESS ? 0 : mpi_fail("MPI_Bcast(WORLD)", code);
+    });
+}
+
 int bm_abort(int code) noexcept {
     return guarded([&]() {
         // Initialization may fail after MPI_Init but before bridge metadata is

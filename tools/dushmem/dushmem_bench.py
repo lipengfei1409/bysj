@@ -5,10 +5,14 @@
     python3 tools/dushmem/dushmem_bench.py --np 2 --peak-gbps "$PEAK_GBPS" --dushmem-root /opt/dtk/dushmem
     python3 tools/dushmem/dushmem_bench.py --plot-only path/to/results.json --peak-gbps "$PEAK_GBPS"
     python3 tools/dushmem/dushmem_bench.py --mpi-only --np 4 --pattern ring
+    python3 tools/dushmem/dushmem_bench.py --np 2 --modes device-put,rccl-put --peak-gbps "$PEAK_GBPS"
 
 C++ 只提供共享库通信接口。所有计时使用 Python perf_counter_ns，包含
 Python/ctypes 调度、kernel 启动和每轮完成屏障，不能视为纯互连延迟。
 MPI 基线使用主机内存，pair 与 DUSHMEM 同为单向发送，get 对照反向发送。
+RCCL 测量 ncclSend/ncclRecv 点对点带宽（--modes rccl-put,rccl-get）：
+pair 下推/拉方向与 DUSHMEM 相同，ring 下每个 rank 在同一 group 内
+向下一 rank 发送并从上一 rank 接收；unique id 由 rank 0 生成后经 MPI 广播。
 默认数据量为 128MiB、256MiB、512MiB、1GiB、2GiB、4GiB、8GiB。
 --chunk-bytes 默认 256MiB，两种通信均按此分块，速率按完整数据量计算。
 最大数据量 8GiB、window=1 时，每 PE 需要 16GiB 主机缓冲和 16GiB 设备对称缓冲。
@@ -17,6 +21,8 @@ MPI 基线使用主机内存，pair 与 DUSHMEM 同为单向发送，get 对照�
 MPI 与 DUSHMEM 各一条线。--peak-gbps 必须填写实际参考峰值；--no-plot 可跳过绘图。
 --calibrate-peak 单进程实测一对卡的单向可达带宽并打印建议 --peak-gbps：
 设备对用 --calibrate-devices（默认 0,1），单次拷贝量用 --calibrate-bytes（默认 1GiB）。
+RDC 编译标志默认按手册用 -rdc=true；编译器拒绝时自动依次尝试 -fgpu-rdc、--rdc=true、-rdc
+和无标志，也可用 --hip-rdc-flag 直接指定。
 """
 from __future__ import annotations
 
@@ -41,10 +47,13 @@ import time
 
 ROOT = Path(__file__).resolve().parents[2]
 HERE = Path(__file__).resolve().parent
-MODES = ("device-put", "device-get", "stream-put", "stream-get", "device-barrier", "stream-barrier")
+MODES = ("device-put", "device-get", "stream-put", "stream-get", "device-barrier", "stream-barrier",
+         "rccl-put", "rccl-get")
 MPI_MODES = ("mpi-host-put", "mpi-host-get", "mpi-barrier")
+RCCL_ID_BYTES = 128  # NCCL_UNIQUE_ID_BYTES; rccl_unique_id validates the real sizeof.
 DEFAULT_SIZES = "128MiB,256MiB,512MiB,1GiB,2GiB,4GiB,8GiB"
 CHECK_BLOCK = 1 << 20  # Keep payload generation and validation temporary storage bounded.
+RDC_FALLBACKS = ("-fgpu-rdc", "--rdc=true", "-rdc", "")  # hipcc/dcc dialects differ; manual documents -rdc=true.
 
 
 def parse_size(text):
@@ -80,7 +89,7 @@ def parser():
     p.add_argument("--np", type=positive, default=2)
     p.add_argument("--pattern", choices=("pair", "ring"), default="pair")
     p.add_argument("--sizes", type=lambda s: sorted(set(parse_size(x) for x in s.split(","))), default=DEFAULT_SIZES)
-    p.add_argument("--modes", default="device-put", help="comma-separated DUSHMEM modes")
+    p.add_argument("--modes", default="device-put", help="comma-separated modes incl. rccl-put,rccl-get")
     p.add_argument("--iterations", type=positive, default=10)
     p.add_argument("--warmup", type=warmup_count, default=2)
     p.add_argument("--repeats", type=positive, default=3)
@@ -100,11 +109,15 @@ def parser():
     p.add_argument("--mpi-baseline", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--mpi-only", action="store_true")
     p.add_argument("--hipcc", default=os.environ.get("HIPCXX", "hipcc"))
+    p.add_argument("--hip-rdc-flag", default="-rdc=true",
+                   help="RDC flag for the dushmem build (manual: -rdc=true); rejected spellings fall back automatically")
     p.add_argument("--mpi-cxx", default=os.environ.get("MPICXX", "mpicxx"))
     p.add_argument("--mpi-flags", help="explicit MPI compiler/linker flags for hipcc")
     p.add_argument("--arch", help="optional offload architecture")
     p.add_argument("--dushmem-root", type=Path)
     p.add_argument("--dushmem-lib", type=Path, default=ROOT / "build/dushmem/dushmem.so")
+    p.add_argument("--rccl-root", type=Path)
+    p.add_argument("--rccl-lib", type=Path, default=ROOT / "build/dushmem/rccl.so")
     p.add_argument("--mpi-lib", type=Path, default=ROOT / "build/dushmem/mpi.so")
     p.add_argument("--launcher", default="mpirun")
     p.add_argument("--launcher-args", default="")
@@ -165,6 +178,7 @@ class MPI:
         bind(self.lib, "bm_begin", C.c_int, C.c_int)
         bind(self.lib, "bm_max", C.c_int, C.c_double, C.POINTER(C.c_double))
         bind(self.lib, "bm_sum", C.c_int, C.c_int, C.POINTER(C.c_int))
+        bind(self.lib, "bm_bcast", C.c_int, C.c_void_p, C.c_size_t, C.c_int)
         for name in ("isend", "irecv"):
             bind(self.lib, "bm_" + name, C.c_int, C.c_void_p, C.c_size_t, C.c_int, C.c_int)
 
@@ -215,6 +229,23 @@ class DUSHMEM:
         return ptr.value
 
 
+class RCCL:
+    def __init__(self, path):
+        self.lib = C.CDLL(str(path), mode=C.RTLD_GLOBAL)
+        bind(self.lib, "rccl_error", C.c_char_p)
+        bind(self.lib, "rccl_version", C.c_char_p)
+        bind(self.lib, "rccl_unique_id", C.c_int, C.c_void_p, C.c_size_t)
+        bind(self.lib, "rccl_init", C.c_int, C.c_int, C.c_int, C.c_void_p, C.c_size_t, C.c_int)
+        bind(self.lib, "rccl_send", C.c_int, C.c_void_p, C.c_size_t, C.c_int)
+        bind(self.lib, "rccl_recv", C.c_int, C.c_void_p, C.c_size_t, C.c_int)
+        for name in ("group_start", "group_end", "sync", "close"):
+            bind(self.lib, "rccl_" + name, C.c_int)
+
+    def call(self, name, *args):
+        if getattr(self.lib, "rccl_" + name)(*args):
+            raise RuntimeError(self.lib.rccl_error().decode(errors="replace"))
+
+
 def chunks(size, limit):
     for offset in range(0, size, limit):
         yield offset, min(limit, size - offset)
@@ -241,8 +272,8 @@ def endpoints(mode, rank, size, pattern):
     return rank == sender, rank == 1 - sender, 1 - rank, 1 - rank
 
 
-def measure(args, mpi, dus, mode, size, host_src, host_dst, dev_src, dev_dst, case):
-    """All benchmark loops and timing live here, not in either shared library."""
+def measure(args, mpi, dus, rcc, mode, size, host_src, host_dst, dev_src, dev_dst, case):
+    """All benchmark loops and timing live here, not in any shared library."""
     is_mpi, barrier = mode.startswith("mpi-"), mode.endswith("barrier")
     n = size * args.window
     transfer_chunks = list(chunks(size, args.chunk_bytes))
@@ -278,6 +309,21 @@ def measure(args, mpi, dus, mode, size, host_src, host_dst, dev_src, dev_dst, ca
                         if send:
                             mpi.call("isend", host_s + offset, length, dest, slot)
                 mpi.call("wait")
+            mpi.call("barrier")
+        elif mode.startswith("rccl-"):
+            if not barrier:
+                # Both endpoints participate: senders call ncclSend and receivers
+                # ncclRecv. One group per rank per round lets the batch progress.
+                rcc.call("group_start")
+                for slot in range(args.window):
+                    for chunk_offset, length in transfer_chunks:
+                        offset = size * slot + chunk_offset
+                        if send:
+                            rcc.call("send", dev_src + offset, length, dest)
+                        if receive:
+                            rcc.call("recv", dev_dst + offset, length, owner)
+                rcc.call("group_end")
+            rcc.call("sync")
             mpi.call("barrier")
         else:
             if not barrier and active:
@@ -347,11 +393,22 @@ def worker(args, modes):
         if mpi.size != args.np:
             raise RuntimeError("launched MPI rank count differs from --np")
         dus = None if args.mpi_only else DUSHMEM(args.dushmem_lib, mpi, args)
+        selected = ([] if args.mpi_only else modes) + (list(MPI_MODES) if args.mpi_baseline else [])
+        rcc = RCCL(args.rccl_lib) if any(m.startswith("rccl-") for m in selected) else None
+        if rcc:
+            ident = C.create_string_buffer(RCCL_ID_BYTES)
+            if mpi.rank == 0:
+                rcc.call("unique_id", ident, RCCL_ID_BYTES)
+            mpi.call("bcast", ident, RCCL_ID_BYTES, 0)
+            # Collective: every rank enters rccl_init with the same broadcast id.
+            rcc.call("init", mpi.rank, mpi.size, ident, RCCL_ID_BYTES, mpi.local_rank)
         metadata = dict(rank=mpi.rank, local_rank=mpi.local_rank, host=socket.gethostname(),
                         mpi_version=mpi.lib.bm_version().decode(errors="replace"))
         if dus:
             metadata.update(device=dus.lib.ds_device(), name=dus.lib.ds_name().decode(),
                             arch=dus.lib.ds_arch().decode(), pci_bus=dus.lib.ds_bus().decode())
+        if rcc:
+            metadata.update(rccl_version=rcc.lib.rccl_version().decode(errors="replace"))
         for rank in range(mpi.size):
             if rank == mpi.rank:
                 print("BENCH_DEVICE " + json.dumps(metadata), flush=True)
@@ -360,14 +417,15 @@ def worker(args, modes):
         host_src, host_dst = C.create_string_buffer(capacity), C.create_string_buffer(capacity)
         dev_src = dus.allocate(capacity) if dus else None
         dev_dst = dus.allocate(capacity) if dus else None
-        selected = ([] if args.mpi_only else modes) + (list(MPI_MODES) if args.mpi_baseline else [])
         case = 0
         for mode in selected:
             for size in ([0] if mode.endswith("barrier") else args.sizes):
                 case += 1
-                row = measure(args, mpi, dus, mode, size, host_src, host_dst, dev_src, dev_dst, case)
+                row = measure(args, mpi, dus, rcc, mode, size, host_src, host_dst, dev_src, dev_dst, case)
                 if mpi.rank == 0:
                     print("BENCH_RESULT " + json.dumps(row), flush=True)
+        if rcc:
+            rcc.call("close")
         if dus:
             dus.call("free", dev_dst)
             dus.call("free", dev_src)
@@ -393,6 +451,25 @@ def find_install(explicit):
     raise FileNotFoundError("DUSHMEM install not found; pass --dushmem-root")
 
 
+def find_rccl(explicit):
+    """Locate rccl.h/nccl.h and librccl.so; returns (include, lib) with None entries allowed."""
+    roots = [explicit] if explicit else [Path(os.environ[k]) for k in
+             ("RCCL_ROOT", "DTK_ROOT", "ROCM_PATH") if os.environ.get(k)] + [Path("/opt/dtk"), Path("/opt/rocm")]
+    include = lib = None
+    for root in roots:
+        base = root.expanduser().resolve()
+        for prefix in (base, base / "rccl"):
+            for name in ("rccl.h", "nccl.h"):
+                if include is None and (prefix / "include" / name).is_file():
+                    include = prefix / "include"
+            for directory in ("lib", "lib64"):
+                if lib is None and (prefix / directory / "librccl.so").is_file():
+                    lib = prefix / directory
+        if include and lib:
+            break
+    return include, lib
+
+
 def mpi_flags(wrapper, explicit):
     if explicit is not None:
         return shlex.split(explicit)
@@ -407,15 +484,22 @@ def mpi_flags(wrapper, explicit):
     raise RuntimeError("cannot query MPI wrapper; supply --mpi-flags")
 
 
-def build_commands(args, include=None, lib=None, flags=()):
+def build_commands(args, include=None, lib=None, flags=(), rdc_flag="-rdc=true",
+                   rccl_include=None, rccl_lib_dir=None):
     # The MPI wrapper already provides its own flags; no duplicate host compiler flags.
     commands = [[args.mpi_cxx, "-O3", "-std=c++17", "-shared", "-fPIC", str(HERE / "mpi.cpp"), "-o", str(args.mpi_lib)]]
     if not args.mpi_only:
-        commands.append([args.hipcc, "-O3", "-std=c++17", "-shared", "-fPIC", "-rdc=true",
+        commands.append([args.hipcc, "-O3", "-std=c++17", "-shared", "-fPIC", *([rdc_flag] if rdc_flag else []),
                          *([f"--offload-arch={args.arch}"] if args.arch else []),
                          str(HERE / "dushmem.cpp"), f"-I{include}", *flags,
                          f"-L{lib}", f"-Wl,-rpath,{lib}", "-ldushmem_host", "-ldushmem_device",
                          "-o", str(args.dushmem_lib)])
+        # rccl.cpp holds no kernels, so the RDC flag is deliberately absent.
+        commands.append([args.hipcc, "-O3", "-std=c++17", "-shared", "-fPIC",
+                         str(HERE / "rccl.cpp"),
+                         *([f"-I{rccl_include}"] if rccl_include else []),
+                         *([f"-L{rccl_lib_dir}", f"-Wl,-rpath,{rccl_lib_dir}"] if rccl_lib_dir else []),
+                         "-lrccl", "-o", str(args.rccl_lib)])
     return commands
 
 
@@ -423,6 +507,7 @@ def run_command(args, modes):
     command = [args.launcher, *shlex.split(args.launcher_args), "-n", str(args.np),
                args.python, str(Path(__file__).resolve()), "--worker", "--np", str(args.np),
                "--mpi-lib", str(args.mpi_lib), "--dushmem-lib", str(args.dushmem_lib),
+               "--rccl-lib", str(args.rccl_lib),
                "--pattern", args.pattern, "--sizes", ",".join(map(str, args.sizes)), "--modes", ",".join(modes),
                "--iterations", str(args.iterations), "--warmup", str(args.warmup), "--repeats", str(args.repeats),
                "--window", str(args.window), "--threads", str(args.threads),
@@ -451,6 +536,37 @@ def run_logged(command, path, timeout, env):
             raise RuntimeError(f"job timed out/interrupted; see {path}") from None
     if code:
         raise RuntimeError(f"command exited {code}; see {path}")
+
+
+def build_with_fallback(args, out, env, commands, rdc_candidates, inc, lib, flags, only_dushmem=False):
+    """Run the build commands; if the compiler rejects the RDC flag spelling, retry with the next one.
+
+    Returns the commands that were actually run successfully."""
+    used = []
+    for index, build in enumerate(commands):
+        if only_dushmem and not any(str(part).endswith("dushmem.cpp") for part in build):
+            continue
+        Path(build[-1]).parent.mkdir(parents=True, exist_ok=True)
+        log_path = out / f"build-{index}.log"
+        is_dushmem = any(str(part).endswith("dushmem.cpp") for part in build)
+        candidates = rdc_candidates if is_dushmem else [rdc_candidates[0]]
+        for rdc in candidates:
+            command = build if rdc == rdc_candidates[0] else build_commands(args, inc, lib, flags, rdc)[index]
+            print("BUILD:", shlex.join(command), flush=True)
+            try:
+                run_logged(command, log_path, args.build_timeout, env)
+            except RuntimeError:
+                text = log_path.read_text()
+                rejected = rdc and any(m in text for m in ("unknown argument", "unknown option", "unrecognized")) and rdc in text
+                if not rejected:
+                    raise
+                print(f"compiler rejected '{rdc}'; trying the next RDC flag spelling", flush=True)
+                continue
+            used.append(command)
+            break
+        else:
+            raise RuntimeError(f"every RDC flag spelling was rejected; inspect {log_path}")
+    return used
 
 
 def parse_results(text, args, modes):
@@ -491,12 +607,13 @@ def compare_rows(rows):
         base = reference.get((base_mode, row["bytes"]))
         if base is None:
             continue
+        # Field names are protocol-neutral: the row's mode names DUSHMEM or RCCL.
         compared.append(dict(mode=row["mode"], baseline=base_mode, bytes=row["bytes"], window=row["window"],
-                             dushmem_us=row["round_us"], mpi_us=base["round_us"],
-                             latency_ratio_dushmem_over_mpi=row["round_us"] / base["round_us"],
-                             dushmem_GBps=row["per_sender_GBps"], mpi_GBps=base["per_sender_GBps"],
-                             bandwidth_ratio_dushmem_over_mpi=None if base["per_sender_GBps"] == 0 else row["per_sender_GBps"] / base["per_sender_GBps"],
-                             dushmem_utilization_pct=row["utilization_pct"], mpi_utilization_pct=base["utilization_pct"]))
+                             protocol_us=row["round_us"], mpi_us=base["round_us"],
+                             latency_ratio=row["round_us"] / base["round_us"],
+                             protocol_GBps=row["per_sender_GBps"], mpi_GBps=base["per_sender_GBps"],
+                             bandwidth_ratio=None if base["per_sender_GBps"] == 0 else row["per_sender_GBps"] / base["per_sender_GBps"],
+                             protocol_utilization_pct=row["utilization_pct"], mpi_utilization_pct=base["utilization_pct"]))
     return compared
 
 
@@ -511,9 +628,11 @@ def write_csv(path, rows):
 
 def plot_series(rows, mode):
     baseline = "mpi-host-get" if mode.endswith("get") else "mpi-host-put"
+    # When the plotted mode is RCCL itself, it already is the RCCL curve.
+    rccl_mode = None if mode.startswith("rccl-") else ("rccl-get" if mode.endswith("get") else "rccl-put")
     indexed = {}
     for row in rows:
-        if row.get("mode") not in (mode, baseline) or row.get("bytes", 0) <= 0:
+        if row.get("mode") not in (mode, baseline, rccl_mode) or row.get("bytes", 0) <= 0:
             continue
         key = row["mode"], row["bytes"]
         if key in indexed:
@@ -525,11 +644,16 @@ def plot_series(rows, mode):
     sizes = sorted(n for m, n in indexed if m == mode)
     if not sizes or set(sizes) != {n for m, n in indexed if m == baseline}:
         raise ValueError(f"plot requires matching {mode} and {baseline} payload sizes")
+    # RCCL is an optional third curve: absent is fine, partial data is not.
+    rccl_sizes = {n for m, n in indexed if m == rccl_mode}
+    if rccl_sizes and rccl_sizes != set(sizes):
+        raise ValueError(f"plot requires matching {mode} and {rccl_mode} payload sizes")
     selected = [indexed[m, n] for n in sizes for m in (mode, baseline)]
     contexts = {(r.get("pattern"), r.get("npes"), r.get("window"), r.get("chunk_bytes")) for r in selected}
     if len(contexts) != 1:
         raise ValueError("plot data have mismatched patterns, rank counts, windows or chunk limits")
-    return sizes, [indexed[mode, n]["per_sender_GBps"] for n in sizes], [indexed[baseline, n]["per_sender_GBps"] for n in sizes], selected[0]
+    rccl = [indexed[rccl_mode, n]["per_sender_GBps"] for n in sizes] if rccl_sizes else None
+    return sizes, [indexed[mode, n]["per_sender_GBps"] for n in sizes], [indexed[baseline, n]["per_sender_GBps"] for n in sizes], rccl, selected[0]
 
 
 def plot_backend():
@@ -552,8 +676,9 @@ def size_label(size):
 def plot_results(rows, mode, peak_gbps, output):
     if peak_gbps is None or not math.isfinite(peak_gbps) or peak_gbps <= 0:
         raise ValueError("--peak-gbps (or a saved reference peak) is required for the utilization axis")
-    sizes, dus, mpi, context = plot_series(rows, mode)
+    sizes, dus, mpi, rccl, context = plot_series(rows, mode)
     plt = plot_backend()
+    label = "RCCL" if mode.startswith("rccl-") else "DUSHMEM"
     with plt.rc_context({"font.size": 11, "axes.spines.top": False, "figure.facecolor": "white"}):
         fig, left = plt.subplots(figsize=(10.5, 5.8))
         try:
@@ -562,20 +687,25 @@ def plot_results(rows, mode, peak_gbps, output):
             left.plot(sizes, [100 * v / peak_gbps for v in mpi], "s-", color="#e58b24", linewidth=2.2,
                       markersize=6, label="MPI (host memory)")
             left.plot(sizes, [100 * v / peak_gbps for v in dus], "o-", color="#2878b5", linewidth=2.2,
-                      markersize=6, label=f"DUSHMEM ({mode})")
+                      markersize=6, label=f"{label} ({mode})")
+            if rccl:
+                left.plot(sizes, [100 * v / peak_gbps for v in rccl], "^-", color="#59a14f", linewidth=2.2,
+                          markersize=6, label="RCCL (point-to-point)")
             left.set_xscale("log", base=2)
             left.set_xticks(sizes)
             left.set_xticklabels([size_label(n) for n in sizes])
             left.minorticks_off()
             left.set_xlabel("Transfer data size per message")
             left.set_ylabel("Bandwidth utilization (%)")
-            left.set_ylim(0, max(105, max(dus + mpi) / peak_gbps * 115))
+            peaks = [max(dus + mpi) / peak_gbps] + ([max(rccl) / peak_gbps] if rccl else [])
+            left.set_ylim(0, max(105, max(peaks) * 115))
             left.grid(axis="both", alpha=0.22)
             right = left.secondary_yaxis("right", functions=(lambda u: u * peak_gbps / 100,
                                                             lambda speed: speed * 100 / peak_gbps))
             right.set_ylabel("Transfer speed (GB/s per sender)")
             left.legend(loc="best", frameon=False)
-            left.set_title(f"MPI vs DUSHMEM | {context.get('pattern')} | {context.get('npes')} ranks")
+            protocols = "MPI vs " + label + (" vs RCCL" if rccl and label != "RCCL" else "")
+            left.set_title(f"{protocols} | {context.get('pattern')} | {context.get('npes')} ranks")
             fig.text(0.5, 0.025, f"Reference: {peak_gbps:g} GB/s/sender; window={context.get('window')}. "
                      "Python wall-clock timing includes completion barrier.", ha="center", fontsize=9, color="#555555")
             fig.tight_layout(rect=(0, 0.06, 1, 1))
@@ -600,17 +730,15 @@ def calibrate_peak(args):
         if not shutil.which(args.hipcc):
             raise FileNotFoundError("hipcc not found")
         inc, lib = find_install(args.dushmem_root)
-        builds = [c for c in build_commands(args, inc, lib, mpi_flags(args.mpi_cxx, args.mpi_flags))
-                  if any(str(part).endswith("dushmem.cpp") for part in c)]
-        if not builds:
+        flags = mpi_flags(args.mpi_cxx, args.mpi_flags)
+        rdc_candidates = [args.hip_rdc_flag] + [f for f in RDC_FALLBACKS if f != args.hip_rdc_flag]
+        commands = build_commands(args, inc, lib, flags, rdc_candidates[0])
+        if not any(any(str(p).endswith("dushmem.cpp") for p in c) for c in commands):
             raise RuntimeError("dushmem build command missing")
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
         out = (ROOT / "test-results" / f"dushmem-calib-{stamp}").expanduser().resolve()
         out.mkdir(parents=True, exist_ok=False)
-        for index, build in enumerate(builds):
-            Path(build[-1]).parent.mkdir(parents=True, exist_ok=True)
-            print("BUILD:", shlex.join(build), flush=True)
-            run_logged(build, out / f"build-{index}.log", args.build_timeout, dict(os.environ))
+        build_with_fallback(args, out, dict(os.environ), commands, rdc_candidates, inc, lib, flags, only_dushmem=True)
         print(f"Calibration build log: {out}")
     devices = [int(x) for x in str(args.calibrate_devices).split(",")]
     if len(devices) != 2 or devices[0] == devices[1]:
@@ -680,13 +808,19 @@ def execute(args, modes):
         return 0
     args.mpi_lib = args.mpi_lib.expanduser().resolve()
     args.dushmem_lib = args.dushmem_lib.expanduser().resolve()
+    args.rccl_lib = args.rccl_lib.expanduser().resolve()
     if args.worker:
         return worker(args, modes)
     command = run_command(args, modes)
     if args.dry_run:
         prefix = args.dushmem_root or Path("/opt/dtk/dushmem")
-        for build in build_commands(args, prefix / "include", prefix / "lib", shlex.split(args.mpi_flags or "-I<MPI_INCLUDE> -L<MPI_LIB> -lmpi")) if not args.no_build else []:
+        rccl_inc, rccl_dir = find_rccl(args.rccl_root)
+        for build in build_commands(args, prefix / "include", prefix / "lib", shlex.split(args.mpi_flags or "-I<MPI_INCLUDE> -L<MPI_LIB> -lmpi"), args.hip_rdc_flag,
+                                     rccl_include=rccl_inc, rccl_lib_dir=rccl_dir) if not args.no_build else []:
             print("BUILD (illustrative MPI flags):", shlex.join(build))
+        if not args.no_build and not args.mpi_only:
+            print("RDC flag:", args.hip_rdc_flag or "(none)",
+                  "; if rejected, retries:", ", ".join(x or "(none)" for x in RDC_FALLBACKS))
         if not args.build_only:
             print("RUN:", shlex.join(command))
         capacity = 2 * max(args.sizes) * args.window
@@ -694,7 +828,7 @@ def execute(args, modes):
               f"{0 if args.mpi_only else capacity / 2**30:g} GiB symmetric buffers (+ library headroom).")
         if args.plot and not args.mpi_only and args.mpi_baseline:
             print("PLOT: comparison.png / comparison.svg; x=payload, left=utilization %, right=GB/s; "
-                  "MPI and DUSHMEM, one curve each. Requires --peak-gbps.")
+                  "one curve per protocol (MPI, DUSHMEM, RCCL when measured). Requires --peak-gbps.")
             print("PEAK: run --calibrate-peak first to measure the per-link reference bandwidth.")
         return 0
     want_plot = args.plot and not args.mpi_only and args.mpi_baseline
@@ -712,18 +846,25 @@ def execute(args, modes):
             raise FileNotFoundError("MPI C++ compiler not found")
         inc = lib = None
         flags = []
+        rccl_inc = rccl_dir = None
         if not args.mpi_only:
             if not shutil.which(args.hipcc):
                 raise FileNotFoundError("hipcc not found")
             inc, lib = find_install(args.dushmem_root)
             flags = mpi_flags(args.mpi_cxx, args.mpi_flags)
             env["LD_LIBRARY_PATH"] = str(lib) + (":" + env["LD_LIBRARY_PATH"] if env.get("LD_LIBRARY_PATH") else "")
-        commands = build_commands(args, inc, lib, flags)
-        for index, build in enumerate(commands):
-            Path(build[-1]).parent.mkdir(parents=True, exist_ok=True)
-            print("BUILD:", shlex.join(build), flush=True)
-            run_logged(build, out / f"build-{index}.log", args.build_timeout, env)
-    for path in ([args.mpi_lib] if args.mpi_only else [args.mpi_lib, args.dushmem_lib]):
+            rccl_inc, rccl_dir = find_rccl(args.rccl_root)
+            if rccl_dir:
+                env["LD_LIBRARY_PATH"] = str(rccl_dir) + ":" + env["LD_LIBRARY_PATH"]
+        rdc_candidates = [args.hip_rdc_flag] + [f for f in RDC_FALLBACKS if f != args.hip_rdc_flag]
+        commands = build_with_fallback(args, out, env, build_commands(args, inc, lib, flags, rdc_candidates[0],
+                                                                      rccl_include=rccl_inc, rccl_lib_dir=rccl_dir),
+                                       rdc_candidates, inc, lib, flags)
+    rccl_needed = any(m.startswith("rccl-") for m in modes)
+    paths = [args.mpi_lib] if args.mpi_only else [args.mpi_lib, args.dushmem_lib]
+    if rccl_needed and not args.mpi_only:
+        paths.append(args.rccl_lib)
+    for path in paths:
         if not path.is_file():
             raise FileNotFoundError(f"shared library not found: {path}")
     if args.build_only:
@@ -750,10 +891,10 @@ def execute(args, modes):
         util = "n/a" if r["utilization_pct"] is None else f"{r['utilization_pct']:.2f}"
         print(f"{r['mode']:18} {r['bytes']:10d} {r['round_us']:12.3f} {r['per_sender_GBps']:12.3f} {util:>10}")
     if comparison:
-        print("\nDUSHMEM / MPI ratios (same direction, payload and completed-round wall-clock timing):")
+        print("\nDUSHMEM/RCCL vs MPI ratios (same direction, payload and completed-round wall-clock timing):")
         for r in comparison:
-            bandwidth = "n/a" if r["bandwidth_ratio_dushmem_over_mpi"] is None else f"{r['bandwidth_ratio_dushmem_over_mpi']:.3f}"
-            print(f"{r['mode']:18} {r['bytes']:10d} bytes  latency={r['latency_ratio_dushmem_over_mpi']:.3f}  bandwidth={bandwidth}")
+            bandwidth = "n/a" if r["bandwidth_ratio"] is None else f"{r['bandwidth_ratio']:.3f}"
+            print(f"{r['mode']:18} {r['bytes']:10d} bytes  latency={r['latency_ratio']:.3f}  bandwidth={bandwidth}")
     if want_plot:
         paths = plot_results(rows, args.plot_mode, args.peak_gbps, out)
         print("Plots:", ", ".join(map(str, paths)))
