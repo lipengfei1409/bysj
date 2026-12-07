@@ -7,7 +7,8 @@ direct runs single-GPU DeepMD inference on the .pt checkpoints, with Triton
 level 2 and the parity gate on. single runs single-rank LAMMPS on the .pt2
 files. multi-rank runs LAMMPS with one rank per --gpu-ids entry, and the
 rank count goes into the case name. Every mode profiles the same pair:
-fe-plus (bcc Fe + Plus) and water-air (SPC/E water + Air).
+fe-plus (bcc Fe + Plus) and water-air (SPC/E water + Air). Both default to
+3000 global atoms, including LAMMPS runs with --replicate 1,1,1.
 
 Capture lives in test_dpa4_inference_profile.py. This file handles the
 freeze, input generation, resume, analysis and packaging around it. Run it
@@ -17,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import shutil
 import subprocess
 import sys
@@ -137,8 +139,13 @@ def lammps_status(out_dir: Path, mode: str):
 
 def case_status(sc: Case, out_dir: Path) -> bool:
     if sc.mode == "dpa4":
-        return direct_status(out_dir)[0]
-    return lammps_status(out_dir, sc.mode)[0]
+        done, summary = direct_status(out_dir)
+        count_key = "atom_count"
+    else:
+        done, _, summary = lammps_status(out_dir, sc.mode)
+        count_key = "requested_atom_count"
+    expected = getattr(sc, "atom_count", None)
+    return done and (expected is None or summary.get(count_key) == expected)
 
 
 def _rank_no(p: Path) -> int:
@@ -244,7 +251,7 @@ def _validate_fe_artifacts(cfg) -> bool:
 
     a = tool._read_lammps_system(cfg.fe_data)
     b = tool._load_npz_system(cfg.fe_npz)
-    expected_cell = np.eye(3) * (cfg.fe_cells * 2.8665)
+    expected_cell = np.diag(np.asarray(cfg.fe_cells) * 2.8665)
     if (a[0].shape[1] != cfg.fe_atoms or b[0].shape[1] != cfg.fe_atoms
             or not np.allclose(a[0], b[0])
             or not np.allclose(np.asarray(a[2]), expected_cell.reshape(1, 9))
@@ -263,20 +270,21 @@ def generate_fe(cfg) -> None:
     import numpy as np
 
     cells, alat, rcut = cfg.fe_cells, 2.8665, 6.0
-    axis = np.arange(cells, dtype=np.float64) * alat
+    axes = [np.arange(n, dtype=np.float64) * alat for n in cells]
     base = np.array([[0.0, 0.0, 0.0], [0.5, 0.5, 0.5]]) * alat
     coords = np.concatenate([base + np.array([i, j, k])
-                             for i in axis for j in axis for k in axis])
-    box = cells * alat
+                             for i in axes[0] for j in axes[1] for k in axes[2]])
+    box = np.asarray(cells) * alat
     lines = [f"bcc Fe {len(coords)} atoms, a={alat} A (profiling input, no physics)", "",
              f"{len(coords)} atoms", "1 atom types", "",
-             f"0.0 {box:.6f} xlo xhi", f"0.0 {box:.6f} ylo yhi", f"0.0 {box:.6f} zlo zhi",
+             f"0.0 {box[0]:.6f} xlo xhi", f"0.0 {box[1]:.6f} ylo yhi",
+             f"0.0 {box[2]:.6f} zlo zhi",
              "", "Masses", "", "1 55.845", "", "Atoms # atomic", ""]
     lines += [f"{n} 1 {x:.6f} {y:.6f} {z:.6f}" for n, (x, y, z) in enumerate(coords, 1)]
     cfg.fe_data.write_text("\n".join(lines) + "\n")
     np.savez(cfg.fe_npz, coords=coords[None].astype(np.float64),
              atom_types=np.zeros((1, len(coords)), dtype=np.int32),
-             cells=np.array([[box, 0, 0, 0, box, 0, 0, 0, box]], dtype=np.float64),
+             cells=np.diag(box).reshape(1, 9),
              type_map=np.asarray(["Fe"], dtype=np.str_))
     FE_TEMPLATE.write_text(FE_TEMPLATE_TEXT)
 
@@ -286,7 +294,7 @@ def generate_fe(cfg) -> None:
         d -= box * np.round(d / box)
         dist2 = np.einsum("ijk,ijk->ij", d, d)
         edges += int(((dist2 < rcut * rcut) & (dist2 > 1e-8)).sum())
-    print(f"fe-system: atoms {n} | box {box:.4f} A | directed edges {edges} "
+    print(f"fe-system: atoms {n} | box {box.tolist()} A | directed edges {edges} "
           f"({edges / n:.1f}/atom, bcc expects 64)")
     assert n == cfg.fe_atoms and edges == 64 * n, (n, edges)
     if not _validate_fe_artifacts(cfg):
@@ -373,7 +381,7 @@ def run_case(sc: Case, cfg, out_dir: Path, log_path: Path) -> dict:
         done, run, summary = lammps_status(out_dir, sc.mode)
         if done:
             record.update(complete=True, run_dir=str(run), ranks=summary.get("ranks"))
-    record.setdefault("complete", False)
+    record["complete"] = rc == 0 and case_status(sc, out_dir)
     if rc != 0 and not record["complete"]:
         record["log_tail"] = log_path.read_text()[-1500:]
     return record
@@ -413,9 +421,9 @@ def add_common_args(p: argparse.ArgumentParser, *, multi: bool) -> None:
                    help=f"Plus .pt2 target (default {DEFAULT_MODEL_DIR}/{DEFAULT_PT2})")
     p.add_argument("--model-dir", default=DEFAULT_MODEL_DIR)
     p.add_argument("--lammps-exe", default=DEFAULT_LMP_EXE)
-    p.add_argument("--fe-cells", type=int, default=12,
-                   help="bcc Fe conventional cells per axis; atoms = 2*N^3 "
-                        "(12 gives 3456, 8 gives 1024 when memory is tight)")
+    p.add_argument("--fe-cells", default="10,10,15",
+                   help="bcc Fe cells nx,ny,nz; default 10,10,15 gives 3000 atoms. "
+                        "One integer selects a cube (8 gives 1024 atoms).")
     p.add_argument("--replicate", default="1,1,1",
                    help="LAMMPS replication of the input data file (default 1,1,1)")
     p.add_argument("--steps", type=int, default=20)
@@ -445,10 +453,13 @@ def finalize_cfg(args):
     args.replicate = tuple(int(x) for x in args.replicate.split(",") if x)
     if len(args.replicate) != 3 or any(x < 1 for x in args.replicate):
         raise ValueError("--replicate must contain three positive integers")
-    if args.fe_cells < 5:
-        raise ValueError("--fe-cells must be >= 5 (box must exceed twice the 6 A cutoff)")
-    args.fe_atoms = 2 * args.fe_cells ** 3
-    stem = "fe_bcc" if args.fe_cells == 12 else f"fe_bcc_{args.fe_atoms}"
+    cells = tuple(int(x) for x in str(args.fe_cells).split(","))
+    args.fe_cells = cells * 3 if len(cells) == 1 else cells
+    if len(args.fe_cells) != 3 or min(args.fe_cells) < 5:
+        raise ValueError("--fe-cells needs three counts >= 5 "
+                         "(box must exceed twice the 6 A cutoff)")
+    args.fe_atoms = 2 * math.prod(args.fe_cells)
+    stem = f"fe_bcc_{args.fe_atoms}"
     args.fe_data = PROFILE_DIR / f"{stem}.data"
     args.fe_npz = PROFILE_DIR / f"{stem}.npz"
     args.fe_lammps_atoms = args.fe_atoms
@@ -466,20 +477,24 @@ def build_cases(cfg, mode: str) -> list[Case]:
         pt, air = Path(cfg.model_file), cfg.air_pt
         triton = dict(triton_infer=cfg.triton_level, triton_parity=cfg.parity)
         return [
-            Case("fe-plus", "dpa4", model=pt, npz=cfg.fe_npz, device=0, **triton),
-            Case("water-air", "dpa4", model=air, npz=WATER3000_NPZ, device=0, **triton),
+            Case("fe-plus", "dpa4", model=pt, npz=cfg.fe_npz, device=0,
+                 atom_count=cfg.fe_atoms, **triton),
+            Case("water-air", "dpa4", model=air, npz=WATER3000_NPZ, device=0,
+                 atom_count=3000, **triton),
         ]
     gpus = cfg.gpu_ids if mode == "multi-rank" else [0]
     rank_suffix = f"-{len(gpus)}r" if mode == "multi-rank" else ""
-    fe_name = ("fe-plus" if cfg.fe_lammps_atoms == 3456
+    fe_name = ("fe-plus" if cfg.fe_lammps_atoms == 3000
                else f"fe-plus-{cfg.fe_lammps_atoms}")
     water_name = ("water-air" if cfg.water_lammps_atoms == 3000
                   else f"water-air-{cfg.water_lammps_atoms}")
     cases = [
         Case(fe_name + rank_suffix, "lammps-single" if mode == "single" else "lammps",
-             model=Path(cfg.pt2), data=cfg.fe_data, template=FE_TEMPLATE, gpus=gpus),
+             model=Path(cfg.pt2), data=cfg.fe_data, template=FE_TEMPLATE, gpus=gpus,
+             atom_count=cfg.fe_lammps_atoms),
         Case(water_name + rank_suffix, "lammps-single" if mode == "single" else "lammps",
-             model=cfg.air_pt2, data=WATER3000_DATA, template=WATER_TEMPLATE, gpus=gpus),
+             model=cfg.air_pt2, data=WATER3000_DATA, template=WATER_TEMPLATE, gpus=gpus,
+             atom_count=cfg.water_lammps_atoms),
     ]
     return cases
 
@@ -510,7 +525,7 @@ def run_matrix(cfg, mode: str) -> int:
     def print_plan():
         print(f"plan: {len(cases)} cases -> {out_dir}")
         for sc in cases:
-            print(f"  - {sc.name:24s} {sc.mode}")
+            print(f"  - {sc.name:24s} {sc.mode} | {sc.atom_count} atoms")
     print_plan()
 
     if cfg.dry_run:
