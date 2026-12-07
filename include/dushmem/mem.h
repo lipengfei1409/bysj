@@ -1,12 +1,15 @@
 #pragma once
 
-// Symmetric-heap allocation: DTK 26.04 DUSHMEM 手册 §4.3 (内存管理函数).
+// Symmetric-heap allocation and buffer registration: DUSHMEM API 参考
+// 「内存管理」页 (dushmem_malloc / calloc / align / realloc / free 加
+// dushmemx_buffer_register 注册族), one C routine per wrapper.
 //
-// dushmem_malloc / dushmem_calloc / dushmem_align / dushmem_free are
-// collective: every PE calls them in the same order with the same size,
-// count and alignment, or any later DUSHMEM call is undefined (手册
-// §4.3.1).  malloc and align barrier on exit, free barriers on entry, and
-// a zero-size request returns null without a barrier.
+// dushmem_malloc / dushmem_calloc / dushmem_align / dushmem_realloc /
+// dushmem_free are collective: every PE calls them in the same order with
+// the same size, count and alignment, or any later DUSHMEM call is
+// undefined (手册 §4.3.1).  malloc and align barrier on exit, free
+// barriers on entry, and a zero-size request returns null without a
+// barrier.  free() releases anything the other four returned.
 //
 // On top of that contract the wrappers add what the C API leaves to the
 // caller:
@@ -18,6 +21,11 @@
 //     requested size in the message;
 //   * an alignment sanity check (power of two, multiple of sizeof(void*))
 //     where the C API leaves wrong values undefined;
+//   * realloc keeps the C contract (null ptr is a malloc, the old block
+//     is gone after success) and throws when a nonzero request fails;
+//   * the dushmemx_buffer_register family extends remote Put/Get to plain
+//     host/device buffers outside the symmetric heap; a nonzero status
+//     becomes an exception;
 //   * SymmetricArray<T>, an RAII owner.  Its constructor and destructor
 //     are collective too, so create and destroy them symmetrically on
 //     every PE.
@@ -54,6 +62,11 @@ inline void check_alignment(std::size_t alignment) {
         throw std::runtime_error(
             "alignment must be a power of two and a multiple of sizeof(void*)");
 }
+
+[[noreturn]] inline void fail(const char* what, long rc) {
+    throw std::runtime_error(std::string(what) + " failed with rc " +
+                             std::to_string(rc));
+}
 }  // namespace detail
 
 inline void* malloc(std::size_t bytes) {
@@ -79,6 +92,16 @@ inline void* align(std::size_t alignment, std::size_t bytes) {
     return block;
 }
 
+// Collective reallocation, mirroring the C contract: a null block is a
+// plain malloc, a nonzero request that comes back null throws, and the
+// old block is gone after a successful call, so drop every alias to it.
+inline void* realloc(void* block, std::size_t bytes) {
+    void* fresh = dushmem_realloc(block, bytes);
+    if (bytes != 0 && fresh == nullptr)
+        detail::throw_bad_alloc("dushmem_realloc", bytes);
+    return fresh;
+}
+
 inline void free(void* block) { dushmem_free(block); }
 
 template <typename T>
@@ -98,6 +121,33 @@ inline T* align(std::size_t alignment, std::size_t count) {
     detail::check_count(count, sizeof(T));
     return static_cast<T*>(align(alignment, count * sizeof(T)));
 }
+
+template <typename T>
+inline T* realloc(T* block, std::size_t count) {
+    detail::check_count(count, sizeof(T));
+    // cast to void* so the byte-level overload wins instead of this
+    // template re-matching itself
+    return static_cast<T*>(realloc(static_cast<void*>(block), count * sizeof(T)));
+}
+
+// Remote access for a buffer that is not symmetric memory: register the
+// address and length on the owning PE, and the region supports cross-PE
+// Put/Get afterwards.  unregister must pass the exact address registered.
+inline void buffer_register(void* addr, std::size_t length) {
+    const int rc = dushmemx_buffer_register(addr, length);
+    if (rc != 0)
+        detail::fail("dushmemx_buffer_register", rc);
+}
+
+inline void buffer_unregister(void* addr) {
+    const int rc = dushmemx_buffer_unregister(addr);
+    if (rc != 0)
+        detail::fail("dushmemx_buffer_unregister", rc);
+}
+
+// Batch unregister of every buffer this PE registered; typical at exit or
+// when resetting memory.
+inline void buffer_unregister_all() { dushmemx_buffer_unregister_all(); }
 
 // Collective RAII owner of count symmetric elements.
 //
