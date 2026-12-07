@@ -8,7 +8,8 @@ level 2 and the parity gate on. single runs single-rank LAMMPS on the .pt2
 files. multi-rank runs LAMMPS with one rank per --gpu-ids entry, and the
 rank count goes into the case name. Every mode profiles the same pair:
 fe-plus (bcc Fe + Plus) and water-air (SPC/E water + Air). Both default to
-3000 global atoms, including LAMMPS runs with --replicate 1,1,1.
+3000 atoms for one rank. Multi-rank replicates the system to 3000*N global
+atoms for N ranks (nominal owned atoms per rank; ghost atoms are additional).
 
 Capture lives in test_dpa4_inference_profile.py. This file handles the
 freeze, input generation, resume, analysis and packaging around it. Run it
@@ -181,10 +182,9 @@ def preflight(cfg) -> None:
     count = torch.cuda.device_count()
     print(f"preflight: torch {torch.__version__} | hip {torch.version.hip} | "
           f"{count} devices | {torch.cuda.get_device_name(0)}")
-    if count < len(cfg.gpu_ids):
-        print(f"preflight: {len(cfg.gpu_ids)} GPUs requested but {count} visible; "
-              f"degrading multi-rank cases to {count} ranks")
-        cfg.gpu_ids = list(range(count))
+    if any(index >= count for index in cfg.gpu_ids):
+        raise SystemExit(f"preflight: requested GPU IDs {cfg.gpu_ids}, but only {count} "
+                         "devices are visible; refusing to change the rank count")
 
 
 def with_comm_ok(pt2: Path) -> bool:
@@ -424,8 +424,9 @@ def add_common_args(p: argparse.ArgumentParser, *, multi: bool) -> None:
     p.add_argument("--fe-cells", default="10,10,15",
                    help="bcc Fe cells nx,ny,nz; default 10,10,15 gives 3000 atoms. "
                         "One integer selects a cube (8 gives 1024 atoms).")
-    p.add_argument("--replicate", default="1,1,1",
-                   help="LAMMPS replication of the input data file (default 1,1,1)")
+    p.add_argument("--replicate", default=None,
+                   help="LAMMPS replication nx,ny,nz; defaults to 1,1,1 for single "
+                        "and balanced rank-count replication for multi-rank")
     p.add_argument("--steps", type=int, default=20)
     p.add_argument("--profile-skip", dest="profile_skip", type=int, default=5)
     p.add_argument("--profile-calls", dest="profile_calls", type=int, default=10)
@@ -441,6 +442,15 @@ def add_common_args(p: argparse.ArgumentParser, *, multi: bool) -> None:
                        help="visible GPU indices; the count is the rank count (2/4/8)")
 
 
+def _rank_replication(ranks: int) -> tuple[int, int, int]:
+    """Near-cubic replication whose product is exactly the MPI rank count."""
+    factors = [(x, y, ranks // (x * y))
+               for x in range(1, math.isqrt(ranks) + 1) if ranks % x == 0
+               for y in range(x, math.isqrt(ranks // x) + 1)
+               if (ranks // x) % y == 0]
+    return min(factors, key=lambda dims: dims[2] - dims[0])
+
+
 def finalize_cfg(args):
     model_dir = Path(args.model_dir)
     if args.model_file is None:
@@ -449,10 +459,20 @@ def finalize_cfg(args):
         args.pt2 = str(model_dir / DEFAULT_PT2)
     args.air_pt = model_dir / AIR_PT_NAME
     args.air_pt2 = model_dir / DEFAULT_AIR_PT2
+    multi = getattr(args, "mode", None) == "multi-rank" or hasattr(args, "mpi_exe")
     args.gpu_ids = [int(x) for x in getattr(args, "gpu_ids", "0").split(",") if x.strip()]
-    args.replicate = tuple(int(x) for x in args.replicate.split(",") if x)
+    if not args.gpu_ids or min(args.gpu_ids) < 0 or len(set(args.gpu_ids)) != len(args.gpu_ids):
+        raise ValueError("--gpu-ids must contain distinct nonnegative device indices")
+    if multi and len(args.gpu_ids) < 2:
+        raise ValueError("multi-rank requires at least two GPU IDs; use single for one rank")
+    ranks = len(args.gpu_ids) if multi else 1
+    args.replicate = (tuple(int(x) for x in args.replicate.split(","))
+                      if args.replicate is not None else _rank_replication(ranks))
     if len(args.replicate) != 3 or any(x < 1 for x in args.replicate):
         raise ValueError("--replicate must contain three positive integers")
+    if multi and math.prod(args.replicate) != ranks:
+        raise ValueError("multi-rank --replicate product must equal the rank count "
+                         "to keep one base input per rank")
     cells = tuple(int(x) for x in str(args.fe_cells).split(","))
     args.fe_cells = cells * 3 if len(cells) == 1 else cells
     if len(args.fe_cells) != 3 or min(args.fe_cells) < 5:
@@ -484,9 +504,10 @@ def build_cases(cfg, mode: str) -> list[Case]:
         ]
     gpus = cfg.gpu_ids if mode == "multi-rank" else [0]
     rank_suffix = f"-{len(gpus)}r" if mode == "multi-rank" else ""
-    fe_name = ("fe-plus" if cfg.fe_lammps_atoms == 3000
+    default_total = 3000 * len(gpus)
+    fe_name = ("fe-plus" if cfg.fe_lammps_atoms == default_total
                else f"fe-plus-{cfg.fe_lammps_atoms}")
-    water_name = ("water-air" if cfg.water_lammps_atoms == 3000
+    water_name = ("water-air" if cfg.water_lammps_atoms == default_total
                   else f"water-air-{cfg.water_lammps_atoms}")
     cases = [
         Case(fe_name + rank_suffix, "lammps-single" if mode == "single" else "lammps",
@@ -525,7 +546,9 @@ def run_matrix(cfg, mode: str) -> int:
     def print_plan():
         print(f"plan: {len(cases)} cases -> {out_dir}")
         for sc in cases:
-            print(f"  - {sc.name:24s} {sc.mode} | {sc.atom_count} atoms")
+            ranks = 1 if sc.mode == "dpa4" else len(sc.gpus)
+            print(f"  - {sc.name:24s} {sc.mode} | {sc.atom_count} atoms total, "
+                  f"{sc.atom_count / ranks:g} atoms/rank (average owned)")
     print_plan()
 
     if cfg.dry_run:
@@ -545,12 +568,8 @@ def run_matrix(cfg, mode: str) -> int:
     def save_manifest():
         manifest_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n")
 
-    before = list(cfg.gpu_ids)
     if mode == "multi-rank":
         preflight(cfg)
-    if cfg.gpu_ids != before:
-        cases = build_cases(cfg, mode)
-        print_plan()
 
     targets = freeze_targets(cfg) if mode != "direct" else []
     producible = ({Path(pt2) for _, pt2 in targets}

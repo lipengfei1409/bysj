@@ -2,9 +2,11 @@
 
 > 注：入口是 [run_profile.py](run_profile.py)，一个脚本三种模式：`direct`（单卡 DeepMD 直推）、`single`（单卡 LAMMPS）、`multi-rank`（多卡 LAMMPS），每模式两个 case（`fe-plus`、`water-air`）。[run_profile.sh](run_profile.sh) 一键启动并配好环境：`bash tools/profile/run_profile.sh {direct|single|multi-rank}`。
 
-两个 case 默认都是全局 **3000 原子**：Fe 使用 `10×10×15` 个 BCC 晶胞（每胞两个原子，晶格常数 2.8665 Å），water 使用 1000 个完整水分子。LAMMPS 默认 `--replicate 1,1,1`，多 rank 平分同一个 3000 原子的体系，不是每 rank 各 3000。
+两个 case 的基础输入都是 **3000 原子**：Fe 使用 `10×10×15` 个 BCC 晶胞（每胞两个原子，晶格常数 2.8665 Å），water 使用 1000 个完整水分子。单 rank 默认 `--replicate 1,1,1`。多 rank 采用弱扩展，自动扩胞使全局原子数为 `3000 × rank 数`，即每 rank 平均拥有 3000 原子，不含额外的 ghost 原子；LAMMPS 域分解后的实际 owned 数量可能有差异。
 
-Fe 数据按原子数命名，旧 3456 原子的文件不会被默认配置复用；已有运行结果也须匹配当前原子数才跳过。`--fe-cells 8` 仍可选择 1024 原子的立方晶体，`--replicate` 则会放大 LAMMPS 的全局原子数。
+默认 2/4/8 rank 分别使用 `--replicate 1,1,2`、`1,2,2`、`2,2,2`，全局各为 6000/12000/24000 原子。多 rank 手动指定 `--replicate` 时，其乘积必须等于 rank 数；可见 GPU 不足时直接报错，不再自动降低 rank 数。
+
+Fe 数据按基础原子数命名，旧 3456 原子的文件不会被默认配置复用；已有运行结果也须匹配当前全局原子数才跳过，因此旧的全局 3000 原子多 rank 结果会重跑。`--fe-cells 8` 会把 Fe 基础输入改为 1024 原子，此时 Fe 的名义每 rank 规模也相应改变。
 
 从项目根目录执行下面命令。三种场景均测试原始 DeepMD：直接模式调用 `deepmd.infer.DeepPot`，由 DeepMD 自动选择 `pt` 或 `pt_expt` 等后端；LAMMPS 使用 DeepMD 导出模型及 C++ 后端。测试入口不导入本仓库模型适配器，也不加载本仓库 HIP 算子扩展。这里分析热点，不计算加速比；采集墙钟耗时包含 profiler 开销。
 
