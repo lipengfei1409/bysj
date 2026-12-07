@@ -510,7 +510,13 @@ def build_commands(args, include=None, lib=None, flags=(), rdc_flag="-rdc=true",
 
 
 def run_command(args, modes):
-    command = [args.launcher, *shlex.split(args.launcher_args), "-n", str(args.np),
+    launcher_args = shlex.split(args.launcher_args)
+    # Open MPI >= 5 (prterun) refuses to launch as root; DCU containers usually
+    # run as root, so pass the override automatically.
+    if os.geteuid() == 0 and Path(args.launcher).name in ("mpirun", "mpiexec", "prterun") \
+            and "--allow-run-as-root" not in launcher_args:
+        launcher_args.append("--allow-run-as-root")
+    command = [args.launcher, *launcher_args, "-n", str(args.np),
                args.python, str(Path(__file__).resolve()), "--worker", "--np", str(args.np),
                "--mpi-lib", str(args.mpi_lib), "--dushmem-lib", str(args.dushmem_lib),
                "--rccl-lib", str(args.rccl_lib),
