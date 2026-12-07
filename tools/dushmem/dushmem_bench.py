@@ -29,8 +29,8 @@ pair 下推/拉方向与 DUSHMEM 相同，ring 下每个 rank 在同一 group �
 --peak-gbps 缺省读 manifest 保存的 peak_GBps_per_sender。
 --calibrate-peak 单进程实测一对卡的单向可达带宽并打印建议 --peak-gbps：
 设备对用 --calibrate-devices（默认 0,1），单次拷贝量用 --calibrate-bytes（默认 1GiB）。
-RDC 编译标志默认按手册用 -rdc=true；编译器拒绝时自动依次尝试 -fgpu-rdc、--rdc=true、-rdc
-和无标志，也可用 --hip-rdc-flag 直接指定。
+dushmem.cpp 编译固定使用已在 DCU 上验证过的标志组合：
+-fgpu-rdc -mcode-object-version=4 -DHIP_ENABLE_WARP_SYNC_BUILTINS。
 """
 from __future__ import annotations
 
@@ -63,8 +63,8 @@ MPI_BASELINE = ("mpi-host-put", "mpi-host-get")
 RCCL_ID_BYTES = 128  # NCCL_UNIQUE_ID_BYTES; rccl_unique_id validates the real sizeof.
 DEFAULT_SIZES = "128MiB,256MiB,512MiB,1GiB"
 CHECK_BLOCK = 1 << 20  # Keep payload generation and validation temporary storage bounded.
-RDC_FALLBACKS = ("-fgpu-rdc", "--rdc=true", "-rdc", "")  # hipcc/dcc dialects differ; manual documents -rdc=true.
 CODE_OBJECT_FLAG = "-mcode-object-version=4"  # DUSHMEM libraries ship v4 objects; dcc's default is v5 (user guide).
+RDC_FLAG = "-fgpu-rdc"  # the spelling the DCU compiler accepts (verified on the target machine)
 
 
 def parse_size(text):
@@ -122,8 +122,6 @@ def parser():
     p.add_argument("--mpi-baseline", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--mpi-only", action="store_true")
     p.add_argument("--hipcc", default=os.environ.get("HIPCXX", "hipcc"))
-    p.add_argument("--hip-rdc-flag", default="-rdc=true",
-                   help="RDC flag for the dushmem build (manual: -rdc=true); rejected spellings fall back automatically")
     p.add_argument("--mpi-cxx", default=os.environ.get("MPICXX", "mpicxx"))
     p.add_argument("--mpi-flags", help="explicit MPI compiler/linker flags for hipcc")
     p.add_argument("--arch", help="optional offload architecture")
@@ -513,28 +511,42 @@ def mpi_flags(wrapper, explicit):
     raise RuntimeError("cannot query MPI wrapper; supply --mpi-flags")
 
 
-def build_commands(args, include=None, lib=None, flags=(), rdc_flag="-rdc=true",
+def build_commands(args, include=None, lib=None, flags=(),
                    rccl_include=None, rccl_lib_dir=None):
     # The MPI wrapper already provides its own flags; no duplicate host compiler flags.
     commands = [[args.mpi_cxx, "-O3", "-std=c++17", "-shared", "-fPIC", str(HERE / "mpi.cpp"), "-o", str(args.mpi_lib)]]
     if not args.mpi_only:
-        # -DHIP_ENABLE_WARP_SYNC_BUILTINS: the DUSHMEM device headers call warp
-        # intrinsics (__shfl_sync, __activemask, __match_all_sync, __all_sync)
-        # that HIP only exposes with this define (user guide's compile line).
+        # Fixed, verified-on-DCU flag set: -DHIP_ENABLE_WARP_SYNC_BUILTINS exposes
+        # the warp intrinsics the DUSHMEM device headers call, -fgpu-rdc is the
+        # RDC spelling dcc accepts, and DUSHMEM libraries ship v4 code objects
+        # while dcc's default is v5, so match the linker.
         commands.append([args.hipcc, "-O3", "-std=c++17", "-shared", "-fPIC",
-                         "-DHIP_ENABLE_WARP_SYNC_BUILTINS",
-                         *([rdc_flag] if rdc_flag else []),
+                         "-DHIP_ENABLE_WARP_SYNC_BUILTINS", RDC_FLAG, CODE_OBJECT_FLAG,
                          *([f"--offload-arch={args.arch}"] if args.arch else []),
                          str(HERE / "dushmem.cpp"), f"-I{include}", *flags,
                          f"-L{lib}", f"-Wl,-rpath,{lib}", "-ldushmem_host", "-ldushmem_device",
                          "-o", str(args.dushmem_lib)])
-        # rccl.cpp holds no kernels, so the RDC flag is deliberately absent.
+        # rccl.cpp holds no kernels, so no RDC/code-object flags.
         commands.append([args.hipcc, "-O3", "-std=c++17", "-shared", "-fPIC",
                          str(HERE / "rccl.cpp"),
                          *([f"-I{rccl_include}"] if rccl_include else []),
                          *([f"-L{rccl_lib_dir}", f"-Wl,-rpath,{rccl_lib_dir}"] if rccl_lib_dir else []),
                          "-lrccl", "-o", str(args.rccl_lib)])
     return commands
+
+
+def run_builds(commands, out, env, args, only_dushmem=False):
+    """Run each build command once; any failure aborts with its log path."""
+    built = []
+    for index, build in enumerate(commands):
+        if only_dushmem and not any(str(part).endswith("dushmem.cpp") for part in build):
+            continue
+        Path(build[-1]).parent.mkdir(parents=True, exist_ok=True)
+        log_path = out / f"build-{index}.log"
+        print("BUILD:", shlex.join(build), flush=True)
+        run_logged(build, log_path, args.build_timeout, env)
+        built.append(build)
+    return built
 
 
 def run_command(args, modes):
@@ -576,50 +588,6 @@ def run_logged(command, path, timeout, env):
             raise RuntimeError(f"job timed out/interrupted; see {path}") from None
     if code:
         raise RuntimeError(f"command exited {code}; see {path}")
-
-
-def build_with_fallback(args, out, env, commands, rdc_candidates, inc, lib, flags, only_dushmem=False):
-    """Run the build commands, retrying two documented dcc quirks: an RDC flag
-    spelling the compiler rejects outright, and the amdgcn-link failure caused
-    by the code-object version mismatch between our objects and the v4 DUSHMEM
-    libraries (fix: -mcode-object-version=4, per the user guide).
-
-    Returns the commands that were actually run successfully."""
-    used = []
-    for index, build in enumerate(commands):
-        if only_dushmem and not any(str(part).endswith("dushmem.cpp") for part in build):
-            continue
-        Path(build[-1]).parent.mkdir(parents=True, exist_ok=True)
-        log_path = out / f"build-{index}.log"
-        is_dushmem = any(str(part).endswith("dushmem.cpp") for part in build)
-        attempts = []
-        for rdc in (rdc_candidates if is_dushmem else [rdc_candidates[0]]):
-            command = build if rdc == rdc_candidates[0] else build_commands(args, inc, lib, flags, rdc)[index]
-            attempts.append((command, rdc))
-        while attempts:
-            command, rdc = attempts.pop(0)
-            print("BUILD:", shlex.join(command), flush=True)
-            try:
-                run_logged(command, log_path, args.build_timeout, env)
-            except RuntimeError:
-                text = log_path.read_text()
-                rejected = rdc and any(m in text for m in ("unknown argument", "unknown option", "unrecognized")) and rdc in text
-                if rejected:
-                    print(f"compiler rejected '{rdc}'; trying the next RDC flag spelling", flush=True)
-                    continue
-                conflict = CODE_OBJECT_FLAG not in command and any(
-                    m in text for m in ("amdgcn-link", "code_object_version", "code object version", "conflicting"))
-                if conflict:
-                    print(f"amdgcn-link failed; retrying with {CODE_OBJECT_FLAG} "
-                          "(DUSHMEM libraries ship v4 code objects)", flush=True)
-                    attempts.insert(0, (command + [CODE_OBJECT_FLAG], rdc))
-                    continue
-                raise
-            used.append(command)
-            break
-        else:
-            raise RuntimeError(f"every RDC flag spelling was rejected; inspect {log_path}")
-    return used
 
 
 def parse_results(text, args, modes):
@@ -698,14 +666,13 @@ def calibrate_peak(args):
             raise FileNotFoundError("hipcc not found")
         inc, lib = find_install(args.dushmem_root)
         flags = mpi_flags(args.mpi_cxx, args.mpi_flags)
-        rdc_candidates = [args.hip_rdc_flag] + [f for f in RDC_FALLBACKS if f != args.hip_rdc_flag]
-        commands = build_commands(args, inc, lib, flags, rdc_candidates[0])
+        commands = build_commands(args, inc, lib, flags)
         if not any(any(str(p).endswith("dushmem.cpp") for p in c) for c in commands):
             raise RuntimeError("dushmem build command missing")
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
         out = (ROOT / "test-results" / f"dushmem-calib-{stamp}").expanduser().resolve()
         out.mkdir(parents=True, exist_ok=False)
-        build_with_fallback(args, out, dict(os.environ), commands, rdc_candidates, inc, lib, flags, only_dushmem=True)
+        run_builds(commands, out, dict(os.environ), args, only_dushmem=True)
         print(f"Calibration build log: {out}")
     devices = [int(x) for x in str(args.calibrate_devices).split(",")]
     if len(devices) != 2 or devices[0] == devices[1]:
@@ -775,13 +742,9 @@ def execute(args, modes):
     if args.dry_run:
         prefix = args.dushmem_root or Path("/opt/dtk/dushmem")
         rccl_inc, rccl_dir = find_rccl(args.rccl_root)
-        for build in build_commands(args, prefix / "include", prefix / "lib", shlex.split(args.mpi_flags or "-I<MPI_INCLUDE> -L<MPI_LIB> -lmpi"), args.hip_rdc_flag,
+        for build in build_commands(args, prefix / "include", prefix / "lib", shlex.split(args.mpi_flags or "-I<MPI_INCLUDE> -L<MPI_LIB> -lmpi"),
                                      rccl_include=rccl_inc, rccl_lib_dir=rccl_dir) if not args.no_build else []:
             print("BUILD (illustrative MPI flags):", shlex.join(build))
-        if not args.no_build and not args.mpi_only:
-            print("RDC flag:", args.hip_rdc_flag or "(none)",
-                  "; if rejected, retries:", ", ".join(x or "(none)" for x in RDC_FALLBACKS))
-            print(f"Link retry: {CODE_OBJECT_FLAG} if amdgcn-link reports a code-object version conflict.")
         if not args.build_only:
             print("RUN:", shlex.join(command))
         capacity = 2 * max(args.sizes) * args.window
@@ -812,10 +775,8 @@ def execute(args, modes):
             rccl_inc, rccl_dir = find_rccl(args.rccl_root)
             if rccl_dir:
                 env["LD_LIBRARY_PATH"] = str(rccl_dir) + ":" + env["LD_LIBRARY_PATH"]
-        rdc_candidates = [args.hip_rdc_flag] + [f for f in RDC_FALLBACKS if f != args.hip_rdc_flag]
-        commands = build_with_fallback(args, out, env, build_commands(args, inc, lib, flags, rdc_candidates[0],
-                                                                      rccl_include=rccl_inc, rccl_lib_dir=rccl_dir),
-                                       rdc_candidates, inc, lib, flags)
+        commands = run_builds(build_commands(args, inc, lib, flags, rccl_include=rccl_inc, rccl_lib_dir=rccl_dir),
+                              out, env, args)
     rccl_needed = any(m.startswith("rccl-") for m in modes)
     paths = [args.mpi_lib] if args.mpi_only else [args.mpi_lib, args.dushmem_lib]
     if rccl_needed and not args.mpi_only:
