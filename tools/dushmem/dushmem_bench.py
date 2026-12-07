@@ -1,18 +1,30 @@
-"""编译并运行 DTK 26.04 DUSHMEM 通信测试，依赖 HIP 和 MPI。
+"""Python 管理 DUSHMEM/MPI 的预热、计时、校验和结果对比。
 
-从项目根目录运行：
     python3 tools/dushmem/dushmem_bench.py --dry-run
-    python3 tools/dushmem/dushmem_bench.py --np 2 --dushmem-root /opt/dtk/dushmem
-    python3 tools/dushmem/dushmem_bench.py --np 4 --pattern ring
+    python3 tools/dushmem/dushmem_bench.py --calibrate-peak
+    python3 tools/dushmem/dushmem_bench.py --np 2 --peak-gbps "$PEAK_GBPS" --dushmem-root /opt/dtk/dushmem
+    python3 tools/dushmem/dushmem_bench.py --plot-only path/to/results.json --peak-gbps "$PEAK_GBPS"
+    python3 tools/dushmem/dushmem_bench.py --mpi-only --np 4 --pattern ring
 
-时延包含每轮通信完成和全局屏障；--window 指定每轮消息数。
-结果保存为 CSV 和 JSON。设备端编译与性能需在 DCU 服务器上验证。
+C++ 只提供共享库通信接口。所有计时使用 Python perf_counter_ns，包含
+Python/ctypes 调度、kernel 启动和每轮完成屏障，不能视为纯互连延迟。
+MPI 基线使用主机内存，pair 与 DUSHMEM 同为单向发送，get 对照反向发送。
+默认数据量为 128MiB、256MiB、512MiB、1GiB、2GiB、4GiB、8GiB。
+--chunk-bytes 默认 256MiB，两种通信均按此分块，速率按完整数据量计算。
+最大数据量 8GiB、window=1 时，每 PE 需要 16GiB 主机缓冲和 16GiB 设备对称缓冲。
+临时数据生成和校验按 1MiB 分块，均在计时外。
+默认生成 comparison.png 和 comparison.svg：横轴数据量、左轴利用率%、右轴 GB/s，
+MPI 与 DUSHMEM 各一条线。--peak-gbps 必须填写实际参考峰值；--no-plot 可跳过绘图。
+--calibrate-peak 单进程实测一对卡的单向可达带宽并打印建议 --peak-gbps：
+设备对用 --calibrate-devices（默认 0,1），单次拷贝量用 --calibrate-bytes（默认 1GiB）。
 """
 from __future__ import annotations
 
 import argparse
 import csv
+import ctypes as C
 from datetime import datetime, timezone
+import hashlib
 import json
 import math
 import os
@@ -21,274 +33,742 @@ import re
 import shlex
 import shutil
 import signal
+import socket
+import statistics
 import subprocess
 import sys
 import time
 
 ROOT = Path(__file__).resolve().parents[2]
-SOURCE = Path(__file__).with_suffix(".cpp")
-MODES = (
-    "device-put", "device-get", "stream-put", "stream-get",
-    "device-barrier", "stream-barrier",
-)
-DEFAULT_SIZES = "8,64,256,1K,4K,16K,64K,256K,1M,4M,16M"
+HERE = Path(__file__).resolve().parent
+MODES = ("device-put", "device-get", "stream-put", "stream-get", "device-barrier", "stream-barrier")
+MPI_MODES = ("mpi-host-put", "mpi-host-get", "mpi-barrier")
+DEFAULT_SIZES = "128MiB,256MiB,512MiB,1GiB,2GiB,4GiB,8GiB"
+CHECK_BLOCK = 1 << 20  # Keep payload generation and validation temporary storage bounded.
 
 
-def parse_size(text: str) -> int:
-    """Strict byte count: K/M/G and KiB/MiB/GiB all mean powers of 1024."""
-    match = re.fullmatch(r"\s*(\d+)\s*([kmg]?)(?:i?b)?\s*", text, re.IGNORECASE)
+def parse_size(text):
+    match = re.fullmatch(r"\s*(\d+)\s*([kmg]?)(?:i?b)?\s*", text, re.I)
     if not match:
-        raise argparse.ArgumentTypeError(f"invalid size {text!r}; use e.g. 8, 64K, 1MiB")
-    size = int(match[1]) * 1024 ** ("", "k", "m", "g").index(match[2].lower())
-    if size < 1 or size > 2**40:
-        raise argparse.ArgumentTypeError("size must be between 1 byte and 1 TiB")
-    return size
-
-
-def parse_sizes(text: str) -> list[int]:
-    return sorted(set(parse_size(item) for item in text.split(",")))
-
-
-def positive(text: str) -> int:
-    value = int(text)
-    if not 0 < value <= 2**31 - 1:
-        raise argparse.ArgumentTypeError("must be a positive 32-bit integer")
+        raise argparse.ArgumentTypeError("size must be e.g. 8, 64K or 1MiB")
+    value = int(match[1]) * 1024 ** ("", "k", "m", "g").index(match[2].lower())
+    if not 1 <= value <= 2**40:
+        raise argparse.ArgumentTypeError("logical message size must be between 1 byte and 1 TiB")
     return value
 
 
-def nonnegative(text: str) -> int:
-    if text == "0":
-        return 0
-    return positive(text)
+def positive(text):
+    value = int(text)
+    if not 1 <= value <= 2**31 - 1:
+        raise argparse.ArgumentTypeError("expected a positive 32-bit integer")
+    return value
 
 
-def parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--np", type=positive, default=2, help="number of MPI processes / DCUs")
+def warmup_count(text):
+    return 0 if text == "0" else positive(text)
+
+
+def positive_float(text):
+    value = float(text)
+    if not math.isfinite(value) or value <= 0:
+        raise argparse.ArgumentTypeError("expected a finite positive number")
+    return value
+
+
+def parser():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--np", type=positive, default=2)
     p.add_argument("--pattern", choices=("pair", "ring"), default="pair")
-    p.add_argument("--sizes", type=parse_sizes, default=parse_sizes(DEFAULT_SIZES))
-    p.add_argument("--modes", default=",".join(MODES), help="comma-separated modes")
-    p.add_argument("--iterations", type=positive, default=100, help="rounds per timed sample")
-    p.add_argument("--warmup", type=nonnegative, default=10)
-    p.add_argument("--repeats", type=positive, default=5)
-    p.add_argument("--window", type=positive, default=1, help="disjoint messages per completed round")
-    p.add_argument("--threads", type=positive, default=256, help="threads in the single device block")
+    p.add_argument("--sizes", type=lambda s: sorted(set(parse_size(x) for x in s.split(","))), default=DEFAULT_SIZES)
+    p.add_argument("--modes", default="device-put", help="comma-separated DUSHMEM modes")
+    p.add_argument("--iterations", type=positive, default=10)
+    p.add_argument("--warmup", type=warmup_count, default=2)
+    p.add_argument("--repeats", type=positive, default=3)
+    p.add_argument("--chunk-bytes", type=parse_size, default=parse_size("256MiB"),
+                   help="same transfer chunk limit for MPI and DUSHMEM; at most INT_MAX")
+    p.add_argument("--window", type=positive, default=1)
+    p.add_argument("--threads", type=positive, default=256)
+    p.add_argument("--peak-gbps", type=positive_float, help="reference one-way GB/s per sender, required for utilization plot")
+    p.add_argument("--calibrate-peak", action="store_true",
+                   help="measure one-way peer-copy bandwidth (hipMemcpyPeerAsync) and print a suggested --peak-gbps")
+    p.add_argument("--calibrate-devices", default="0,1", help="two distinct device ids for --calibrate-peak")
+    p.add_argument("--calibrate-bytes", type=parse_size, default=parse_size("1GiB"),
+                   help="bytes per timed copy for --calibrate-peak")
+    p.add_argument("--plot", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument("--plot-mode", choices=[m for m in MODES if not m.endswith("barrier")], default="device-put")
+    p.add_argument("--plot-only", type=Path, help="plot an existing results.json without MPI/HIP")
+    p.add_argument("--mpi-baseline", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument("--mpi-only", action="store_true")
     p.add_argument("--hipcc", default=os.environ.get("HIPCXX", "hipcc"))
     p.add_argument("--mpi-cxx", default=os.environ.get("MPICXX", "mpicxx"))
-    p.add_argument("--mpi-flags", default=None, help="explicit MPI compile/link flags (skips wrapper query)")
-    p.add_argument("--arch", default=None, help="optional --offload-arch value, e.g. gfx928")
-    p.add_argument("--dushmem-root", type=Path, help="prefix containing include/ and lib/ or lib64/")
-    p.add_argument("--binary", type=Path, default=ROOT / "build/dushmem/dushmem_bench")
-    p.add_argument("--launcher", default="mpirun", help="launcher executable, e.g. mpirun or mpiexec")
-    p.add_argument("--launcher-args", default="", help="extra launcher flags; use --launcher-args='...' ")
-    p.add_argument("--timeout", type=positive, default=600, help="whole MPI job timeout, seconds")
+    p.add_argument("--mpi-flags", help="explicit MPI compiler/linker flags for hipcc")
+    p.add_argument("--arch", help="optional offload architecture")
+    p.add_argument("--dushmem-root", type=Path)
+    p.add_argument("--dushmem-lib", type=Path, default=ROOT / "build/dushmem/dushmem.so")
+    p.add_argument("--mpi-lib", type=Path, default=ROOT / "build/dushmem/mpi.so")
+    p.add_argument("--launcher", default="mpirun")
+    p.add_argument("--launcher-args", default="")
+    p.add_argument("--python", default=sys.executable, help="Python executable available on every MPI node")
+    p.add_argument("--timeout", type=positive, default=1800)
     p.add_argument("--build-timeout", type=positive, default=300)
-    p.add_argument("--output", type=Path, help="new output directory (defaults to timestamp under test-results/)")
-    p.add_argument("--dry-run", action="store_true", help="print commands without building/running")
+    p.add_argument("--output", type=Path)
+    p.add_argument("--dry-run", action="store_true")
     p.add_argument("--build-only", action="store_true")
-    p.add_argument("--no-build", action="store_true", help="use an existing binary, including on compute-only nodes")
+    p.add_argument("--no-build", action="store_true")
+    p.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     return p
 
 
-def validate(args: argparse.Namespace) -> list[str]:
-    modes = list(dict.fromkeys(item.strip() for item in args.modes.split(",")))
-    if any(m not in MODES for m in modes):
-        raise ValueError(f"modes must be selected from {', '.join(MODES)}")
+def validate(args):
+    modes = list(dict.fromkeys(x.strip() for x in args.modes.split(",")))
+    if any(x not in MODES for x in modes):
+        raise ValueError("invalid DUSHMEM mode")
     if args.np < 2 or (args.pattern == "pair" and args.np != 2):
-        raise ValueError("pair requires --np 2; ring requires --np >= 2")
-    if args.threads > 1024:
-        raise ValueError("--threads must be <= 1024")
-    if args.build_only and args.no_build:
-        raise ValueError("--build-only and --no-build are mutually exclusive")
+        raise ValueError("pair requires --np 2; ring requires at least two ranks")
+    if args.window > 32768 or args.threads > 1024:
+        raise ValueError("window must be <= 32768 and threads <= 1024")
+    if args.mpi_only and not args.mpi_baseline:
+        raise ValueError("--mpi-only requires --mpi-baseline")
+    if args.plot_only and (not args.plot or args.worker):
+        raise ValueError("--plot-only conflicts with --no-plot or --worker")
+    if args.no_build and args.build_only:
+        raise ValueError("--no-build conflicts with --build-only")
     if 2 * max(args.sizes) * args.window >= 2**63:
-        raise ValueError("symmetric allocation size exceeds supported range")
+        raise ValueError("buffer size overflow")
+    if args.chunk_bytes > 2**31 - 1:
+        raise ValueError("--chunk-bytes must fit MPI's int count (at most 2147483647)")
+    if 2 * args.window * ((max(args.sizes) + args.chunk_bytes - 1) // args.chunk_bytes) > 2**31 - 1:
+        raise ValueError("too many outstanding MPI requests; increase chunk size or reduce window")
+    if args.plot and not args.plot_only and not args.mpi_only and args.mpi_baseline:
+        if args.plot_mode not in modes:
+            raise ValueError("--plot-mode must be included in --modes")
+        if args.peak_gbps is None and not (args.dry_run or args.build_only or args.worker):
+            raise ValueError("utilization plot requires --peak-gbps; use --no-plot to measure without a reference")
+    args.modes = ",".join(modes)
     return modes
 
 
-def find_install(explicit: Path | None) -> tuple[Path, Path]:
-    roots = [explicit] if explicit else [
-        Path(os.environ[name]) for name in ("DUSHMEM_HOME", "DUSHMEM_DIR", "DTK_ROOT", "ROCM_PATH")
-        if os.environ.get(name)
-    ] + [Path("/opt/dtk/dushmem"), Path("/opt/dtk"), Path("/opt/rocm")]
+def bind(lib, name, result, *arguments):
+    function = getattr(lib, name)
+    function.argtypes, function.restype = list(arguments), result
+    return function
+
+
+class MPI:
+    def __init__(self, path):
+        self.lib = C.CDLL(str(path), mode=C.RTLD_GLOBAL)
+        for name in ("init", "finalize", "rank", "size", "local_rank", "local_size", "barrier", "wait"):
+            bind(self.lib, "bm_" + name, C.c_int)
+        bind(self.lib, "bm_error", C.c_char_p)
+        bind(self.lib, "bm_version", C.c_char_p)
+        bind(self.lib, "bm_abort", C.c_int, C.c_int)
+        bind(self.lib, "bm_begin", C.c_int, C.c_int)
+        bind(self.lib, "bm_max", C.c_int, C.c_double, C.POINTER(C.c_double))
+        bind(self.lib, "bm_sum", C.c_int, C.c_int, C.POINTER(C.c_int))
+        for name in ("isend", "irecv"):
+            bind(self.lib, "bm_" + name, C.c_int, C.c_void_p, C.c_size_t, C.c_int, C.c_int)
+
+    def initialize(self):
+        self.call("init")
+        self.rank, self.size = self.lib.bm_rank(), self.lib.bm_size()
+        self.local_rank, self.local_size = self.lib.bm_local_rank(), self.lib.bm_local_size()
+        if min(self.rank, self.local_rank) < 0 or min(self.size, self.local_size) < 1:
+            raise RuntimeError("MPI rank metadata is invalid")
+
+    def call(self, name, *args):
+        if getattr(self.lib, "bm_" + name)(*args):
+            raise RuntimeError(self.lib.bm_error().decode(errors="replace"))
+
+    def maximum(self, value):
+        result = C.c_double()
+        self.call("max", value, C.byref(result))
+        return result.value
+
+
+class DUSHMEM:
+    def __init__(self, path, mpi, args):
+        self.lib = C.CDLL(str(path), mode=C.RTLD_GLOBAL)
+        bind(self.lib, "ds_error", C.c_char_p)
+        bind(self.lib, "ds_init", C.c_int, C.c_int, C.c_int, C.c_int, C.c_int)
+        bind(self.lib, "ds_alloc", C.c_int, C.c_size_t, C.POINTER(C.c_void_p))
+        bind(self.lib, "ds_free", C.c_int, C.c_void_p)
+        for name in ("copy_in", "copy_out"):
+            bind(self.lib, "ds_" + name, C.c_int, C.c_void_p, C.c_void_p, C.c_size_t)
+        bind(self.lib, "ds_zero", C.c_int, C.c_void_p, C.c_size_t)
+        for name in ("put", "get"):
+            bind(self.lib, "ds_" + name, C.c_int, C.c_void_p, C.c_void_p, C.c_size_t, C.c_int, C.c_int)
+        bind(self.lib, "ds_barrier", C.c_int, C.c_int)
+        for name in ("sync", "close", "device"):
+            bind(self.lib, "ds_" + name, C.c_int)
+        for name in ("name", "arch", "bus"):
+            bind(self.lib, "ds_" + name, C.c_char_p)
+        self.call("init", mpi.local_rank, mpi.local_size, args.threads,
+                  int(any(x.startswith("device-") for x in args.modes.split(","))))
+
+    def call(self, name, *args):
+        if getattr(self.lib, "ds_" + name)(*args):
+            raise RuntimeError(self.lib.ds_error().decode(errors="replace"))
+
+    def allocate(self, size):
+        ptr = C.c_void_p()
+        self.call("alloc", size, C.byref(ptr))
+        return ptr.value
+
+
+def chunks(size, limit):
+    for offset in range(0, size, limit):
+        yield offset, min(limit, size - offset)
+
+
+def payload(owner, epoch, size, offset=0):
+    # Independent position-labelled blocks permit bounded-memory generation of
+    # arbitrary slices while still detecting permutations of message chunks.
+    parts = []
+    end = offset + size
+    while offset < end:
+        index, inside = divmod(offset, CHECK_BLOCK)
+        length = min(end - offset, CHECK_BLOCK - inside)
+        block = hashlib.shake_256(f"{owner}:{epoch}:{index}".encode()).digest(inside + length)
+        parts.append(block[inside:])
+        offset += length
+    return b"".join(parts)
+
+
+def endpoints(mode, rank, size, pattern):
+    if pattern == "ring":
+        return True, True, (rank + 1) % size, (rank - 1) % size
+    sender = 1 if mode.endswith("get") else 0
+    return rank == sender, rank == 1 - sender, 1 - rank, 1 - rank
+
+
+def measure(args, mpi, dus, mode, size, host_src, host_dst, dev_src, dev_dst, case):
+    """All benchmark loops and timing live here, not in either shared library."""
+    is_mpi, barrier = mode.startswith("mpi-"), mode.endswith("barrier")
+    n = size * args.window
+    transfer_chunks = list(chunks(size, args.chunk_bytes))
+    send, receive, dest, owner = endpoints(mode, mpi.rank, mpi.size, args.pattern)
+    host_s, host_d = C.addressof(host_src), C.addressof(host_dst)
+    device_api = int(mode.startswith("device-"))
+    active = args.pattern == "ring" or mpi.rank == 0
+    peer = 1 if args.pattern == "pair" else ((mpi.rank - 1) % mpi.size if mode.endswith("get") else (mpi.rank + 1) % mpi.size)
+
+    def prepare(epoch):
+        if n:
+            for offset, length in chunks(n, CHECK_BLOCK):
+                data = payload(mpi.rank, epoch, length, offset)
+                C.memmove(host_s + offset, data, length)
+            C.memset(host_d, 0, n)
+            if not is_mpi:
+                dus.call("copy_in", dev_src, host_s, n)
+                dus.call("zero", dev_dst, n)
+                dus.call("sync")
+        mpi.call("barrier")
+
+    def one_round():
+        if is_mpi:
+            if not barrier:
+                mpi.call("begin", args.window * len(transfer_chunks) * 2)
+                for slot in range(args.window):
+                    for chunk_offset, length in transfer_chunks:
+                        offset = size * slot + chunk_offset
+                        # Same-tag messages from one sender preserve posting order;
+                        # chunking therefore does not exhaust MPI_TAG_UB.
+                        if receive:
+                            mpi.call("irecv", host_d + offset, length, owner, slot)
+                        if send:
+                            mpi.call("isend", host_s + offset, length, dest, slot)
+                mpi.call("wait")
+            mpi.call("barrier")
+        else:
+            if not barrier and active:
+                for slot in range(args.window):
+                    for chunk_offset, length in transfer_chunks:
+                        offset = size * slot + chunk_offset
+                        dus.call("get" if mode.endswith("get") else "put",
+                                 dev_dst + offset, dev_src + offset, length, peer, device_api)
+            dus.call("barrier", device_api)
+            dus.call("sync")  # completed round, matching MPI Waitall + Barrier
+
+    def check(epoch):
+        if n:
+            if not is_mpi:
+                dus.call("copy_out", host_d, dev_dst, n)
+            expected_owner = owner
+            receiver = receive
+            if not is_mpi and args.pattern == "pair":
+                receiver = mpi.rank == (0 if mode.endswith("get") else 1)
+                expected_owner = 1 if mode.endswith("get") else 0
+            bad = 0
+            for offset, length in chunks(n, CHECK_BLOCK):
+                expected = payload(expected_owner, epoch, length, offset) if receiver else bytes(length)
+                if C.string_at(host_d + offset, length) != expected:
+                    bad = 1
+                    break
+            total = C.c_int()
+            mpi.call("sum", bad, C.byref(total))
+            if total.value:
+                raise RuntimeError(f"{mode}/{size}: byte validation failed on {total.value} ranks")
+        mpi.call("barrier")
+
+    epoch = case * (args.repeats + 1)
+    prepare(epoch)
+    one_round()  # correctness preflight, including --warmup 0
+    for _ in range(args.warmup):
+        one_round()
+    check(epoch)
+    samples = []
+    for repeat in range(args.repeats):
+        epoch += 1
+        prepare(epoch)
+        start = time.perf_counter_ns()
+        for _ in range(args.iterations):
+            one_round()
+        elapsed_us = (time.perf_counter_ns() - start) / 1000 / args.iterations
+        samples.append(mpi.maximum(elapsed_us))
+        check(epoch)
+    elapsed = statistics.median(samples)
+    if not math.isfinite(elapsed) or elapsed <= 0:
+        raise RuntimeError("invalid timer result")
+    gbps = size * args.window / elapsed / 1000 if not barrier else 0.0
+    return dict(mode=mode, pattern=args.pattern, npes=mpi.size, bytes=size, window=args.window,
+                chunk_bytes=args.chunk_bytes, chunks_per_message=len(transfer_chunks),
+                iterations=args.iterations, repeats=args.repeats, round_us=elapsed,
+                amortized_message_us=None if barrier else elapsed / args.window,
+                per_sender_GBps=gbps, aggregate_GBps=gbps * (1 if args.pattern == "pair" else mpi.size),
+                utilization_pct=None if barrier or args.peak_gbps is None else 100 * gbps / args.peak_gbps,
+                samples_round_us=samples, correct=True)
+
+
+def worker(args, modes):
+    mpi = None
+    try:
+        mpi = MPI(args.mpi_lib)
+        mpi.initialize()
+        if mpi.size != args.np:
+            raise RuntimeError("launched MPI rank count differs from --np")
+        dus = None if args.mpi_only else DUSHMEM(args.dushmem_lib, mpi, args)
+        metadata = dict(rank=mpi.rank, local_rank=mpi.local_rank, host=socket.gethostname(),
+                        mpi_version=mpi.lib.bm_version().decode(errors="replace"))
+        if dus:
+            metadata.update(device=dus.lib.ds_device(), name=dus.lib.ds_name().decode(),
+                            arch=dus.lib.ds_arch().decode(), pci_bus=dus.lib.ds_bus().decode())
+        for rank in range(mpi.size):
+            if rank == mpi.rank:
+                print("BENCH_DEVICE " + json.dumps(metadata), flush=True)
+            mpi.call("barrier")
+        capacity = max(args.sizes) * args.window
+        host_src, host_dst = C.create_string_buffer(capacity), C.create_string_buffer(capacity)
+        dev_src = dus.allocate(capacity) if dus else None
+        dev_dst = dus.allocate(capacity) if dus else None
+        selected = ([] if args.mpi_only else modes) + (list(MPI_MODES) if args.mpi_baseline else [])
+        case = 0
+        for mode in selected:
+            for size in ([0] if mode.endswith("barrier") else args.sizes):
+                case += 1
+                row = measure(args, mpi, dus, mode, size, host_src, host_dst, dev_src, dev_dst, case)
+                if mpi.rank == 0:
+                    print("BENCH_RESULT " + json.dumps(row), flush=True)
+        if dus:
+            dus.call("free", dev_dst)
+            dus.call("free", dev_src)
+            dus.call("close")
+        mpi.call("finalize")
+        return 0
+    except BaseException as exc:
+        print(f"worker failed: {exc}", file=sys.stderr, flush=True)
+        if mpi:
+            mpi.lib.bm_abort(1)
+        return 1
+
+
+def find_install(explicit):
+    roots = [explicit] if explicit else [Path(os.environ[k]) for k in
+            ("DUSHMEM_HOME", "DUSHMEM_DIR", "DTK_ROOT", "ROCM_PATH") if os.environ.get(k)] + [Path("/opt/dtk/dushmem"), Path("/opt/dtk"), Path("/opt/rocm")]
     for root in roots:
-        root = root.expanduser().resolve()
-        for prefix in (root, root / "dushmem"):
+        for prefix in (root.expanduser().resolve(), root.expanduser().resolve() / "dushmem"):
             inc = prefix / "include"
-            if not (inc / "dushmem.h").is_file() or not (inc / "dushmemx.h").is_file():
-                continue
             for lib in (prefix / "lib", prefix / "lib64"):
-                host = list(lib.glob("libdushmem_host.so*"))
-                if host and (lib / "libdushmem_device.a").is_file():
+                if all((inc / x).is_file() for x in ("dushmem.h", "dushmemx.h")) and (lib / "libdushmem_host.so").is_file() and (lib / "libdushmem_device.a").is_file():
                     return inc, lib
-    raise FileNotFoundError(
-        "cannot locate dushmem.h, dushmemx.h, libdushmem_host.so and libdushmem_device.a; "
-        "source DTK env.sh, then supply --dushmem-root or DUSHMEM_HOME"
-    )
+    raise FileNotFoundError("DUSHMEM install not found; pass --dushmem-root")
 
 
-def mpi_flags(wrapper: str, explicit: str | None) -> list[str]:
+def mpi_flags(wrapper, explicit):
     if explicit is not None:
         return shlex.split(explicit)
-    executable = shutil.which(wrapper)
-    if not executable:
-        raise FileNotFoundError(f"MPI wrapper {wrapper!r} not found; use --mpi-cxx or --mpi-flags")
-    # Open MPI exposes separate flags; MPICH and derivatives expose `-show`.
-    def query(*flags):
-        return subprocess.run([executable, *flags], capture_output=True, text=True, timeout=20)
-    compile_result = query("--showme:compile")
-    link_result = query("--showme:link")
-    if compile_result.returncode == link_result.returncode == 0:
-        return shlex.split(compile_result.stdout) + shlex.split(link_result.stdout)
-    combined = query("-show")
-    if combined.returncode == 0:
-        tokens = shlex.split(combined.stdout)
-        if len(tokens) > 1:
-            return tokens[1:]  # remove wrapper's ordinary host compiler
-    raise RuntimeError(f"cannot query MPI flags from {wrapper}; set --mpi-flags explicitly")
+    def query(flag):
+        return subprocess.run([wrapper, flag], capture_output=True, text=True, timeout=20)
+    compile_flags, link_flags = query("--showme:compile"), query("--showme:link")
+    if compile_flags.returncode == link_flags.returncode == 0:
+        return shlex.split(compile_flags.stdout) + shlex.split(link_flags.stdout)
+    result = query("-show")
+    if result.returncode == 0 and len(shlex.split(result.stdout)) > 1:
+        return shlex.split(result.stdout)[1:]
+    raise RuntimeError("cannot query MPI wrapper; supply --mpi-flags")
 
 
-def build_command(args, include: Path, lib: Path, flags: list[str]) -> list[str]:
-    return [args.hipcc, "-O3", "-std=c++17", "-rdc=true",
-            *([f"--offload-arch={args.arch}"] if args.arch else []),
-            str(SOURCE), f"-I{include}", *flags, f"-L{lib}", f"-Wl,-rpath,{lib}",
-            "-ldushmem_host", "-ldushmem_device", "-o", str(args.binary)]
+def build_commands(args, include=None, lib=None, flags=()):
+    # The MPI wrapper already provides its own flags; no duplicate host compiler flags.
+    commands = [[args.mpi_cxx, "-O3", "-std=c++17", "-shared", "-fPIC", str(HERE / "mpi.cpp"), "-o", str(args.mpi_lib)]]
+    if not args.mpi_only:
+        commands.append([args.hipcc, "-O3", "-std=c++17", "-shared", "-fPIC", "-rdc=true",
+                         *([f"--offload-arch={args.arch}"] if args.arch else []),
+                         str(HERE / "dushmem.cpp"), f"-I{include}", *flags,
+                         f"-L{lib}", f"-Wl,-rpath,{lib}", "-ldushmem_host", "-ldushmem_device",
+                         "-o", str(args.dushmem_lib)])
+    return commands
 
 
-def run_command(args, modes: list[str]) -> list[str]:
-    return [args.launcher, *shlex.split(args.launcher_args), "-n", str(args.np), str(args.binary),
-            "--sizes", ",".join(map(str, args.sizes)), "--modes", ",".join(modes),
-            "--pattern", args.pattern, "--iterations", str(args.iterations),
-            "--warmup", str(args.warmup), "--repeats", str(args.repeats),
-            "--window", str(args.window), "--threads", str(args.threads)]
+def run_command(args, modes):
+    command = [args.launcher, *shlex.split(args.launcher_args), "-n", str(args.np),
+               args.python, str(Path(__file__).resolve()), "--worker", "--np", str(args.np),
+               "--mpi-lib", str(args.mpi_lib), "--dushmem-lib", str(args.dushmem_lib),
+               "--pattern", args.pattern, "--sizes", ",".join(map(str, args.sizes)), "--modes", ",".join(modes),
+               "--iterations", str(args.iterations), "--warmup", str(args.warmup), "--repeats", str(args.repeats),
+               "--window", str(args.window), "--threads", str(args.threads),
+               "--chunk-bytes", str(args.chunk_bytes), "--no-plot"]
+    if args.mpi_only:
+        command.append("--mpi-only")
+    if not args.mpi_baseline:
+        command.append("--no-mpi-baseline")
+    if args.peak_gbps is not None:
+        command += ["--peak-gbps", str(args.peak_gbps)]
+    return command
 
 
-def parse_output(text: str, args, modes: list[str]) -> tuple[list[dict], list[dict]]:
+def run_logged(command, path, timeout, env):
+    with path.open("w") as log:
+        proc = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, env=env, start_new_session=True)
+        try:
+            code = proc.wait(timeout=timeout)
+        except (subprocess.TimeoutExpired, KeyboardInterrupt):
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait()
+            raise RuntimeError(f"job timed out/interrupted; see {path}") from None
+    if code:
+        raise RuntimeError(f"command exited {code}; see {path}")
+
+
+def parse_results(text, args, modes):
     rows, devices = [], []
     for line in text.splitlines():
-        if line.startswith("DUSHMEM_RESULT "):
-            rows.append(json.loads(line[len("DUSHMEM_RESULT "):]))
-        elif line.startswith("DUSHMEM_DEVICE "):
-            devices.append(json.loads(line[len("DUSHMEM_DEVICE "):]))
-    expected = {(m, n) for m in modes for n in ([0] if m.endswith("barrier") else args.sizes)}
-    keys = [(row["mode"], row["bytes"]) for row in rows]
+        if line.startswith("BENCH_RESULT "):
+            rows.append(json.loads(line[len("BENCH_RESULT "):]))
+        elif line.startswith("BENCH_DEVICE "):
+            devices.append(json.loads(line[len("BENCH_DEVICE "):]))
+    selected = ([] if args.mpi_only else modes) + (list(MPI_MODES) if args.mpi_baseline else [])
+    expected = {(m, n) for m in selected for n in ([0] if m.endswith("barrier") else args.sizes)}
+    keys = [(r["mode"], r["bytes"]) for r in rows]
     if set(keys) != expected or len(keys) != len(expected):
-        raise RuntimeError("missing/duplicate result rows; inspect run.log (disable MPI stdout prefixes)")
+        raise RuntimeError("incomplete/duplicate benchmark rows; inspect run.log and disable MPI line prefixes")
     if sorted(d["rank"] for d in devices) != list(range(args.np)):
-        raise RuntimeError("incomplete device metadata; inspect run.log")
-    for row in rows:
-        if row.get("correct") is not True:
-            raise RuntimeError("a benchmark row did not pass correctness validation")
-        if (row.get("npes"), row.get("pattern"), row.get("window"),
-            row.get("iterations"), row.get("repeats")) != (
-                args.np, args.pattern, args.window, args.iterations, args.repeats):
-            raise RuntimeError("result configuration does not match requested benchmark")
-        for field in ("round_us", "wall_round_us"):
-            if not isinstance(row.get(field), (int, float)) or not math.isfinite(row[field]) or row[field] <= 0:
-                raise RuntimeError(f"invalid measurement: {field}")
-        for field in ("samples_round_us", "samples_wall_round_us"):
-            samples = row.get(field, [])
-            if len(samples) != args.repeats or any(
-                not isinstance(v, (int, float)) or not math.isfinite(v) or v <= 0 for v in samples
-            ):
-                raise RuntimeError(f"invalid measurement samples: {field}")
+        raise RuntimeError("missing rank metadata")
+    for r in rows:
+        if (r.get("npes"), r.get("pattern"), r.get("window"), r.get("iterations"), r.get("repeats")) != (args.np, args.pattern, args.window, args.iterations, args.repeats) or r.get("correct") is not True:
+            raise RuntimeError("result configuration/correctness mismatch")
+        expected_chunks = (r["bytes"] + args.chunk_bytes - 1) // args.chunk_bytes
+        if r.get("chunk_bytes") != args.chunk_bytes or r.get("chunks_per_message") != expected_chunks:
+            raise RuntimeError("result chunk configuration mismatch")
+        samples = r.get("samples_round_us", [])
+        if len(samples) != args.repeats or any(not isinstance(v, (int, float)) or not math.isfinite(v) or v <= 0 for v in samples):
+            raise RuntimeError("invalid timing samples")
+        if not isinstance(r.get("round_us"), (int, float)) or not math.isfinite(r["round_us"]) or r["round_us"] <= 0:
+            raise RuntimeError("invalid round time")
     return rows, devices
 
 
-def run_logged(command: list[str], log: Path, timeout: int, env: dict) -> None:
-    """Save output even on error; terminate the launcher process group on timeout."""
-    with log.open("w") as output:
-        process = subprocess.Popen(command, stdout=output, stderr=subprocess.STDOUT,
-                                   env=env, start_new_session=True)
-        try:
-            code = process.wait(timeout=timeout)
-        except (subprocess.TimeoutExpired, KeyboardInterrupt):
-            os.killpg(process.pid, signal.SIGTERM)
-            try:
-                process.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                os.killpg(process.pid, signal.SIGKILL)
-                process.wait()
-            raise RuntimeError(f"job interrupted/timed out; see {log}") from None
-    if code:
-        raise RuntimeError(f"command exited {code}; see {log}")
-
-
-def execute(args) -> int:
-    modes = validate(args)
-    args.binary = args.binary.expanduser().resolve()
-    run = run_command(args, modes)
-    allocation = 2 * max(args.sizes) * args.window
-    if args.dry_run:
-        prefix = args.dushmem_root or Path(os.environ.get("DUSHMEM_HOME", "/opt/dtk/dushmem"))
-        # Dry-run intentionally works without a DCU, DTK, MPI, or build directory.
-        if not args.no_build:
-            print("BUILD (illustrative MPI flags; actual run queries the MPI wrapper):")
-            print(shlex.join(build_command(args, prefix / "include", prefix / "lib",
-                                           shlex.split(args.mpi_flags or "-I<MPI_INCLUDE> -L<MPI_LIB> -lmpi"))))
-        print("RUN:", shlex.join(run))
-        print(f"Symmetric payload allocation per PE: {allocation} bytes, plus library headroom")
-        return 0
-    env = dict(os.environ)
-    # MPI init_attr is used explicitly; don't silently force transport or IBGDA.
-    env.setdefault("DUSHMEM_BOOTSTRAP", "MPI")
-    if "DUSHMEM_SYMMETRIC_SIZE" not in env:
-        env["DUSHMEM_SYMMETRIC_SIZE"] = str(max(2**30, allocation + 128 * 2**20))
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
-    out = (args.output or ROOT / "test-results" / f"dushmem-{stamp}").expanduser().resolve()
-    out.mkdir(parents=True, exist_ok=False)
-    build = None
-    if not args.no_build:
-        include, lib = find_install(args.dushmem_root)
-        if not shutil.which(args.hipcc):
-            raise FileNotFoundError(f"HIP compiler {args.hipcc!r} not found")
-        flags = mpi_flags(args.mpi_cxx, args.mpi_flags)
-        build = build_command(args, include, lib, flags)
-        env["LD_LIBRARY_PATH"] = str(lib) + (":" + env["LD_LIBRARY_PATH"] if env.get("LD_LIBRARY_PATH") else "")
-        args.binary.parent.mkdir(parents=True, exist_ok=True)
-        print("BUILD:", shlex.join(build), flush=True)
-        run_logged(build, out / "build.log", args.build_timeout, env)
-    if not args.binary.is_file():
-        raise FileNotFoundError(f"benchmark executable not found: {args.binary}")
-    if args.build_only:
-        print(f"Built {args.binary}; build log: {out / 'build.log'}")
-        return 0
-    if not shutil.which(args.launcher):
-        raise FileNotFoundError(f"MPI launcher {args.launcher!r} not found")
-    metadata = {
-        "schema_version": 1, "utc": stamp, "build_command": build, "run_command": run,
-        "source": str(SOURCE), "allocation_bytes_per_pe": allocation,
-        "environment": {k: v for k, v in env.items() if k.startswith(("DUSHMEM_", "HIP_", "ROCR_"))},
-        "measurement": "median of per-repeat maximum-PE times; completed window + global barrier; no barrier subtraction",
-    }
-    (out / "manifest.json").write_text(json.dumps(metadata, indent=2) + "\n")
-    print("RUN:", shlex.join(run), flush=True)
-    print(f"Log: {out / 'run.log'} (timeout {args.timeout}s)", flush=True)
-    t0 = time.monotonic()
-    run_logged(run, out / "run.log", args.timeout, env)
-    rows, devices = parse_output((out / "run.log").read_text(), args, modes)
-    (out / "results.json").write_text(json.dumps(
-        dict(metadata, elapsed_seconds=time.monotonic() - t0, devices=devices, results=rows), indent=2) + "\n")
-    columns = ["mode", "pattern", "npes", "bytes", "window", "iterations", "repeats",
-               "round_us", "wall_round_us", "amortized_message_us", "per_sender_GBps", "aggregate_GBps", "correct"]
-    with (out / "results.csv").open("w", newline="") as file:
-        writer = csv.DictWriter(file, fieldnames=columns, extrasaction="ignore")
-        writer.writeheader()
-        writer.writerows(rows)
-    print(f"{'mode':17} {'bytes':>10} {'round us':>12} {'wall us':>12} {'GB/s/sender':>12}")
+def compare_rows(rows):
+    reference = {(r["mode"], r["bytes"]): r for r in rows if r["mode"].startswith("mpi-")}
+    compared = []
     for row in rows:
-        print(f"{row['mode']:17} {row['bytes']:10d} {row['round_us']:12.3f} "
-              f"{row['wall_round_us']:12.3f} {row['per_sender_GBps']:12.3f}")
-    print(f"All byte checks passed. Results: {out}")
+        if row["mode"].startswith("mpi-"):
+            continue
+        base_mode = "mpi-barrier" if row["mode"].endswith("barrier") else ("mpi-host-get" if row["mode"].endswith("get") else "mpi-host-put")
+        base = reference.get((base_mode, row["bytes"]))
+        if base is None:
+            continue
+        compared.append(dict(mode=row["mode"], baseline=base_mode, bytes=row["bytes"], window=row["window"],
+                             dushmem_us=row["round_us"], mpi_us=base["round_us"],
+                             latency_ratio_dushmem_over_mpi=row["round_us"] / base["round_us"],
+                             dushmem_GBps=row["per_sender_GBps"], mpi_GBps=base["per_sender_GBps"],
+                             bandwidth_ratio_dushmem_over_mpi=None if base["per_sender_GBps"] == 0 else row["per_sender_GBps"] / base["per_sender_GBps"],
+                             dushmem_utilization_pct=row["utilization_pct"], mpi_utilization_pct=base["utilization_pct"]))
+    return compared
+
+
+def write_csv(path, rows):
+    if rows:
+        columns = [k for k in rows[0] if k != "samples_round_us"]
+        with path.open("w", newline="") as file:
+            writer = csv.DictWriter(file, fieldnames=columns, extrasaction="ignore")
+            writer.writeheader()
+            writer.writerows(rows)
+
+
+def plot_series(rows, mode):
+    baseline = "mpi-host-get" if mode.endswith("get") else "mpi-host-put"
+    indexed = {}
+    for row in rows:
+        if row.get("mode") not in (mode, baseline) or row.get("bytes", 0) <= 0:
+            continue
+        key = row["mode"], row["bytes"]
+        if key in indexed:
+            raise ValueError("duplicate plot data points")
+        value = row.get("per_sender_GBps")
+        if row.get("correct") is not True or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
+            raise ValueError("plot requires validated, finite positive throughput data")
+        indexed[key] = row
+    sizes = sorted(n for m, n in indexed if m == mode)
+    if not sizes or set(sizes) != {n for m, n in indexed if m == baseline}:
+        raise ValueError(f"plot requires matching {mode} and {baseline} payload sizes")
+    selected = [indexed[m, n] for n in sizes for m in (mode, baseline)]
+    contexts = {(r.get("pattern"), r.get("npes"), r.get("window"), r.get("chunk_bytes")) for r in selected}
+    if len(contexts) != 1:
+        raise ValueError("plot data have mismatched patterns, rank counts, windows or chunk limits")
+    return sizes, [indexed[mode, n]["per_sender_GBps"] for n in sizes], [indexed[baseline, n]["per_sender_GBps"] for n in sizes], selected[0]
+
+
+def plot_backend():
+    try:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+    except ImportError as exc:
+        raise RuntimeError("plotting needs matplotlib: python3 -m pip install matplotlib; or use --no-plot") from exc
+    return plt
+
+
+def size_label(size):
+    for unit, scale in (("GiB", 2**30), ("MiB", 2**20), ("KiB", 2**10)):
+        if size >= scale:
+            return f"{size / scale:g} {unit}"
+    return f"{size} B"
+
+
+def plot_results(rows, mode, peak_gbps, output):
+    if peak_gbps is None or not math.isfinite(peak_gbps) or peak_gbps <= 0:
+        raise ValueError("--peak-gbps (or a saved reference peak) is required for the utilization axis")
+    sizes, dus, mpi, context = plot_series(rows, mode)
+    plt = plot_backend()
+    with plt.rc_context({"font.size": 11, "axes.spines.top": False, "figure.facecolor": "white"}):
+        fig, left = plt.subplots(figsize=(10.5, 5.8))
+        try:
+            # Each curve has two equivalent units. A secondary-axis transform
+            # prevents inconsistent auto-scaling or drawing duplicate curves.
+            left.plot(sizes, [100 * v / peak_gbps for v in mpi], "s-", color="#e58b24", linewidth=2.2,
+                      markersize=6, label="MPI (host memory)")
+            left.plot(sizes, [100 * v / peak_gbps for v in dus], "o-", color="#2878b5", linewidth=2.2,
+                      markersize=6, label=f"DUSHMEM ({mode})")
+            left.set_xscale("log", base=2)
+            left.set_xticks(sizes)
+            left.set_xticklabels([size_label(n) for n in sizes])
+            left.minorticks_off()
+            left.set_xlabel("Transfer data size per message")
+            left.set_ylabel("Bandwidth utilization (%)")
+            left.set_ylim(0, max(105, max(dus + mpi) / peak_gbps * 115))
+            left.grid(axis="both", alpha=0.22)
+            right = left.secondary_yaxis("right", functions=(lambda u: u * peak_gbps / 100,
+                                                            lambda speed: speed * 100 / peak_gbps))
+            right.set_ylabel("Transfer speed (GB/s per sender)")
+            left.legend(loc="best", frameon=False)
+            left.set_title(f"MPI vs DUSHMEM | {context.get('pattern')} | {context.get('npes')} ranks")
+            fig.text(0.5, 0.025, f"Reference: {peak_gbps:g} GB/s/sender; window={context.get('window')}. "
+                     "Python wall-clock timing includes completion barrier.", ha="center", fontsize=9, color="#555555")
+            fig.tight_layout(rect=(0, 0.06, 1, 1))
+            output = Path(output)
+            output.mkdir(parents=True, exist_ok=True)
+            paths = [output / "comparison.png", output / "comparison.svg"]
+            for path in paths:
+                fig.savefig(path, dpi=180, bbox_inches="tight")
+        finally:
+            plt.close(fig)
+    return paths
+
+
+def calibrate_peak(args):
+    """Single-process hipMemcpyPeerAsync measurement of one-way link bandwidth."""
+    if args.worker or args.plot_only or args.build_only or args.dry_run or args.mpi_only:
+        raise RuntimeError("--calibrate-peak runs standalone; drop --worker/--plot-only/--build-only/--dry-run/--mpi-only")
+    lib_path = args.dushmem_lib.expanduser().resolve()
+    if not lib_path.is_file():
+        if args.no_build:
+            raise FileNotFoundError(f"shared library not found: {lib_path}")
+        if not shutil.which(args.hipcc):
+            raise FileNotFoundError("hipcc not found")
+        inc, lib = find_install(args.dushmem_root)
+        builds = [c for c in build_commands(args, inc, lib, mpi_flags(args.mpi_cxx, args.mpi_flags))
+                  if any(str(part).endswith("dushmem.cpp") for part in c)]
+        if not builds:
+            raise RuntimeError("dushmem build command missing")
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
+        out = (ROOT / "test-results" / f"dushmem-calib-{stamp}").expanduser().resolve()
+        out.mkdir(parents=True, exist_ok=False)
+        for index, build in enumerate(builds):
+            Path(build[-1]).parent.mkdir(parents=True, exist_ok=True)
+            print("BUILD:", shlex.join(build), flush=True)
+            run_logged(build, out / f"build-{index}.log", args.build_timeout, dict(os.environ))
+        print(f"Calibration build log: {out}")
+    devices = [int(x) for x in str(args.calibrate_devices).split(",")]
+    if len(devices) != 2 or devices[0] == devices[1]:
+        raise ValueError("--calibrate-devices needs two distinct device ids, e.g. 0,1")
+    count = bind(C.CDLL(str(lib_path)), "ds_count_devices", C.c_int)()
+    if count < 2:
+        raise RuntimeError(f"calibration needs at least 2 devices, found {count}")
+    if not all(0 <= d < count for d in devices):
+        raise ValueError(f"device ids must be within 0..{count - 1}")
+    lib = C.CDLL(str(lib_path))
+    peer_access = bind(lib, "ds_peer_access", C.c_int, C.c_int, C.c_int)
+    enable = bind(lib, "ds_peer_enable", C.c_int, C.c_int, C.c_int)
+    malloc = bind(lib, "ds_device_malloc", C.c_void_p, C.c_int, C.c_size_t)
+    free = bind(lib, "ds_device_free", None, C.c_int, C.c_void_p)
+    copy = bind(lib, "ds_copy_peer", C.c_int, C.c_int, C.c_void_p, C.c_int, C.c_void_p, C.c_size_t)
+    for src, dst in ((devices[0], devices[1]), (devices[1], devices[0])):
+        enable(src, dst)
+    buffers = {d: malloc(d, args.calibrate_bytes) for d in devices}
+    if not all(buffers.values()):
+        for d, ptr in buffers.items():
+            if ptr:
+                free(d, ptr)
+        raise MemoryError(f"device allocation of {args.calibrate_bytes} bytes failed")
+
+    def direction(src, dst):
+        for _ in range(args.warmup):
+            if copy(dst, buffers[dst], src, buffers[src], args.calibrate_bytes):
+                raise RuntimeError("peer copy failed")
+        samples = []
+        for _ in range(args.iterations):
+            start = time.perf_counter_ns()
+            if copy(dst, buffers[dst], src, buffers[src], args.calibrate_bytes):
+                raise RuntimeError("peer copy failed")
+            samples.append(args.calibrate_bytes / (time.perf_counter_ns() - start))  # bytes/ns == GB/s
+        return samples
+
+    results = {(src, dst): direction(src, dst)
+               for src, dst in ((devices[0], devices[1]), (devices[1], devices[0]))}
+    for d, ptr in buffers.items():
+        free(d, ptr)
+    direct = peer_access(devices[0], devices[1]) == 1 and peer_access(devices[1], devices[0]) == 1
+    print(f"CALIBRATION hipMemcpyPeerAsync {args.calibrate_bytes} bytes per copy, "
+          f"warmup {args.warmup} + {args.iterations} timed copies, per-copy GB/s")
+    for (src, dst), samples in results.items():
+        print(f"  device {src} -> device {dst}: median {statistics.median(samples):.1f} GB/s "
+              f"(min {min(samples):.1f}, max {max(samples):.1f})")
+    if direct:
+        print("Link form: direct peer access.")
+    elif 0 in (peer_access(devices[0], devices[1]), peer_access(devices[1], devices[0])):
+        print("Link form: no direct peer access; copies stage through host memory.")
+    else:
+        print("Link form: unknown (peer access query failed).")
+    suggestion = max(statistics.median(s) for s in results.values())
+    print(f"Suggested --peak-gbps {suggestion:.1f}")
+    print(f"Then run: python3 {Path(__file__).name} --np <N> --pattern ring "
+          f"--modes device-put,device-get --peak-gbps {suggestion:.1f}")
     return 0
 
 
-def main(argv=None) -> int:
-    p = parser()
-    args = p.parse_args(argv)
+def execute(args, modes):
+    if args.plot_only:
+        saved = args.plot_only.expanduser().resolve()
+        document = json.loads(saved.read_text())
+        peak = args.peak_gbps if args.peak_gbps is not None else document.get("peak_GBps_per_sender")
+        paths = plot_results(document["results"], args.plot_mode, peak, args.output or saved.parent)
+        print("Plots:", ", ".join(map(str, paths)))
+        return 0
+    args.mpi_lib = args.mpi_lib.expanduser().resolve()
+    args.dushmem_lib = args.dushmem_lib.expanduser().resolve()
+    if args.worker:
+        return worker(args, modes)
+    command = run_command(args, modes)
+    if args.dry_run:
+        prefix = args.dushmem_root or Path("/opt/dtk/dushmem")
+        for build in build_commands(args, prefix / "include", prefix / "lib", shlex.split(args.mpi_flags or "-I<MPI_INCLUDE> -L<MPI_LIB> -lmpi")) if not args.no_build else []:
+            print("BUILD (illustrative MPI flags):", shlex.join(build))
+        if not args.build_only:
+            print("RUN:", shlex.join(command))
+        capacity = 2 * max(args.sizes) * args.window
+        print(f"Per PE: {capacity / 2**30:g} GiB host buffers; "
+              f"{0 if args.mpi_only else capacity / 2**30:g} GiB symmetric buffers (+ library headroom).")
+        if args.plot and not args.mpi_only and args.mpi_baseline:
+            print("PLOT: comparison.png / comparison.svg; x=payload, left=utilization %, right=GB/s; "
+                  "MPI and DUSHMEM, one curve each. Requires --peak-gbps.")
+            print("PEAK: run --calibrate-peak first to measure the per-link reference bandwidth.")
+        return 0
+    want_plot = args.plot and not args.mpi_only and args.mpi_baseline
+    if want_plot and not args.build_only:
+        plot_backend()  # Fail before expensive measurement if matplotlib is absent.
+    env = dict(os.environ)
+    env.setdefault("DUSHMEM_BOOTSTRAP", "MPI")
+    env.setdefault("DUSHMEM_SYMMETRIC_SIZE", str(max(2**30, 2 * max(args.sizes) * args.window + 128 * 2**20)))
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
+    out = (args.output or ROOT / "test-results" / f"dushmem-{stamp}").expanduser().resolve()
+    out.mkdir(parents=True, exist_ok=False)
+    commands = []
+    if not args.no_build:
+        if not shutil.which(args.mpi_cxx):
+            raise FileNotFoundError("MPI C++ compiler not found")
+        inc = lib = None
+        flags = []
+        if not args.mpi_only:
+            if not shutil.which(args.hipcc):
+                raise FileNotFoundError("hipcc not found")
+            inc, lib = find_install(args.dushmem_root)
+            flags = mpi_flags(args.mpi_cxx, args.mpi_flags)
+            env["LD_LIBRARY_PATH"] = str(lib) + (":" + env["LD_LIBRARY_PATH"] if env.get("LD_LIBRARY_PATH") else "")
+        commands = build_commands(args, inc, lib, flags)
+        for index, build in enumerate(commands):
+            Path(build[-1]).parent.mkdir(parents=True, exist_ok=True)
+            print("BUILD:", shlex.join(build), flush=True)
+            run_logged(build, out / f"build-{index}.log", args.build_timeout, env)
+    for path in ([args.mpi_lib] if args.mpi_only else [args.mpi_lib, args.dushmem_lib]):
+        if not path.is_file():
+            raise FileNotFoundError(f"shared library not found: {path}")
+    if args.build_only:
+        print(f"Built shared libraries; logs: {out}")
+        return 0
+    if not shutil.which(args.launcher):
+        raise FileNotFoundError("MPI launcher not found")
+    metadata = dict(schema_version=2, utc=stamp, build_commands=commands, run_command=command,
+                    measurement="Python perf_counter_ns; per-repeat maximum rank then median; completed window + global barrier; includes Python/ctypes and launch overhead",
+                    baseline_memory="host", peak_GBps_per_sender=args.peak_gbps,
+                    sizes_bytes=args.sizes, chunk_bytes=args.chunk_bytes, window=args.window,
+                    plot_mode=args.plot_mode if want_plot else None,
+                    environment={k: v for k, v in env.items() if k.startswith(("DUSHMEM_", "HIP_", "ROCR_"))})
+    (out / "manifest.json").write_text(json.dumps(metadata, indent=2) + "\n")
+    print("RUN:", shlex.join(command), flush=True)
+    run_logged(command, out / "run.log", args.timeout, env)
+    rows, devices = parse_results((out / "run.log").read_text(), args, modes)
+    comparison = compare_rows(rows)
+    (out / "results.json").write_text(json.dumps(dict(metadata, devices=devices, results=rows, comparison=comparison), indent=2) + "\n")
+    write_csv(out / "results.csv", rows)
+    write_csv(out / "comparison.csv", comparison)
+    print(f"{'mode':18} {'bytes':>10} {'round us':>12} {'GB/s/sender':>12} {'util %':>10}")
+    for r in rows:
+        util = "n/a" if r["utilization_pct"] is None else f"{r['utilization_pct']:.2f}"
+        print(f"{r['mode']:18} {r['bytes']:10d} {r['round_us']:12.3f} {r['per_sender_GBps']:12.3f} {util:>10}")
+    if comparison:
+        print("\nDUSHMEM / MPI ratios (same direction, payload and completed-round wall-clock timing):")
+        for r in comparison:
+            bandwidth = "n/a" if r["bandwidth_ratio_dushmem_over_mpi"] is None else f"{r['bandwidth_ratio_dushmem_over_mpi']:.3f}"
+            print(f"{r['mode']:18} {r['bytes']:10d} bytes  latency={r['latency_ratio_dushmem_over_mpi']:.3f}  bandwidth={bandwidth}")
+    if want_plot:
+        paths = plot_results(rows, args.plot_mode, args.peak_gbps, out)
+        print("Plots:", ", ".join(map(str, paths)))
+    print(f"Results: {out}")
+    return 0
+
+
+def main(argv=None):
+    args = parser().parse_args(argv)
     try:
-        return execute(args)
-    except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
-        print(f"dushmem benchmark failed: {exc}", file=sys.stderr)
+        if args.calibrate_peak:
+            return calibrate_peak(args)
+        return execute(args, validate(args))
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+        print(f"benchmark failed: {exc}", file=sys.stderr)
         return 1
 
 
