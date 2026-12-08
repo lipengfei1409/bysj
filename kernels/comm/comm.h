@@ -11,7 +11,7 @@
 //   put：dest 在目标 PE 上，source 在本地；
 //   get：dest 在本地，source 在目标 PE 上。
 // 远端地址必须来自 dushmem_malloc 的对称堆（或 dushmemx_buffer_register 注册的缓冲区），
-// 否则远端访问非法（对应 RMA 一侧返回 protection error 的调试条目）。
+// 否则对端访问失败，RMA 侧报 protection error。
 //
 // 完成语义（「内存序保证」页）：
 //   put 返回只代表本地 source 已可覆写，对端可见性要 dushmem_quiet() 或 barrier 兜底；
@@ -35,7 +35,7 @@
 #endif
 #endif
 
-// 设备端专用函数：非 hipcc 下为空，让本头在纯主机编译器里也能被解析（桩测试）。
+// 设备端专用函数：非 hipcc 下为空，头文件在纯主机编译器下也能解析。
 #ifndef HIP_DEVICE
 #if defined(__HIPCC__)
 #define HIP_DEVICE __device__
