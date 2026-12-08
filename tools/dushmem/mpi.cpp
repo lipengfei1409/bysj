@@ -6,6 +6,7 @@
 
 #include <climits>
 #include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <exception>
 #include <string>
@@ -287,6 +288,17 @@ int bm_bcast(void *buffer, std::size_t bytes, int root) noexcept {
                                    MPI_COMM_WORLD);
         return code == MPI_SUCCESS ? 0 : mpi_fail("MPI_Bcast(WORLD)", code);
     });
+}
+
+// MPI_COMM_WORLD 的 C 句柄值，供宿主代码（例如 deepmd border_op 的
+// communicator 张量）把原生 MPI 调用接回同一个通信域。仅要求 MPI 已初始化。
+long long bm_comm_world() noexcept {
+    int initialized = 0;
+    if (MPI_Initialized(&initialized) != MPI_SUCCESS || !initialized) {
+        return 0;
+    }
+    return static_cast<long long>(
+        reinterpret_cast<std::intptr_t>(MPI_COMM_WORLD));
 }
 
 int bm_abort(int code) noexcept {
