@@ -1,7 +1,8 @@
 // Python binding carrier for the kernels/comm interface: this TU compiles into
 // the shared library that kernels/comm/comm.py loads (dushmem_bench.py builds
 // it with the fixed DCU flag set). Every transfer goes through kernels/comm/api.h
-// -- comm::send_block / comm::recv_block from a kernel, comm::send_on_stream /
+// -- comm::send_block / comm::recv_block from a multi-block grid kernel whose
+// block count follows the message size, comm::send_on_stream /
 // comm::recv_on_stream from the host -- so the benchmark exercises the operator
 // interface instead of the C API directly. Barrier launches keep the C calls:
 // collectives are outside comm.h's put/get scope (include/dushmem owns them).
@@ -51,29 +52,29 @@ void mpi_check(int code) {
 void require_init() {
     if (!initialized) throw std::runtime_error("DUSHMEM is not initialized");
 }
-// One communication operation per launch; Python controls the message window.
-__global__ void put_kernel(void* dst, const void* src, size_t bytes, int peer) {
-    comm::send_block(dst, src, bytes, peer);
-}
-__global__ void get_kernel(void* dst, const void* src, size_t bytes, int peer) {
-    comm::recv_block(dst, src, bytes, peer);
-}
-// Grid-parallel transfers (--blocks > 1): one launch puts `blocks` blocks on
-// the device together and each moves one slice, testing whether concurrent
-// putmem_block/getmem_block calls overlap (multiple CUs copying at once).
-__global__ void put_blocks_kernel(void* dst, const void* src, size_t bytes, int peer, size_t slice) {
+// Grid-parallel transfers: one launch puts `blocks` blocks on the device
+// together and each block moves one slice, so concurrent putmem_block calls
+// overlap across CUs. A plain single-block launch is just blocks == 1; the
+// count itself is picked from the message size in grid_blocks() below.
+__global__ void put_kernel(void* dst, const void* src, size_t bytes, int peer, size_t slice) {
     size_t offset = static_cast<size_t>(blockIdx.x) * slice;
     if (offset >= bytes) return;
     size_t length = bytes - offset < slice ? bytes - offset : slice;
     comm::send_block(static_cast<char*>(dst) + offset, static_cast<const char*>(src) + offset,
                      length, peer);
 }
-__global__ void get_blocks_kernel(void* dst, const void* src, size_t bytes, int peer, size_t slice) {
+__global__ void get_kernel(void* dst, const void* src, size_t bytes, int peer, size_t slice) {
     size_t offset = static_cast<size_t>(blockIdx.x) * slice;
     if (offset >= bytes) return;
     size_t length = bytes - offset < slice ? bytes - offset : slice;
     comm::recv_block(static_cast<char*>(dst) + offset, static_cast<const char*>(src) + offset,
                      length, peer);
+}
+// Block count for one message: one block per 4 MiB slice, bounded to [1, 4096],
+// so small messages stay a single block while large ones spread across CUs.
+size_t grid_blocks(size_t bytes) {
+    const size_t blocks = (bytes + (4u << 20) - 1) >> 22;
+    return blocks < 1 ? 1 : (blocks > 4096 ? 4096 : blocks);
 }
 __global__ void barrier_kernel() { dushmemx_barrier_all_block(); }
 }
@@ -161,39 +162,29 @@ int ds_copy_out(void* host, const void* src, size_t bytes) {
 int ds_zero(void* dst, size_t bytes) {
     return checked([&] { require_init(); hip_check(hipMemsetAsync(dst, 0, bytes, stream)); });
 }
-int ds_put(void* dst, const void* src, size_t bytes, int peer, int device_api) {
+int ds_put(void* dst, const void* src, size_t bytes, int peer) {
     return checked([&] {
         require_init();
-        if (device_api) put_kernel<<<1, block_threads, 0, stream>>>(dst, src, bytes, peer);
-        else comm::send_on_stream(dst, src, bytes, peer, stream);
+        const size_t blocks = grid_blocks(bytes);
+        const size_t slice = (bytes + blocks - 1) / blocks;
+        put_kernel<<<blocks, block_threads, 0, stream>>>(dst, src, bytes, peer, slice);
         hip_check(hipGetLastError());
     });
 }
-int ds_get(void* dst, const void* src, size_t bytes, int peer, int device_api) {
+int ds_get(void* dst, const void* src, size_t bytes, int peer) {
     return checked([&] {
         require_init();
-        if (device_api) get_kernel<<<1, block_threads, 0, stream>>>(dst, src, bytes, peer);
-        else comm::recv_on_stream(dst, src, bytes, peer, stream);
+        const size_t blocks = grid_blocks(bytes);
+        const size_t slice = (bytes + blocks - 1) / blocks;
+        get_kernel<<<blocks, block_threads, 0, stream>>>(dst, src, bytes, peer, slice);
         hip_check(hipGetLastError());
     });
 }
-int ds_put_blocks(void* dst, const void* src, size_t bytes, int peer, int blocks) {
-    return checked([&] {
-        require_init();
-        if (blocks < 1) throw std::runtime_error("ds_put_blocks requires a positive block count");
-        const size_t slice = (bytes + static_cast<size_t>(blocks) - 1) / blocks;
-        put_blocks_kernel<<<blocks, block_threads, 0, stream>>>(dst, src, bytes, peer, slice);
-        hip_check(hipGetLastError());
-    });
+int ds_put_stream(void* dst, const void* src, size_t bytes, int peer) {
+    return checked([&] { require_init(); comm::send_on_stream(dst, src, bytes, peer, stream); });
 }
-int ds_get_blocks(void* dst, const void* src, size_t bytes, int peer, int blocks) {
-    return checked([&] {
-        require_init();
-        if (blocks < 1) throw std::runtime_error("ds_get_blocks requires a positive block count");
-        const size_t slice = (bytes + static_cast<size_t>(blocks) - 1) / blocks;
-        get_blocks_kernel<<<blocks, block_threads, 0, stream>>>(dst, src, bytes, peer, slice);
-        hip_check(hipGetLastError());
-    });
+int ds_get_stream(void* dst, const void* src, size_t bytes, int peer) {
+    return checked([&] { require_init(); comm::recv_on_stream(dst, src, bytes, peer, stream); });
 }
 int ds_barrier(int device_api) {
     return checked([&] {

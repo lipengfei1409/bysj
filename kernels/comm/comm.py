@@ -1,12 +1,17 @@
-"""Python binding for the kernels/comm communication interface: plain module
-functions over the shared library that dushmem_bench.py compiles from
-kernels/comm/binding.cpp.
+"""Python binding for the kernels/comm communication interface.
 
-load(path) dlopens the library and binds its exports; init(...) starts the
-DUSHMEM session once MPI exists; close() tears it down. Transfers go through
-kernels/comm/api.h (comm::send_block/recv_block, comm::send_on_stream/
-recv_on_stream), so Python code exercises the operator interface. C-side
-failures raise CommError carrying the ds_error() text.
+The transfer surface mirrors kernels/comm/api.h and stays small:
+
+    send(dst, src, size, peer)          # device kernel, multi-block grid
+    recv(dst, src, size, peer)          # device kernel, multi-block grid
+    send_stream(dst, src, size, peer)   # host-initiated put on the stream
+    recv_stream(dst, src, size, peer)    # host-initiated get on the stream
+
+The grid block count is decided inside binding.cpp from the message size
+(one block per 4 MiB, capped at 4096); callers never see it. The remaining
+functions are the minimum lifecycle the driver needs: load(), init(), close(),
+alloc()/free(), staging copies, barrier(), sync() and the --calibrate-peak
+primitives. C-side failures raise CommError carrying ds_error() text.
 """
 from __future__ import annotations
 
@@ -49,8 +54,8 @@ def load(path):
     for name in ("copy_in", "copy_out"):
         _bind("ds_" + name, C.c_int, C.c_void_p, C.c_void_p, C.c_size_t)
     _bind("ds_zero", C.c_int, C.c_void_p, C.c_size_t)
-    for name in ("put", "get", "put_blocks", "get_blocks"):
-        _bind("ds_" + name, C.c_int, C.c_void_p, C.c_void_p, C.c_size_t, C.c_int, C.c_int)
+    for name in ("put", "get", "put_stream", "get_stream"):
+        _bind("ds_" + name, C.c_int, C.c_void_p, C.c_void_p, C.c_size_t, C.c_int)
     _bind("ds_barrier", C.c_int, C.c_int)
     # Link-calibration primitives (--calibrate-peak): plain HIP calls that
     # need no DUSHMEM session, usable from a single non-MPI process.
@@ -75,34 +80,44 @@ def close():
         _raise("ds_close")
 
 
-# -- metadata (valid after init) ----------------------------------------------
-def error():
-    """Last C-side error text; empty when the last call succeeded."""
-    text = _lib.ds_error()
-    return text.decode() if text else ""
+# -- transfers: the send/recv surface ------------------------------------------
+def send(dst, src, size, peer):
+    """Push bytes to the peer from a multi-block kernel grid."""
+    if _lib.ds_put(C.c_void_p(dst), C.c_void_p(src), size, int(peer)):
+        _raise("ds_put")
 
 
-def device():
-    """The local DCU index this process bound."""
-    return _lib.ds_device()
+def recv(dst, src, size, peer):
+    """Pull bytes from the peer into a multi-block kernel grid."""
+    if _lib.ds_get(C.c_void_p(dst), C.c_void_p(src), size, int(peer)):
+        _raise("ds_get")
 
 
-def name():
-    """The DCU product name."""
-    return _lib.ds_name().decode()
+def send_stream(dst, src, size, peer):
+    """Push bytes to the peer with the host-initiated on-stream API."""
+    if _lib.ds_put_stream(C.c_void_p(dst), C.c_void_p(src), size, int(peer)):
+        _raise("ds_put_stream")
 
 
-def arch():
-    """The DCU architecture string."""
-    return _lib.ds_arch().decode()
+def recv_stream(dst, src, size, peer):
+    """Pull bytes from the peer with the host-initiated on-stream API."""
+    if _lib.ds_get_stream(C.c_void_p(dst), C.c_void_p(src), size, int(peer)):
+        _raise("ds_get_stream")
 
 
-def bus():
-    """The DCU PCI bus address."""
-    return _lib.ds_bus().decode()
+def barrier(device_api):
+    """All-PE barrier: cooperative kernel or on-stream host call."""
+    if _lib.ds_barrier(int(device_api)):
+        _raise("ds_barrier")
 
 
-# -- symmetric memory ---------------------------------------------------------
+def sync():
+    """Synchronize this PE's stream (completed round)."""
+    if _lib.ds_sync():
+        _raise("ds_sync")
+
+
+# -- symmetric memory and staging ----------------------------------------------
 def alloc(size):
     """Allocate symmetric memory; returns the device pointer as int."""
     ptr = C.c_void_p()
@@ -135,41 +150,31 @@ def zero(dst, size):
         _raise("ds_zero")
 
 
-# -- transfers ------------------------------------------------------------------
-def put(dst, src, size, peer, device_api):
-    """One put: kernel-side send_block when device_api, else on-stream."""
-    if _lib.ds_put(C.c_void_p(dst), C.c_void_p(src), size, int(peer), int(device_api)):
-        _raise("ds_put")
+# -- metadata (valid after init) --------------------------------------------------
+def error():
+    """Last C-side error text; empty when the last call succeeded."""
+    text = _lib.ds_error()
+    return text.decode() if text else ""
 
 
-def get(dst, src, size, peer, device_api):
-    """One get: kernel-side recv_block when device_api, else on-stream."""
-    if _lib.ds_get(C.c_void_p(dst), C.c_void_p(src), size, int(peer), int(device_api)):
-        _raise("ds_get")
+def device():
+    """The local DCU index this process bound."""
+    return _lib.ds_device()
 
 
-def put_blocks(dst, src, size, peer, blocks):
-    """One grid launch: every block sends one slice to the peer."""
-    if _lib.ds_put_blocks(C.c_void_p(dst), C.c_void_p(src), size, int(peer), int(blocks)):
-        _raise("ds_put_blocks")
+def name():
+    """The DCU product name."""
+    return _lib.ds_name().decode()
 
 
-def get_blocks(dst, src, size, peer, blocks):
-    """One grid launch: every block pulls one slice from the peer."""
-    if _lib.ds_get_blocks(C.c_void_p(dst), C.c_void_p(src), size, int(peer), int(blocks)):
-        _raise("ds_get_blocks")
+def arch():
+    """The DCU architecture string."""
+    return _lib.ds_arch().decode()
 
 
-def barrier(device_api):
-    """All-PE barrier: cooperative kernel or on-stream host call."""
-    if _lib.ds_barrier(int(device_api)):
-        _raise("ds_barrier")
-
-
-def sync():
-    """Synchronize this PE's stream (completed round)."""
-    if _lib.ds_sync():
-        _raise("ds_sync")
+def bus():
+    """The DCU PCI bus address."""
+    return _lib.ds_bus().decode()
 
 
 # -- link calibration (--calibrate-peak) ---------------------------------------

@@ -19,8 +19,8 @@ pair 下推/拉方向与 DUSHMEM 相同，ring 下每个 rank 在同一 group �
 向下一 rank 发送并从上一 rank 接收；unique id 由 rank 0 生成后经 MPI 广播。
 默认数据量为 128MiB、256MiB、512MiB、1GiB（默认上限 1GiB，更大可用 --sizes 手动指定）。
 --chunk-bytes 默认 256MiB，两种通信均按此分块，速率按完整数据量计算。
---blocks 默认 80（DCU 单卡 CU 数，一次 grid 启动全部并发）；设为 1 即回到单块逐 chunk 传输，
-大于 1 时每个 block 搬一个等分切片，测试 dushmemx_putmem_block 多块并发能否重叠。
+device 传输默认多 block grid：block 数由 binding.cpp 按每次传输的数据量决定
+（每 4MiB 一个 block，上限 4096），脚本与 Python 接口都不再暴露该参数。
 默认最大数据量 1GiB、window=1 时，每 PE 需要 2GiB 主机缓冲和 2GiB 设备对称缓冲。
 临时数据生成和校验按 1MiB 分块，均在计时外。
 跑完在输出目录写 results.json/results.csv/comparison.csv；出图用独立脚本：
@@ -115,8 +115,6 @@ def parser():
                    help="same transfer chunk limit for MPI and DUSHMEM; at most INT_MAX")
     p.add_argument("--window", type=positive, default=1)
     p.add_argument("--threads", type=positive, default=256)
-    p.add_argument("--blocks", type=positive, default=80,
-                   help="device-side grid blocks per message; each block moves one slice in parallel")
     p.add_argument("--peak-gbps", type=positive_float,
                    help="reference one-way GB/s per sender; each row's utilization_pct and the manifest use it")
     p.add_argument("--calibrate-peak", action="store_true",
@@ -161,8 +159,6 @@ def validate(args):
         raise ValueError("pair requires --np 2; ring requires at least two ranks")
     if args.window > 32768 or args.threads > 1024:
         raise ValueError("window must be <= 32768 and threads <= 1024")
-    if args.blocks > 2**31 - 1:
-        raise ValueError("blocks must fit the grid dimension (at most 2147483647)")
     if args.mpi_only and not args.mpi_baseline:
         raise ValueError("--mpi-only requires --mpi-baseline")
     if args.no_build and args.build_only:
@@ -313,19 +309,15 @@ def measure(args, mpi, rcc, mode, size, host_src, host_dst, dev_src, dev_dst, ca
             mpi.call("barrier")
         else:
             if not barrier and active:
-                if args.blocks > 1 and device_api:
-                    # One grid launch: every block moves one slice of the whole
-                    # message, so concurrent putmem_block calls can overlap.
-                    for slot in range(args.window):
-                        offset = size * slot
-                        (comm.get_blocks if mode.endswith("get") else comm.put_blocks)(
-                            dev_dst + offset, dev_src + offset, size, peer, args.blocks)
-                else:
-                    for slot in range(args.window):
-                        for chunk_offset, length in transfer_chunks:
-                            offset = size * slot + chunk_offset
-                            (comm.get if mode.endswith("get") else comm.put)(
-                                dev_dst + offset, dev_src + offset, length, peer, device_api)
+                # send/recv pick the path: device-* goes through the kernel
+                # grid, stream-* through the host-initiated on-stream API.
+                send_fn = comm.send if device_api else comm.send_stream
+                recv_fn = comm.recv if device_api else comm.recv_stream
+                for slot in range(args.window):
+                    for chunk_offset, length in transfer_chunks:
+                        offset = size * slot + chunk_offset
+                        (recv_fn if mode.endswith("get") else send_fn)(
+                            dev_dst + offset, dev_src + offset, length, peer)
             comm.barrier(device_api)
             comm.sync()  # completed round, matching MPI Waitall + Barrier
 
@@ -370,14 +362,11 @@ def measure(args, mpi, rcc, mode, size, host_src, host_dst, dev_src, dev_dst, ca
     if not math.isfinite(elapsed) or elapsed <= 0:
         raise RuntimeError("invalid timer result")
     gbps = size * args.window / elapsed / 1000 if not barrier else 0.0
-    # Rows record the slicing actually used: the multi-block path covers the
-    # message with args.blocks slices; every other mode follows --chunk-bytes.
-    if args.blocks > 1 and device_api and not barrier:
-        chunk_record, chunks_record = (size + args.blocks - 1) // args.blocks, args.blocks
-    else:
-        chunk_record, chunks_record = args.chunk_bytes, len(transfer_chunks)
+    # Rows record the message slicing the driver chose (--chunk-bytes); the
+    # kernel grid blocks inside ds_put/ds_get are sized by the message itself.
+    chunk_record, chunks_record = args.chunk_bytes, len(transfer_chunks)
     return dict(mode=mode, pattern=args.pattern, npes=mpi.size, bytes=size, window=args.window,
-                chunk_bytes=chunk_record, chunks_per_message=chunks_record, blocks=args.blocks,
+                chunk_bytes=chunk_record, chunks_per_message=chunks_record,
                 iterations=args.iterations, repeats=args.repeats, round_us=elapsed,
                 amortized_message_us=None if barrier else elapsed / args.window,
                 per_sender_GBps=gbps, aggregate_GBps=gbps * (1 if args.pattern == "pair" else mpi.size),
@@ -540,7 +529,7 @@ def run_command(args, modes):
                "--rccl-lib", str(args.rccl_lib),
                "--pattern", args.pattern, "--sizes", ",".join(map(str, args.sizes)), "--modes", ",".join(modes),
                "--iterations", str(args.iterations), "--warmup", str(args.warmup), "--repeats", str(args.repeats),
-               "--window", str(args.window), "--threads", str(args.threads), "--blocks", str(args.blocks),
+               "--window", str(args.window), "--threads", str(args.threads),
                "--chunk-bytes", str(args.chunk_bytes)]
     if args.mpi_only:
         command.append("--mpi-only")
@@ -583,16 +572,12 @@ def parse_results(text, args, modes):
     if sorted(d["rank"] for d in devices) != list(range(args.np)):
         raise RuntimeError("missing rank metadata")
     for r in rows:
-        if (r.get("npes"), r.get("pattern"), r.get("window"), r.get("iterations"), r.get("repeats"),
-                r.get("blocks", 1)) != (args.np, args.pattern, args.window, args.iterations, args.repeats, args.blocks) \
+        if (r.get("npes"), r.get("pattern"), r.get("window"), r.get("iterations"), r.get("repeats")) \
+                != (args.np, args.pattern, args.window, args.iterations, args.repeats) \
                 or r.get("correct") is not True:
             raise RuntimeError("result configuration/correctness mismatch")
-        if args.blocks > 1 and r["mode"] in ("device-put", "device-get"):
-            expected_chunk = (r["bytes"] + args.blocks - 1) // args.blocks
-            expected_chunks = args.blocks
-        else:
-            expected_chunk = args.chunk_bytes
-            expected_chunks = (r["bytes"] + args.chunk_bytes - 1) // args.chunk_bytes
+        expected_chunk = args.chunk_bytes
+        expected_chunks = (r["bytes"] + args.chunk_bytes - 1) // args.chunk_bytes
         if r.get("chunk_bytes") != expected_chunk or r.get("chunks_per_message") != expected_chunks:
             raise RuntimeError("result chunk configuration mismatch")
         samples = r.get("samples_round_us", [])
@@ -765,7 +750,7 @@ def execute(args, modes):
     metadata = dict(schema_version=2, utc=stamp, build_commands=commands, run_command=command,
                     measurement="Python perf_counter_ns; per-repeat maximum rank then median; completed window + global barrier; includes Python/ctypes and launch overhead",
                     baseline_memory="host", peak_GBps_per_sender=args.peak_gbps,
-                    sizes_bytes=args.sizes, chunk_bytes=args.chunk_bytes, blocks=args.blocks, window=args.window,
+                    sizes_bytes=args.sizes, chunk_bytes=args.chunk_bytes, window=args.window,
                     environment={k: v for k, v in env.items() if k.startswith(("DUSHMEM_", "HIP_", "ROCR_"))})
     (out / "manifest.json").write_text(json.dumps(metadata, indent=2) + "\n")
     print("RUN:", shlex.join(command), flush=True)
