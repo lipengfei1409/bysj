@@ -1,6 +1,6 @@
-"""Python binding for the kernels/comm communication interface.
+"""Python binding for the tools/dushmem communication interface.
 
-The transfer surface mirrors kernels/comm/api.h and stays small:
+The transfer surface mirrors include/dushmem/api.h and stays small:
 
     send(dst, src, size, peer)          # device kernel, multi-block grid
     recv(dst, src, size, peer)          # device kernel, multi-block grid
@@ -19,7 +19,7 @@ import ctypes as C
 
 
 class CommError(RuntimeError):
-    """A kernels/comm C call reported a nonzero status."""
+    """A tools/dushmem C call reported a nonzero status."""
 
 
 _lib = None  # the loaded library; one per process

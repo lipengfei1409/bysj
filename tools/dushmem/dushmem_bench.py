@@ -63,9 +63,8 @@ import time
 
 ROOT = Path(__file__).resolve().parents[2]
 HERE = Path(__file__).resolve().parent
-KERNELS_COMM = ROOT / "kernels" / "comm"
-sys.path.insert(0, str(KERNELS_COMM))
-import comm  # kernels/comm Python binding: plain functions over binding.cpp
+sys.path.insert(0, str(HERE))
+import comm  # tools/dushmem/comm.py: plain functions over binding.cpp
 
 MODES = ("device-put", "device-get", "stream-put", "stream-get", "device-barrier", "stream-barrier",
          "rccl-put", "rccl-get")
@@ -523,7 +522,7 @@ def build_commands(args, include=None, lib=None, flags=(),
                          "-DHIP_ENABLE_WARP_SYNC_BUILTINS", RDC_FLAG, CODE_OBJECT_FLAG,
                          *([f"--offload-arch={args.arch}"] if args.arch else []),
                          str(HERE / "binding.cpp"),
-                         str(KERNELS_COMM / "border.cpp"),
+                         str(ROOT / "kernels" / "comm" / "border.cpp"),
                          f"-I{ROOT / 'include'}", f"-I{include}", *flags,
                          f"-L{lib}", f"-Wl,-rpath,{lib}", "-ldushmem_host", "-ldushmem_device",
                          "-o", str(args.dushmem_lib)])
@@ -538,7 +537,7 @@ def build_commands(args, include=None, lib=None, flags=(),
             # works, but hipcc is guaranteed present whenever dushmem.so built.
             suffix = sysconfig.get_config_var("EXT_SUFFIX") or ".so"
             commands.append([args.hipcc, "-O3", "-std=c++17", "-shared", "-fPIC",
-                             str(KERNELS_COMM / "pybind.cpp"), *pybind11_includes(),
+                             str(ROOT / "kernels" / "comm" / "pybind.cpp"), *pybind11_includes(),
                              f"-I{sysconfig.get_paths()['include']}",
                              str(args.dushmem_lib), "-Wl,-rpath,$ORIGIN",
                              "-o", str(args.dushmem_lib.parent / f"comm{suffix}")])
