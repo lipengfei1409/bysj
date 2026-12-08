@@ -1,4 +1,4 @@
-// kernels/comm/pybind.cpp — pybind11 module `comm` over the C ABI in binding.cpp.
+// kernels/comm/pybind.cpp — pybind11 module `dushmem` over the C ABI in binding.cpp.
 //
 // binding.cpp (tools/dushmem) and border.cpp (kernels/comm) are compiled with
 // hipcc (DUSHMEM device code, RDC) into dushmem.so with the ds_* exports; the
@@ -7,7 +7,7 @@
 // C++17 compiler, needs only pybind11 + Python headers, and links dushmem.so
 // directly, so
 //
-//     sys.path.append("<build>/dushmem"); import comm
+//     sys.path.append("<build>/dushmem"); import dushmem
 //
 // gives deepmd code send/recv without ctypes and without torch build
 // machinery. The C ABI prototypes are repeated here on purpose so the
@@ -125,7 +125,7 @@ uintptr_t checked_alloc(size_t bytes) {
 
 }  // namespace
 
-PYBIND11_MODULE(comm, m) {
+PYBIND11_MODULE(dushmem, m) {
     m.doc() = R"(DUSHMEM communication binding (kernels/comm).
 
 send/recv mirror api.h: send pushes bytes to the peer from a multi-block

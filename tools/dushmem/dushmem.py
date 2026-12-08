@@ -11,14 +11,14 @@ The grid block count is decided inside binding.cpp from the message size
 (one block per 4 MiB, capped at 4096); callers never see it. The remaining
 functions are the minimum lifecycle the driver needs: load(), init(), close(),
 alloc()/free(), staging copies, barrier(), sync() and the --calibrate-peak
-primitives. C-side failures raise CommError carrying ds_error() text.
+primitives. C-side failures raise DushmemError carrying ds_error() text.
 """
 from __future__ import annotations
 
 import ctypes as C
 
 
-class CommError(RuntimeError):
+class DushmemError(RuntimeError):
     """A tools/dushmem C call reported a nonzero status."""
 
 
@@ -34,7 +34,7 @@ def _bind(name, res, *args):
 
 def _raise(call):
     text = _lib.ds_error()
-    raise CommError(f"{call}: {text.decode() if text else 'unknown error'}")
+    raise DushmemError(f"{call}: {text.decode() if text else 'unknown error'}")
 
 
 def load(path):

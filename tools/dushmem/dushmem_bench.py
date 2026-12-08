@@ -35,7 +35,7 @@ dushmem.so 编译固定使用已在 DCU 上验证过的标志组合：
 调 include/dushmem/api.h 的 send_block/recv_block、send_on_stream/recv_on_stream）
 和 kernels/comm/border.cpp（sezm 用的两个传输 kernel，走 include/dushmem 的
 模板层 api.h/mem.h/utils.h，导出 ds_border_*）。
---build-pybind 额外产出 comm<EXT_SUFFIX>.so（pybind11 模块，供 deepmd-kit 等宿主代码
+--build-pybind 额外产出 dushmem<EXT_SUFFIX>.so（pybind11 模块，供 deepmd-kit 等宿主代码
 import 后直接调 send/recv 以及 border_forward/border_backward；头文件取 pip 的 pybind11
 或 torch 自带副本，Python 头来自当前解释器）。
 """
@@ -64,7 +64,7 @@ import time
 ROOT = Path(__file__).resolve().parents[2]
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-import comm  # tools/dushmem/comm.py: plain functions over binding.cpp
+import dushmem  # tools/dushmem/dushmem.py: plain functions over binding.cpp
 
 MODES = ("device-put", "device-get", "stream-put", "stream-get", "device-barrier", "stream-barrier",
          "rccl-put", "rccl-get")
@@ -149,7 +149,7 @@ def parser():
     p.add_argument("--build-only", action="store_true")
     p.add_argument("--no-build", action="store_true")
     p.add_argument("--build-pybind", action="store_true",
-                   help="also build the pybind11 module comm<EXT_SUFFIX>.so next to dushmem.so "
+                   help="also build the pybind11 module dushmem<EXT_SUFFIX>.so next to dushmem.so "
                         "for host code (e.g. deepmd-kit) to import send/recv directly")
     p.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     return p
@@ -281,9 +281,9 @@ def measure(args, mpi, rcc, mode, size, host_src, host_dst, dev_src, dev_dst, ca
                 C.memmove(host_s + offset, data, length)
             C.memset(host_d, 0, n)
             if not is_mpi:
-                comm.copy_in(dev_src, host_s, n)
-                comm.zero(dev_dst, n)
-                comm.sync()
+                dushmem.copy_in(dev_src, host_s, n)
+                dushmem.zero(dev_dst, n)
+                dushmem.sync()
         mpi.call("barrier")
 
     def one_round():
@@ -320,20 +320,20 @@ def measure(args, mpi, rcc, mode, size, host_src, host_dst, dev_src, dev_dst, ca
             if not barrier and active:
                 # send/recv pick the path: device-* goes through the kernel
                 # grid, stream-* through the host-initiated on-stream API.
-                send_fn = comm.send if device_api else comm.send_stream
-                recv_fn = comm.recv if device_api else comm.recv_stream
+                send_fn = dushmem.send if device_api else dushmem.send_stream
+                recv_fn = dushmem.recv if device_api else dushmem.recv_stream
                 for slot in range(args.window):
                     for chunk_offset, length in transfer_chunks:
                         offset = size * slot + chunk_offset
                         (recv_fn if mode.endswith("get") else send_fn)(
                             dev_dst + offset, dev_src + offset, length, peer)
-            comm.barrier(device_api)
-            comm.sync()  # completed round, matching MPI Waitall + Barrier
+            dushmem.barrier(device_api)
+            dushmem.sync()  # completed round, matching MPI Waitall + Barrier
 
     def check(epoch):
         if n:
             if not is_mpi:
-                comm.copy_out(host_d, dev_dst, n)
+                dushmem.copy_out(host_d, dev_dst, n)
             expected_owner = owner
             receiver = receive
             if not is_mpi and args.pattern == "pair":
@@ -393,8 +393,8 @@ def worker(args, modes):
         if not args.mpi_only:
             # Plain-function binding: load() dlopens binding.cpp's library,
             # init() binds the local DCU and starts DUSHMEM.
-            comm.load(str(args.dushmem_lib))
-            comm.init(mpi.local_rank, mpi.local_size, args.threads,
+            dushmem.load(str(args.dushmem_lib))
+            dushmem.init(mpi.local_rank, mpi.local_size, args.threads,
                      int(any(x.startswith("device-") for x in args.modes.split(","))))
         selected = list(dict.fromkeys(([] if args.mpi_only else modes) + (list(MPI_BASELINE) if args.mpi_baseline else [])))
         rcc = RCCL(args.rccl_lib) if any(m.startswith("rccl-") for m in selected) else None
@@ -408,8 +408,8 @@ def worker(args, modes):
         metadata = dict(rank=mpi.rank, local_rank=mpi.local_rank, host=socket.gethostname(),
                         mpi_version=mpi.lib.bm_version().decode(errors="replace"))
         if not args.mpi_only:
-            metadata.update(device=comm.device(), name=comm.name(), arch=comm.arch(),
-                            pci_bus=comm.bus())
+            metadata.update(device=dushmem.device(), name=dushmem.name(), arch=dushmem.arch(),
+                            pci_bus=dushmem.bus())
         if rcc:
             metadata.update(rccl_version=rcc.lib.rccl_version().decode(errors="replace"))
         for rank in range(mpi.size):
@@ -418,8 +418,8 @@ def worker(args, modes):
             mpi.call("barrier")
         capacity = max(args.sizes) * args.window
         host_src, host_dst = C.create_string_buffer(capacity), C.create_string_buffer(capacity)
-        dev_src = comm.alloc(capacity) if not args.mpi_only else None
-        dev_dst = comm.alloc(capacity) if not args.mpi_only else None
+        dev_src = dushmem.alloc(capacity) if not args.mpi_only else None
+        dev_dst = dushmem.alloc(capacity) if not args.mpi_only else None
         case = 0
         for mode in selected:
             for size in ([0] if mode.endswith("barrier") else args.sizes):
@@ -430,9 +430,9 @@ def worker(args, modes):
         if rcc:
             rcc.call("close")
         if not args.mpi_only:
-            comm.free(dev_dst)
-            comm.free(dev_src)
-            comm.close()
+            dushmem.free(dev_dst)
+            dushmem.free(dev_src)
+            dushmem.close()
         mpi.call("finalize")
         return 0
     except BaseException as exc:
@@ -540,7 +540,7 @@ def build_commands(args, include=None, lib=None, flags=(),
                              str(ROOT / "kernels" / "comm" / "pybind.cpp"), *pybind11_includes(),
                              f"-I{sysconfig.get_paths()['include']}",
                              str(args.dushmem_lib), "-Wl,-rpath,$ORIGIN",
-                             "-o", str(args.dushmem_lib.parent / f"comm{suffix}")])
+                             "-o", str(args.dushmem_lib.parent / f"dushmem{suffix}")])
     return commands
 
 
@@ -682,14 +682,14 @@ def calibrate_peak(args):
     devices = [int(x) for x in str(args.calibrate_devices).split(",")]
     if len(devices) != 2 or devices[0] == devices[1]:
         raise ValueError("--calibrate-devices needs two distinct device ids, e.g. 0,1")
-    comm.load(str(lib_path))
-    count = comm.count_devices()
+    dushmem.load(str(lib_path))
+    count = dushmem.count_devices()
     if count < 2:
         raise RuntimeError(f"calibration needs at least 2 devices, found {count}")
     if not all(0 <= d < count for d in devices):
         raise ValueError(f"device ids must be within 0..{count - 1}")
-    peer_access, enable = comm.peer_access, comm.peer_enable
-    malloc, free, copy = comm.device_malloc, comm.device_free, comm.copy_peer
+    peer_access, enable = dushmem.peer_access, dushmem.peer_enable
+    malloc, free, copy = dushmem.device_malloc, dushmem.device_free, dushmem.copy_peer
     for src, dst in ((devices[0], devices[1]), (devices[1], devices[0])):
         enable(src, dst)
     buffers = {d: malloc(d, args.calibrate_bytes) for d in devices}
