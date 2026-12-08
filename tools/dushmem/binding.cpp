@@ -1,16 +1,18 @@
-// Python binding carrier for the kernels/comm interface: this TU compiles into
-// the shared library that kernels/comm/comm.py loads (dushmem_bench.py builds
-// it with the fixed DCU flag set). Every transfer goes through kernels/comm/api.h
-// -- comm::send_block / comm::recv_block from a multi-block grid kernel whose
+// Benchmark-side transfer kernels: this TU compiles into the shared library
+// that kernels/comm/comm.py loads (dushmem_bench.py builds it with the fixed
+// DCU flag set). Every transfer goes through include/dushmem/api.h --
+// comm::send_block / comm::recv_block from a multi-block grid kernel whose
 // block count follows the message size, comm::send_on_stream /
-// comm::recv_on_stream from the host -- so the benchmark exercises the operator
+// comm::recv_on_stream from the host -- so the benchmark exercises the wrapper
 // interface instead of the C API directly. Barrier launches keep the C calls:
-// collectives are outside comm.h's put/get scope (include/dushmem owns them).
+// collectives are outside comm.h's put/get scope. The sezm border-exchange
+// kernels live separately in kernels/comm/border.cpp over the same headers.
 //
-// Deliberately NOT named comm.cpp: setup.py discovers kernels/<name>/<name>.cpp
-// and compiles it into the torch extension, where the DUSHMEM headers and
-// libraries are not on the include/link path. This TU is built only by the
-// benchmark driver (and its stub tests).
+// This file wraps include/dushmem; setup.py discovers kernels/<name>/<name>.cpp
+// only, so a same-named file inside kernels/ would leak into the torch
+// extension, where the DUSHMEM headers and libraries are not on the
+// include/link path. This TU is built only by the benchmark driver (and its
+// stub tests).
 //
 // No benchmark repetitions, timers, correctness fixtures, or reporting here.
 #include <hip/hip_runtime.h>
@@ -18,7 +20,7 @@
 #include <dushmem.h>
 #include <dushmemx.h>
 
-#include "api.h"
+#include "dushmem/api.h"
 
 #include <cstring>
 #include <exception>

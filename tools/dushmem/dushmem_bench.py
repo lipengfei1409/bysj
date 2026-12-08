@@ -29,9 +29,15 @@ device 传输默认多 block grid：block 数由 binding.cpp 按每次传输的�
 --peak-gbps 缺省读 manifest 保存的 peak_GBps_per_sender。
 --calibrate-peak 单进程实测一对卡的单向可达带宽并打印建议 --peak-gbps：
 设备对用 --calibrate-devices（默认 0,1），单次拷贝量用 --calibrate-bytes（默认 1GiB）。
-kernels/comm/binding.cpp 编译固定使用已在 DCU 上验证过的标志组合：
+dushmem.so 编译固定使用已在 DCU 上验证过的标志组合：
 -fgpu-rdc -mcode-object-version=4 -DHIP_ENABLE_WARP_SYNC_BUILTINS；
-传输调用 kernels/comm/api.h 接口层（send_block/recv_block、send_on_stream/recv_on_stream）。
+两个源文件一起编进同一个库：tools/dushmem/binding.cpp（基准用 put/get kernel，
+调 include/dushmem/api.h 的 send_block/recv_block、send_on_stream/recv_on_stream）
+和 kernels/comm/border.cpp（sezm 用的两个传输 kernel，走 include/dushmem 的
+模板层 api.h/mem.h/utils.h，导出 ds_border_*）。
+--build-pybind 额外产出 comm<EXT_SUFFIX>.so（pybind11 模块，供 deepmd-kit 等宿主代码
+import 后直接调 send/recv 以及 border_forward/border_backward；头文件取 pip 的 pybind11
+或 torch 自带副本，Python 头来自当前解释器）。
 """
 from __future__ import annotations
 
@@ -52,6 +58,7 @@ import socket
 import statistics
 import subprocess
 import sys
+import sysconfig
 import time
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -142,6 +149,9 @@ def parser():
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--build-only", action="store_true")
     p.add_argument("--no-build", action="store_true")
+    p.add_argument("--build-pybind", action="store_true",
+                   help="also build the pybind11 module comm<EXT_SUFFIX>.so next to dushmem.so "
+                        "for host code (e.g. deepmd-kit) to import send/recv directly")
     p.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     return p
 
@@ -478,6 +488,28 @@ def mpi_flags(wrapper, explicit):
     raise RuntimeError("cannot query MPI wrapper; supply --mpi-flags")
 
 
+def pybind11_includes():
+    """Include flags locating pybind11 headers: pip package, else torch's copy."""
+    try:
+        out = subprocess.run([sys.executable, "-m", "pybind11", "--includedir"],
+                             capture_output=True, text=True, timeout=30)
+        if out.returncode == 0 and out.stdout.strip():
+            return ["-I" + line.strip() for line in out.stdout.splitlines() if line.strip()]
+    except (subprocess.SubprocessError, OSError):
+        pass
+    try:
+        out = subprocess.run(
+            [sys.executable, "-c",
+             "import torch; print(';'.join(torch.utils.cpp_extension.include_paths()))"],
+            capture_output=True, text=True, timeout=60)
+        if out.returncode == 0 and out.stdout.strip():
+            return ["-I" + p for p in out.stdout.strip().split(";") if p]
+    except (subprocess.SubprocessError, OSError):
+        pass
+    raise RuntimeError("pybind11 headers not found: pip install pybind11 "
+                      "or run with the torch environment's python")
+
+
 def build_commands(args, include=None, lib=None, flags=(),
                    rccl_include=None, rccl_lib_dir=None):
     # The MPI wrapper already provides its own flags; no duplicate host compiler flags.
@@ -490,7 +522,9 @@ def build_commands(args, include=None, lib=None, flags=(),
         commands.append([args.hipcc, "-O3", "-std=c++17", "-shared", "-fPIC",
                          "-DHIP_ENABLE_WARP_SYNC_BUILTINS", RDC_FLAG, CODE_OBJECT_FLAG,
                          *([f"--offload-arch={args.arch}"] if args.arch else []),
-                         str(KERNELS_COMM / "binding.cpp"), f"-I{include}", *flags,
+                         str(HERE / "binding.cpp"),
+                         str(KERNELS_COMM / "border.cpp"),
+                         f"-I{ROOT / 'include'}", f"-I{include}", *flags,
                          f"-L{lib}", f"-Wl,-rpath,{lib}", "-ldushmem_host", "-ldushmem_device",
                          "-o", str(args.dushmem_lib)])
         # rccl.cpp holds no kernels, so no RDC/code-object flags.
@@ -499,6 +533,15 @@ def build_commands(args, include=None, lib=None, flags=(),
                          *([f"-I{rccl_include}"] if rccl_include else []),
                          *([f"-L{rccl_lib_dir}", f"-Wl,-rpath,{rccl_lib_dir}"] if rccl_lib_dir else []),
                          "-lrccl", "-o", str(args.rccl_lib)])
+        if args.build_pybind:
+            # Host-only pybind11 module over the ds_* C ABI: any C++17 compiler
+            # works, but hipcc is guaranteed present whenever dushmem.so built.
+            suffix = sysconfig.get_config_var("EXT_SUFFIX") or ".so"
+            commands.append([args.hipcc, "-O3", "-std=c++17", "-shared", "-fPIC",
+                             str(KERNELS_COMM / "pybind.cpp"), *pybind11_includes(),
+                             f"-I{sysconfig.get_paths()['include']}",
+                             str(args.dushmem_lib), "-Wl,-rpath,$ORIGIN",
+                             "-o", str(args.dushmem_lib.parent / f"comm{suffix}")])
     return commands
 
 
