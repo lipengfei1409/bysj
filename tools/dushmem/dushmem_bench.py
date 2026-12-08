@@ -58,7 +58,7 @@ ROOT = Path(__file__).resolve().parents[2]
 HERE = Path(__file__).resolve().parent
 KERNELS_COMM = ROOT / "kernels" / "comm"
 sys.path.insert(0, str(KERNELS_COMM))
-from comm import Dushmem  # kernels/comm Python binding over kernels/comm/binding.cpp
+import comm  # kernels/comm Python binding: plain functions over binding.cpp
 
 MODES = ("device-put", "device-get", "stream-put", "stream-get", "device-barrier", "stream-barrier",
          "rccl-put", "rccl-get")
@@ -258,7 +258,7 @@ def endpoints(mode, rank, size, pattern):
     return rank == sender, rank == 1 - sender, 1 - rank, 1 - rank
 
 
-def measure(args, mpi, dus, rcc, mode, size, host_src, host_dst, dev_src, dev_dst, case):
+def measure(args, mpi, rcc, mode, size, host_src, host_dst, dev_src, dev_dst, case):
     """All benchmark loops and timing live here, not in any shared library."""
     is_mpi, barrier = mode.startswith("mpi-"), mode.endswith("barrier")
     n = size * args.window
@@ -276,9 +276,9 @@ def measure(args, mpi, dus, rcc, mode, size, host_src, host_dst, dev_src, dev_ds
                 C.memmove(host_s + offset, data, length)
             C.memset(host_d, 0, n)
             if not is_mpi:
-                dus.call("copy_in", dev_src, host_s, n)
-                dus.call("zero", dev_dst, n)
-                dus.call("sync")
+                comm.copy_in(dev_src, host_s, n)
+                comm.zero(dev_dst, n)
+                comm.sync()
         mpi.call("barrier")
 
     def one_round():
@@ -318,21 +318,21 @@ def measure(args, mpi, dus, rcc, mode, size, host_src, host_dst, dev_src, dev_ds
                     # message, so concurrent putmem_block calls can overlap.
                     for slot in range(args.window):
                         offset = size * slot
-                        dus.call("get_blocks" if mode.endswith("get") else "put_blocks",
-                                 dev_dst + offset, dev_src + offset, size, peer, args.blocks)
+                        (comm.get_blocks if mode.endswith("get") else comm.put_blocks)(
+                            dev_dst + offset, dev_src + offset, size, peer, args.blocks)
                 else:
                     for slot in range(args.window):
                         for chunk_offset, length in transfer_chunks:
                             offset = size * slot + chunk_offset
-                            dus.call("get" if mode.endswith("get") else "put",
-                                     dev_dst + offset, dev_src + offset, length, peer, device_api)
-            dus.call("barrier", device_api)
-            dus.call("sync")  # completed round, matching MPI Waitall + Barrier
+                            (comm.get if mode.endswith("get") else comm.put)(
+                                dev_dst + offset, dev_src + offset, length, peer, device_api)
+            comm.barrier(device_api)
+            comm.sync()  # completed round, matching MPI Waitall + Barrier
 
     def check(epoch):
         if n:
             if not is_mpi:
-                dus.call("copy_out", host_d, dev_dst, n)
+                comm.copy_out(host_d, dev_dst, n)
             expected_owner = owner
             receiver = receive
             if not is_mpi and args.pattern == "pair":
@@ -392,12 +392,12 @@ def worker(args, modes):
         mpi.initialize()
         if mpi.size != args.np:
             raise RuntimeError("launched MPI rank count differs from --np")
-        dus = None if args.mpi_only else Dushmem(str(args.dushmem_lib))
-        if dus is not None:
-            # The binding only dlopens the library; bind the local DCU and
-            # start DUSHMEM next, once MPI exists.
-            dus.initialize(mpi.local_rank, mpi.local_size, args.threads,
-                           int(any(x.startswith("device-") for x in args.modes.split(","))))
+        if not args.mpi_only:
+            # Plain-function binding: load() dlopens binding.cpp's library,
+            # init() binds the local DCU and starts DUSHMEM.
+            comm.load(str(args.dushmem_lib))
+            comm.init(mpi.local_rank, mpi.local_size, args.threads,
+                     int(any(x.startswith("device-") for x in args.modes.split(","))))
         selected = list(dict.fromkeys(([] if args.mpi_only else modes) + (list(MPI_BASELINE) if args.mpi_baseline else [])))
         rcc = RCCL(args.rccl_lib) if any(m.startswith("rccl-") for m in selected) else None
         if rcc:
@@ -409,9 +409,9 @@ def worker(args, modes):
             rcc.call("init", mpi.rank, mpi.size, ident, RCCL_ID_BYTES, mpi.local_rank)
         metadata = dict(rank=mpi.rank, local_rank=mpi.local_rank, host=socket.gethostname(),
                         mpi_version=mpi.lib.bm_version().decode(errors="replace"))
-        if dus:
-            metadata.update(device=dus.lib.ds_device(), name=dus.lib.ds_name().decode(),
-                            arch=dus.lib.ds_arch().decode(), pci_bus=dus.lib.ds_bus().decode())
+        if not args.mpi_only:
+            metadata.update(device=comm.device(), name=comm.name(), arch=comm.arch(),
+                            pci_bus=comm.bus())
         if rcc:
             metadata.update(rccl_version=rcc.lib.rccl_version().decode(errors="replace"))
         for rank in range(mpi.size):
@@ -420,21 +420,21 @@ def worker(args, modes):
             mpi.call("barrier")
         capacity = max(args.sizes) * args.window
         host_src, host_dst = C.create_string_buffer(capacity), C.create_string_buffer(capacity)
-        dev_src = dus.allocate(capacity) if dus else None
-        dev_dst = dus.allocate(capacity) if dus else None
+        dev_src = comm.alloc(capacity) if not args.mpi_only else None
+        dev_dst = comm.alloc(capacity) if not args.mpi_only else None
         case = 0
         for mode in selected:
             for size in ([0] if mode.endswith("barrier") else args.sizes):
                 case += 1
-                row = measure(args, mpi, dus, rcc, mode, size, host_src, host_dst, dev_src, dev_dst, case)
+                row = measure(args, mpi, rcc, mode, size, host_src, host_dst, dev_src, dev_dst, case)
                 if mpi.rank == 0:
                     print("BENCH_RESULT " + json.dumps(row), flush=True)
         if rcc:
             rcc.call("close")
-        if dus:
-            dus.call("free", dev_dst)
-            dus.call("free", dev_src)
-            dus.call("close")
+        if not args.mpi_only:
+            comm.free(dev_dst)
+            comm.free(dev_src)
+            comm.close()
         mpi.call("finalize")
         return 0
     except BaseException as exc:
@@ -655,14 +655,14 @@ def calibrate_peak(args):
     devices = [int(x) for x in str(args.calibrate_devices).split(",")]
     if len(devices) != 2 or devices[0] == devices[1]:
         raise ValueError("--calibrate-devices needs two distinct device ids, e.g. 0,1")
-    lib = Dushmem(str(lib_path))
-    count = lib.count_devices()
+    comm.load(str(lib_path))
+    count = comm.count_devices()
     if count < 2:
         raise RuntimeError(f"calibration needs at least 2 devices, found {count}")
     if not all(0 <= d < count for d in devices):
         raise ValueError(f"device ids must be within 0..{count - 1}")
-    peer_access, enable = lib.peer_access, lib.peer_enable
-    malloc, free, copy = lib.device_malloc, lib.device_free, lib.copy_peer
+    peer_access, enable = comm.peer_access, comm.peer_enable
+    malloc, free, copy = comm.device_malloc, comm.device_free, comm.copy_peer
     for src, dst in ((devices[0], devices[1]), (devices[1], devices[0])):
         enable(src, dst)
     buffers = {d: malloc(d, args.calibrate_bytes) for d in devices}

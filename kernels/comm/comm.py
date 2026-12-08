@@ -1,14 +1,12 @@
-"""Python binding for the kernels/comm communication interface.
+"""Python binding for the kernels/comm communication interface: plain module
+functions over the shared library that dushmem_bench.py compiles from
+kernels/comm/binding.cpp.
 
-dushmem_bench.py compiles kernels/comm/binding.cpp into a shared library and
-loads it here: one active ``Dushmem`` instance per process owns the PE's
-device, its stream, and the DUSHMEM session.  Transfers run through
-kernels/comm/api.h (comm::send_block/recv_block and comm::send_on_stream/
-recv_on_stream), so Python benchmarks exercise the operator interface.
-
-Construction only dlopens the library and binds the C exports; call
-:meth:`initialize` next, after MPI exists, and :meth:`close` at the end.
-C-side failures raise :class:`CommError`, whose message is ds_error() text.
+load(path) dlopens the library and binds its exports; init(...) starts the
+DUSHMEM session once MPI exists; close() tears it down. Transfers go through
+kernels/comm/api.h (comm::send_block/recv_block, comm::send_on_stream/
+recv_on_stream), so Python code exercises the operator interface. C-side
+failures raise CommError carrying the ds_error() text.
 """
 from __future__ import annotations
 
@@ -19,151 +17,188 @@ class CommError(RuntimeError):
     """A kernels/comm C call reported a nonzero status."""
 
 
-def _bind(lib, name, res, *args):
-    fn = getattr(lib, name)
+_lib = None  # the loaded library; one per process
+
+
+def _bind(name, res, *args):
+    fn = getattr(_lib, name)
     fn.restype = res
     fn.argtypes = list(args)
     return fn
 
 
-class Dushmem:
-    """One PE's DUSHMEM session driven through the kernels/comm interface."""
+def _raise(call):
+    text = _lib.ds_error()
+    raise CommError(f"{call}: {text.decode() if text else 'unknown error'}")
 
-    #: ctypes library handle, kept for direct low-level access from callers.
-    lib: C.CDLL
 
-    def __init__(self, path):
-        self.lib = C.CDLL(path, mode=C.RTLD_GLOBAL)
-        self._error = _bind(self.lib, "ds_error", C.c_char_p)
-        self._name = _bind(self.lib, "ds_name", C.c_char_p)
-        self._arch = _bind(self.lib, "ds_arch", C.c_char_p)
-        self._bus = _bind(self.lib, "ds_bus", C.c_char_p)
-        self._device = _bind(self.lib, "ds_device", C.c_int)
-        self._init = _bind(self.lib, "ds_init", C.c_int,
-                           C.c_int, C.c_int, C.c_int, C.c_int)
-        self._alloc = _bind(self.lib, "ds_alloc", C.c_int,
-                            C.c_size_t, C.POINTER(C.c_void_p))
-        self._free = _bind(self.lib, "ds_free", C.c_int, C.c_void_p)
-        self._copy_in = _bind(self.lib, "ds_copy_in", C.c_int,
-                              C.c_void_p, C.c_void_p, C.c_size_t)
-        self._copy_out = _bind(self.lib, "ds_copy_out", C.c_int,
-                               C.c_void_p, C.c_void_p, C.c_size_t)
-        self._zero = _bind(self.lib, "ds_zero", C.c_int,
-                           C.c_void_p, C.c_size_t)
-        self._put = _bind(self.lib, "ds_put", C.c_int,
-                          C.c_void_p, C.c_void_p, C.c_size_t, C.c_int, C.c_int)
-        self._get = _bind(self.lib, "ds_get", C.c_int,
-                          C.c_void_p, C.c_void_p, C.c_size_t, C.c_int, C.c_int)
-        self._put_blocks = _bind(self.lib, "ds_put_blocks", C.c_int,
-                                 C.c_void_p, C.c_void_p, C.c_size_t, C.c_int, C.c_int)
-        self._get_blocks = _bind(self.lib, "ds_get_blocks", C.c_int,
-                                 C.c_void_p, C.c_void_p, C.c_size_t, C.c_int, C.c_int)
-        self._barrier = _bind(self.lib, "ds_barrier", C.c_int, C.c_int)
-        self._sync = _bind(self.lib, "ds_sync", C.c_int)
-        self._close = _bind(self.lib, "ds_close", C.c_int)
-        # Link-calibration primitives (--calibrate-peak): plain HIP calls that
-        # need no DUSHMEM session, so a single non-MPI process can use them.
-        self._count_devices = _bind(self.lib, "ds_count_devices", C.c_int)
-        self._peer_access = _bind(self.lib, "ds_peer_access", C.c_int,
-                                  C.c_int, C.c_int)
-        self._peer_enable = _bind(self.lib, "ds_peer_enable", C.c_int,
-                                  C.c_int, C.c_int)
-        self._device_malloc = _bind(self.lib, "ds_device_malloc", C.c_void_p,
-                                    C.c_int, C.c_size_t)
-        self._device_free = _bind(self.lib, "ds_device_free", None,
-                                  C.c_int, C.c_void_p)
-        self._copy_peer = _bind(self.lib, "ds_copy_peer", C.c_int,
-                                C.c_int, C.c_void_p, C.c_int, C.c_void_p, C.c_size_t)
-        self.initialized = False
+def load(path):
+    """dlopen binding.cpp's shared library and bind its exports (once)."""
+    global _lib
+    if _lib is not None:
+        return
+    _lib = C.CDLL(path, mode=C.RTLD_GLOBAL)
+    _bind("ds_error", C.c_char_p)
+    for name in ("name", "arch", "bus"):
+        _bind("ds_" + name, C.c_char_p)
+    for name in ("device", "sync", "close", "count_devices"):
+        _bind("ds_" + name, C.c_int)
+    _bind("ds_init", C.c_int, C.c_int, C.c_int, C.c_int, C.c_int)
+    _bind("ds_alloc", C.c_int, C.c_size_t, C.POINTER(C.c_void_p))
+    _bind("ds_free", C.c_int, C.c_void_p)
+    for name in ("copy_in", "copy_out"):
+        _bind("ds_" + name, C.c_int, C.c_void_p, C.c_void_p, C.c_size_t)
+    _bind("ds_zero", C.c_int, C.c_void_p, C.c_size_t)
+    for name in ("put", "get", "put_blocks", "get_blocks"):
+        _bind("ds_" + name, C.c_int, C.c_void_p, C.c_void_p, C.c_size_t, C.c_int, C.c_int)
+    _bind("ds_barrier", C.c_int, C.c_int)
+    # Link-calibration primitives (--calibrate-peak): plain HIP calls that
+    # need no DUSHMEM session, usable from a single non-MPI process.
+    _bind("ds_peer_access", C.c_int, C.c_int, C.c_int)
+    _bind("ds_peer_enable", C.c_int, C.c_int, C.c_int)
+    _bind("ds_device_malloc", C.c_void_p, C.c_int, C.c_size_t)
+    _bind("ds_device_free", None, C.c_int, C.c_void_p)
+    _bind("ds_copy_peer", C.c_int, C.c_int, C.c_void_p, C.c_int, C.c_void_p, C.c_size_t)
 
-    def _raise(self, call):
-        text = self._error()
-        raise CommError(f"{call}: {text.decode() if text else 'unknown error'}")
 
-    # -- session ------------------------------------------------------------
-    def initialize(self, local_rank, local_size, threads, need_device_barrier):
-        """Bind the local DCU and start the DUSHMEM session (requires MPI)."""
-        if self._init(int(local_rank), int(local_size), int(threads),
-                      int(bool(need_device_barrier))):
-            self._raise("ds_init")
-        self.initialized = True
+# -- session -----------------------------------------------------------------
+def init(local_rank, local_size, threads, need_device_barrier):
+    """Bind the local DCU and start the DUSHMEM session (requires MPI)."""
+    if _lib.ds_init(int(local_rank), int(local_size), int(threads),
+                    int(bool(need_device_barrier))):
+        _raise("ds_init")
 
-    def close(self):
-        """Synchronize, drop the stream, and finalize DUSHMEM."""
-        if self._close():
-            self._raise("ds_close")
-        self.initialized = False
 
-    def call(self, op, *args):
-        """Route one op through the C interface; see binding.cpp for the set."""
-        if op == "alloc":
-            ref = C.c_void_p()
-            if self._alloc(args[0], C.byref(ref)) or not ref.value:
-                self._raise("ds_alloc")
-            return ref
-        if op == "free":
-            if self._free(args[0]):
-                self._raise("ds_free")
-            return None
-        if op == "copy_in":
-            fn, dst, src, size = self._copy_in, args[0], args[1], args[2]
-        elif op == "copy_out":
-            fn, dst, src, size = self._copy_out, args[0], args[1], args[2]
-        elif op == "zero":
-            fn, dst, src, size = self._zero, args[0], None, args[1]
-        elif op == "put":
-            fn, dst, src, size = self._put, args[0], args[1], args[2], args[3], args[4]
-        elif op == "get":
-            fn, dst, src, size = self._get, args[0], args[1], args[2], args[3], args[4]
-        elif op == "put_blocks":
-            fn, dst, src, size = self._put_blocks, args[0], args[1], args[2], args[3], args[4]
-        elif op == "get_blocks":
-            fn, dst, src, size = self._get_blocks, args[0], args[1], args[2], args[3], args[4]
-        elif op == "barrier":
-            fn, dst, src, size = self._barrier, args[0], None, None
-        elif op == "sync":
-            if self._sync():
-                self._raise("ds_sync")
-            return None
-        elif op == "close":
-            self.close()
-            return None
-        else:
-            raise ValueError(f"unknown DUSHMEM op: {op}")
-        if fn(dst, src, size):
-            self._raise(op)
+def close():
+    """Synchronize, drop the stream, and finalize DUSHMEM."""
+    if _lib.ds_close():
+        _raise("ds_close")
 
-    def allocate(self, bytes_):
-        ref = C.c_void_p()
-        if self._alloc(bytes_, C.byref(ref)) or not ref.value:
-            self._raise("ds_alloc")
-        return ref
 
-    # -- metadata (valid after initialize) ----------------------------------
-    @property
-    def device(self): return self._device()
-    @property
-    def device_name(self):
-        return self._name().decode()
-    @property
-    def arch(self):
-        return self._arch().decode()
-    @property
-    def bus(self):
-        return self._bus().decode()
+# -- metadata (valid after init) ----------------------------------------------
+def error():
+    """Last C-side error text; empty when the last call succeeded."""
+    text = _lib.ds_error()
+    return text.decode() if text else ""
 
-    # -- link calibration (--calibrate-peak) ---------------------------------
-    def count_devices(self):
-        return self._count_devices()
-    def peer_access(self, src, dst):
-        return self._peer_access(int(src), int(dst))
-    def peer_enable(self, dev, peer):
-        return self._peer_enable(int(dev), int(peer))
-    def device_malloc(self, dev, bytes_):
-        return self._device_malloc(int(dev), bytes_)
-    def device_free(self, dev, ptr):
-        self._device_free(int(dev), C.c_void_p(ptr))
-    def copy_peer(self, dst_dev, dst, src_dev, src, bytes_):
-        if self._copy_peer(int(dst_dev), C.c_void_p(dst), int(src_dev),
-                           C.c_void_p(src), bytes_):
-            self._raise("ds_copy_peer")
+
+def device():
+    """The local DCU index this process bound."""
+    return _lib.ds_device()
+
+
+def name():
+    """The DCU product name."""
+    return _lib.ds_name().decode()
+
+
+def arch():
+    """The DCU architecture string."""
+    return _lib.ds_arch().decode()
+
+
+def bus():
+    """The DCU PCI bus address."""
+    return _lib.ds_bus().decode()
+
+
+# -- symmetric memory ---------------------------------------------------------
+def alloc(size):
+    """Allocate symmetric memory; returns the device pointer as int."""
+    ptr = C.c_void_p()
+    if _lib.ds_alloc(size, C.byref(ptr)) or not ptr.value:
+        _raise("ds_alloc")
+    return ptr.value
+
+
+def free(ptr):
+    """Free a symmetric allocation."""
+    if _lib.ds_free(C.c_void_p(ptr)):
+        _raise("ds_free")
+
+
+def copy_in(dst, src, size):
+    """Copy host bytes into device symmetric memory (hipMemcpy)."""
+    if _lib.ds_copy_in(C.c_void_p(dst), C.c_void_p(src), size):
+        _raise("ds_copy_in")
+
+
+def copy_out(host, src, size):
+    """Copy device symmetric memory out to host bytes (hipMemcpy)."""
+    if _lib.ds_copy_out(C.c_void_p(host), C.c_void_p(src), size):
+        _raise("ds_copy_out")
+
+
+def zero(dst, size):
+    """Zero device symmetric memory asynchronously on the stream."""
+    if _lib.ds_zero(C.c_void_p(dst), size):
+        _raise("ds_zero")
+
+
+# -- transfers ------------------------------------------------------------------
+def put(dst, src, size, peer, device_api):
+    """One put: kernel-side send_block when device_api, else on-stream."""
+    if _lib.ds_put(C.c_void_p(dst), C.c_void_p(src), size, int(peer), int(device_api)):
+        _raise("ds_put")
+
+
+def get(dst, src, size, peer, device_api):
+    """One get: kernel-side recv_block when device_api, else on-stream."""
+    if _lib.ds_get(C.c_void_p(dst), C.c_void_p(src), size, int(peer), int(device_api)):
+        _raise("ds_get")
+
+
+def put_blocks(dst, src, size, peer, blocks):
+    """One grid launch: every block sends one slice to the peer."""
+    if _lib.ds_put_blocks(C.c_void_p(dst), C.c_void_p(src), size, int(peer), int(blocks)):
+        _raise("ds_put_blocks")
+
+
+def get_blocks(dst, src, size, peer, blocks):
+    """One grid launch: every block pulls one slice from the peer."""
+    if _lib.ds_get_blocks(C.c_void_p(dst), C.c_void_p(src), size, int(peer), int(blocks)):
+        _raise("ds_get_blocks")
+
+
+def barrier(device_api):
+    """All-PE barrier: cooperative kernel or on-stream host call."""
+    if _lib.ds_barrier(int(device_api)):
+        _raise("ds_barrier")
+
+
+def sync():
+    """Synchronize this PE's stream (completed round)."""
+    if _lib.ds_sync():
+        _raise("ds_sync")
+
+
+# -- link calibration (--calibrate-peak) ---------------------------------------
+def count_devices():
+    """Number of visible DCUs, or -1."""
+    return _lib.ds_count_devices()
+
+
+def peer_access(src, dst):
+    """1 when src can directly access dst's memory, else 0/-1."""
+    return _lib.ds_peer_access(int(src), int(dst))
+
+
+def peer_enable(dev, peer):
+    """Enable peer access; 0 on success, -1 otherwise (caller ignores)."""
+    return _lib.ds_peer_enable(int(dev), int(peer))
+
+
+def device_malloc(dev, size):
+    """Plain per-device allocation for calibration; pointer or None."""
+    return _lib.ds_device_malloc(int(dev), size)
+
+
+def device_free(dev, ptr):
+    """Free a calibration allocation."""
+    _lib.ds_device_free(int(dev), C.c_void_p(ptr))
+
+
+def copy_peer(dst_dev, dst, src_dev, src, size):
+    """Synchronous hipMemcpyPeerAsync of one buffer pair."""
+    if _lib.ds_copy_peer(int(dst_dev), C.c_void_p(dst), int(src_dev), C.c_void_p(src), size):
+        _raise("ds_copy_peer")
