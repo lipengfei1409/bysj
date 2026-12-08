@@ -137,9 +137,9 @@ Both endpoints of a transfer must be symmetric-heap addresses from
 alloc(): DUSHMEM does not accept ordinary device memory (e.g. torch
 tensors) directly. Stage through copy_in/copy_out:
 
-    dst = comm.alloc(n)                 # symmetric, allocated collectively
-    comm.copy_in(dst, src_ptr, n)       # device-to-device from any buffer
-    comm.send(dst, dst, n, peer)       # peer's dst is the same address
+    dst = dushmem.alloc(n)             # symmetric, allocated collectively
+    dushmem.copy_in(dst, src_ptr, n)   # device-to-device from any buffer
+    dushmem.send(dst, dst, n, peer)    # peer's dst is the same address
 
 init() must run on every rank under mpirun with MPI already initialized
 (local_rank/local_size come from MPI), and close() tears the session down.
