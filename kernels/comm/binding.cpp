@@ -1,9 +1,23 @@
-// HIP/DUSHMEM communication primitives for dushmem_bench.py.
+// Python binding carrier for the kernels/comm interface: this TU compiles into
+// the shared library that kernels/comm/comm.py loads (dushmem_bench.py builds
+// it with the fixed DCU flag set). Every transfer goes through kernels/comm/api.h
+// -- comm::send_block / comm::recv_block from a kernel, comm::send_on_stream /
+// comm::recv_on_stream from the host -- so the benchmark exercises the operator
+// interface instead of the C API directly. Barrier launches keep the C calls:
+// collectives are outside comm.h's put/get scope (include/dushmem owns them).
+//
+// Deliberately NOT named comm.cpp: setup.py discovers kernels/<name>/<name>.cpp
+// and compiles it into the torch extension, where the DUSHMEM headers and
+// libraries are not on the include/link path. This TU is built only by the
+// benchmark driver (and its stub tests).
+//
 // No benchmark repetitions, timers, correctness fixtures, or reporting here.
 #include <hip/hip_runtime.h>
 #include <mpi.h>
 #include <dushmem.h>
 #include <dushmemx.h>
+
+#include "api.h"
 
 #include <cstring>
 #include <exception>
@@ -39,10 +53,10 @@ void require_init() {
 }
 // One communication operation per launch; Python controls the message window.
 __global__ void put_kernel(void* dst, const void* src, size_t bytes, int peer) {
-    dushmemx_putmem_block(dst, src, bytes, peer);
+    comm::send_block(dst, src, bytes, peer);
 }
 __global__ void get_kernel(void* dst, const void* src, size_t bytes, int peer) {
-    dushmemx_getmem_block(dst, src, bytes, peer);
+    comm::recv_block(dst, src, bytes, peer);
 }
 // Grid-parallel transfers (--blocks > 1): one launch puts `blocks` blocks on
 // the device together and each moves one slice, testing whether concurrent
@@ -51,15 +65,15 @@ __global__ void put_blocks_kernel(void* dst, const void* src, size_t bytes, int 
     size_t offset = static_cast<size_t>(blockIdx.x) * slice;
     if (offset >= bytes) return;
     size_t length = bytes - offset < slice ? bytes - offset : slice;
-    dushmemx_putmem_block(static_cast<char*>(dst) + offset, static_cast<const char*>(src) + offset,
-                           length, peer);
+    comm::send_block(static_cast<char*>(dst) + offset, static_cast<const char*>(src) + offset,
+                     length, peer);
 }
 __global__ void get_blocks_kernel(void* dst, const void* src, size_t bytes, int peer, size_t slice) {
     size_t offset = static_cast<size_t>(blockIdx.x) * slice;
     if (offset >= bytes) return;
     size_t length = bytes - offset < slice ? bytes - offset : slice;
-    dushmemx_getmem_block(static_cast<char*>(dst) + offset, static_cast<const char*>(src) + offset,
-                           length, peer);
+    comm::recv_block(static_cast<char*>(dst) + offset, static_cast<const char*>(src) + offset,
+                     length, peer);
 }
 __global__ void barrier_kernel() { dushmemx_barrier_all_block(); }
 }
@@ -151,7 +165,7 @@ int ds_put(void* dst, const void* src, size_t bytes, int peer, int device_api) {
     return checked([&] {
         require_init();
         if (device_api) put_kernel<<<1, block_threads, 0, stream>>>(dst, src, bytes, peer);
-        else dushmemx_putmem_on_stream(dst, src, bytes, peer, stream);
+        else comm::send_on_stream(dst, src, bytes, peer, stream);
         hip_check(hipGetLastError());
     });
 }
@@ -159,7 +173,7 @@ int ds_get(void* dst, const void* src, size_t bytes, int peer, int device_api) {
     return checked([&] {
         require_init();
         if (device_api) get_kernel<<<1, block_threads, 0, stream>>>(dst, src, bytes, peer);
-        else dushmemx_getmem_on_stream(dst, src, bytes, peer, stream);
+        else comm::recv_on_stream(dst, src, bytes, peer, stream);
         hip_check(hipGetLastError());
     });
 }
@@ -206,7 +220,7 @@ int ds_close() {
 }
 
 // ---------------------------------------------------------------------------
-// Link calibration primitives for --calibrate-peak (dushmem_bench.py).
+// Link calibration primitives for --calibrate-peak (kernels/comm/comm.py).
 // Plain HIP calls, independent of ds_init, so a single non-MPI process can
 // measure the one-way peer-copy bandwidth of one device pair.  The caller
 // must be single-process: hipMemcpyPeerAsync originates from one address

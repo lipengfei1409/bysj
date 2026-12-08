@@ -29,8 +29,9 @@ pair 下推/拉方向与 DUSHMEM 相同，ring 下每个 rank 在同一 group �
 --peak-gbps 缺省读 manifest 保存的 peak_GBps_per_sender。
 --calibrate-peak 单进程实测一对卡的单向可达带宽并打印建议 --peak-gbps：
 设备对用 --calibrate-devices（默认 0,1），单次拷贝量用 --calibrate-bytes（默认 1GiB）。
-dushmem.cpp 编译固定使用已在 DCU 上验证过的标志组合：
--fgpu-rdc -mcode-object-version=4 -DHIP_ENABLE_WARP_SYNC_BUILTINS。
+kernels/comm/binding.cpp 编译固定使用已在 DCU 上验证过的标志组合：
+-fgpu-rdc -mcode-object-version=4 -DHIP_ENABLE_WARP_SYNC_BUILTINS；
+传输调用 kernels/comm/api.h 接口层（send_block/recv_block、send_on_stream/recv_on_stream）。
 """
 from __future__ import annotations
 
@@ -55,6 +56,10 @@ import time
 
 ROOT = Path(__file__).resolve().parents[2]
 HERE = Path(__file__).resolve().parent
+KERNELS_COMM = ROOT / "kernels" / "comm"
+sys.path.insert(0, str(KERNELS_COMM))
+from comm import Dushmem  # kernels/comm Python binding over kernels/comm/binding.cpp
+
 MODES = ("device-put", "device-get", "stream-put", "stream-get", "device-barrier", "stream-barrier",
          "rccl-put", "rccl-get")
 MPI_MODES = ("mpi-host-put", "mpi-host-get", "mpi-barrier")
@@ -208,38 +213,6 @@ class MPI:
         result = C.c_double()
         self.call("max", value, C.byref(result))
         return result.value
-
-
-class DUSHMEM:
-    def __init__(self, path, mpi, args):
-        self.lib = C.CDLL(str(path), mode=C.RTLD_GLOBAL)
-        bind(self.lib, "ds_error", C.c_char_p)
-        bind(self.lib, "ds_init", C.c_int, C.c_int, C.c_int, C.c_int, C.c_int)
-        bind(self.lib, "ds_alloc", C.c_int, C.c_size_t, C.POINTER(C.c_void_p))
-        bind(self.lib, "ds_free", C.c_int, C.c_void_p)
-        for name in ("copy_in", "copy_out"):
-            bind(self.lib, "ds_" + name, C.c_int, C.c_void_p, C.c_void_p, C.c_size_t)
-        bind(self.lib, "ds_zero", C.c_int, C.c_void_p, C.c_size_t)
-        for name in ("put", "get"):
-            bind(self.lib, "ds_" + name, C.c_int, C.c_void_p, C.c_void_p, C.c_size_t, C.c_int, C.c_int)
-        for name in ("put_blocks", "get_blocks"):
-            bind(self.lib, "ds_" + name, C.c_int, C.c_void_p, C.c_void_p, C.c_size_t, C.c_int, C.c_int)
-        bind(self.lib, "ds_barrier", C.c_int, C.c_int)
-        for name in ("sync", "close", "device"):
-            bind(self.lib, "ds_" + name, C.c_int)
-        for name in ("name", "arch", "bus"):
-            bind(self.lib, "ds_" + name, C.c_char_p)
-        self.call("init", mpi.local_rank, mpi.local_size, args.threads,
-                  int(any(x.startswith("device-") for x in args.modes.split(","))))
-
-    def call(self, name, *args):
-        if getattr(self.lib, "ds_" + name)(*args):
-            raise RuntimeError(self.lib.ds_error().decode(errors="replace"))
-
-    def allocate(self, size):
-        ptr = C.c_void_p()
-        self.call("alloc", size, C.byref(ptr))
-        return ptr.value
 
 
 class RCCL:
@@ -419,7 +392,12 @@ def worker(args, modes):
         mpi.initialize()
         if mpi.size != args.np:
             raise RuntimeError("launched MPI rank count differs from --np")
-        dus = None if args.mpi_only else DUSHMEM(args.dushmem_lib, mpi, args)
+        dus = None if args.mpi_only else Dushmem(str(args.dushmem_lib))
+        if dus is not None:
+            # The binding only dlopens the library; bind the local DCU and
+            # start DUSHMEM next, once MPI exists.
+            dus.initialize(mpi.local_rank, mpi.local_size, args.threads,
+                           int(any(x.startswith("device-") for x in args.modes.split(","))))
         selected = list(dict.fromkeys(([] if args.mpi_only else modes) + (list(MPI_BASELINE) if args.mpi_baseline else [])))
         rcc = RCCL(args.rccl_lib) if any(m.startswith("rccl-") for m in selected) else None
         if rcc:
@@ -523,7 +501,7 @@ def build_commands(args, include=None, lib=None, flags=(),
         commands.append([args.hipcc, "-O3", "-std=c++17", "-shared", "-fPIC",
                          "-DHIP_ENABLE_WARP_SYNC_BUILTINS", RDC_FLAG, CODE_OBJECT_FLAG,
                          *([f"--offload-arch={args.arch}"] if args.arch else []),
-                         str(HERE / "dushmem.cpp"), f"-I{include}", *flags,
+                         str(KERNELS_COMM / "binding.cpp"), f"-I{include}", *flags,
                          f"-L{lib}", f"-Wl,-rpath,{lib}", "-ldushmem_host", "-ldushmem_device",
                          "-o", str(args.dushmem_lib)])
         # rccl.cpp holds no kernels, so no RDC/code-object flags.
@@ -539,7 +517,7 @@ def run_builds(commands, out, env, args, only_dushmem=False):
     """Run each build command once; any failure aborts with its log path."""
     built = []
     for index, build in enumerate(commands):
-        if only_dushmem and not any(str(part).endswith("dushmem.cpp") for part in build):
+        if only_dushmem and not any(str(part).endswith("binding.cpp") for part in build):
             continue
         Path(build[-1]).parent.mkdir(parents=True, exist_ok=True)
         log_path = out / f"build-{index}.log"
@@ -667,7 +645,7 @@ def calibrate_peak(args):
         inc, lib = find_install(args.dushmem_root)
         flags = mpi_flags(args.mpi_cxx, args.mpi_flags)
         commands = build_commands(args, inc, lib, flags)
-        if not any(any(str(p).endswith("dushmem.cpp") for p in c) for c in commands):
+        if not any(any(str(p).endswith("binding.cpp") for p in c) for c in commands):
             raise RuntimeError("dushmem build command missing")
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
         out = (ROOT / "test-results" / f"dushmem-calib-{stamp}").expanduser().resolve()
@@ -677,17 +655,14 @@ def calibrate_peak(args):
     devices = [int(x) for x in str(args.calibrate_devices).split(",")]
     if len(devices) != 2 or devices[0] == devices[1]:
         raise ValueError("--calibrate-devices needs two distinct device ids, e.g. 0,1")
-    count = bind(C.CDLL(str(lib_path)), "ds_count_devices", C.c_int)()
+    lib = Dushmem(str(lib_path))
+    count = lib.count_devices()
     if count < 2:
         raise RuntimeError(f"calibration needs at least 2 devices, found {count}")
     if not all(0 <= d < count for d in devices):
         raise ValueError(f"device ids must be within 0..{count - 1}")
-    lib = C.CDLL(str(lib_path))
-    peer_access = bind(lib, "ds_peer_access", C.c_int, C.c_int, C.c_int)
-    enable = bind(lib, "ds_peer_enable", C.c_int, C.c_int, C.c_int)
-    malloc = bind(lib, "ds_device_malloc", C.c_void_p, C.c_int, C.c_size_t)
-    free = bind(lib, "ds_device_free", None, C.c_int, C.c_void_p)
-    copy = bind(lib, "ds_copy_peer", C.c_int, C.c_int, C.c_void_p, C.c_int, C.c_void_p, C.c_size_t)
+    peer_access, enable = lib.peer_access, lib.peer_enable
+    malloc, free, copy = lib.device_malloc, lib.device_free, lib.copy_peer
     for src, dst in ((devices[0], devices[1]), (devices[1], devices[0])):
         enable(src, dst)
     buffers = {d: malloc(d, args.calibrate_bytes) for d in devices}
@@ -699,13 +674,11 @@ def calibrate_peak(args):
 
     def direction(src, dst):
         for _ in range(args.warmup):
-            if copy(dst, buffers[dst], src, buffers[src], args.calibrate_bytes):
-                raise RuntimeError("peer copy failed")
+            copy(dst, buffers[dst], src, buffers[src], args.calibrate_bytes)
         samples = []
         for _ in range(args.iterations):
             start = time.perf_counter_ns()
-            if copy(dst, buffers[dst], src, buffers[src], args.calibrate_bytes):
-                raise RuntimeError("peer copy failed")
+            copy(dst, buffers[dst], src, buffers[src], args.calibrate_bytes)
             samples.append(args.calibrate_bytes / (time.perf_counter_ns() - start))  # bytes/ns == GB/s
         return samples
 
