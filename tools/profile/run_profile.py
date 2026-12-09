@@ -85,8 +85,9 @@ POTENTIALS_CANDIDATES = (
 CRYSTAL_TEMPLATE_TEXT = """\
 # DPA4 profiling template for the {lattice} {element} crystal (run_profile.py).
 # Profiling input only. OMol25 models are molecular, so forces on a metal
-# carry no physical meaning. The 20 steps at 0.25 fs never rely on physical
-# stability.
+# carry no physical meaning and sit far out of distribution; one NVE step of
+# them would throw atoms out of the box. fix setforce 0 keeps the atoms put
+# while pair deepmd still computes every call: the timing is unaffected.
 units real
 atom_style atomic
 boundary p p p
@@ -98,6 +99,7 @@ pair_coeff * * {element}
 velocity all create 300.0 20261113 mom yes rot yes dist gaussian
 timestep 0.25
 fix integrate all nve
+fix hold all setforce 0.0 0.0 0.0
 thermo 1
 thermo_style custom step atoms temp pe ke etotal
 dump trajectory all custom 1 trajectory.lammpstrj id type x y z
@@ -334,7 +336,12 @@ def _validate_crystal_artifacts(cfg, key: str) -> bool:
             or not np.all(a[1] == 0) or not np.all(b[1] == 0)
             or tool._lammps_atom_count(crystal.data) != crystal.atoms):
         return False
-    tool._validate_lammps_template(crystal.template.read_text(), cfg.replicate)
+    text = crystal.template.read_text()
+    if "setforce" not in text:
+        # Templates written before the fix-hold guard let out-of-distribution
+        # forces blow atoms out of the box (Lost atoms). Regenerate them.
+        return False
+    tool._validate_lammps_template(text, cfg.replicate)
     return True
 
 
