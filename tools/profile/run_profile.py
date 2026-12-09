@@ -25,6 +25,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import shutil
 import subprocess
 import sys
@@ -297,8 +298,14 @@ def ensure_pt2(pt: Path, pt2: Path, cfg, log_dir: Path, *, require_with_comm: bo
         print("freeze: `dp` not on PATH; using deepmd.pt.entrypoints.main")
     log = log_dir / f"freeze-{label}.log"
     print(f"freeze: {label}: running (log {log}); AOTI takes minutes")
+    # Pin the kernel levels baked into the .pt2. A shell that sourced the
+    # runtime env file exports DP_TRITON_INFER=0, and freeze treats any
+    # present value as an explicit override, silently baking eager kernels
+    # into the archive the profile is supposed to time at level 2.
+    freeze_env = dict(os.environ, DP_TRITON_INFER="2", DP_CUDA_INFER="1")
     with log.open("w") as fh:
-        rc = subprocess.run(argv, cwd=ROOT, stdout=fh, stderr=subprocess.STDOUT).returncode
+        rc = subprocess.run(argv, cwd=ROOT, env=freeze_env,
+                            stdout=fh, stderr=subprocess.STDOUT).returncode
     if rc != 0 or not pt2.exists():
         sys.stdout.write(log.read_text()[-4000:])
         raise SystemExit(f"freeze failed for {label} (rc={rc})")
