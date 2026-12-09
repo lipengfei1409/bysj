@@ -65,7 +65,8 @@ python3 tests/dcu/fma_probe.py          # DCU：测 ffma 吞吐，折算成融�
 source tools/profile/dcu_paths.env   # MODEL / NPZ / OUT
 ```
 
-`MODEL` 是 DPA4-Air-OMol25-100M；`NPZ` 是 3000 原子 SPC/E 水盒（181838 条边），
+`dcu_paths.env` 不进 git（节点本地绝对路径，属部署状态）；新克隆需自建，字段见
+`run_profile.py` 的默认值。`MODEL` 是 DPA4-Air-OMol25-100M；`NPZ` 是 3000 原子 SPC/E 水盒（181838 条边），
 与 `docs/op-time-share.md` 的 trace 同形；`OUT` 是验证产物目录。
 
 ## 1. 单卡 DeepMD 单次推理
