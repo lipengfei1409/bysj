@@ -1464,6 +1464,7 @@ def _build_lammps_command(
     wrapper.write_text(_mpi_rank_wrapper_text())
     return [
         str(mpi_exe),
+        "--allow-run-as-root",
         "-np",
         str(ranks),
         sys.executable,
@@ -1978,7 +1979,9 @@ class DPA4ProfilerCLITests(unittest.TestCase):
                 if ranks == 1:
                     self.assertEqual(command[0], "/bin/lmp")
                 else:
-                    self.assertEqual(command[:3], ["/bin/mpirun", "-np", str(ranks)])
+                    self.assertEqual(
+                        command[:4], ["/bin/mpirun", "--allow-run-as-root", "-np", str(ranks)]
+                    )
 
             args = parser.parse_args(
                 [
@@ -2065,7 +2068,9 @@ class DPA4ProfilerCLITests(unittest.TestCase):
                 mode_dir=mode_dir,
                 work_dir=work_dir,
             )
-            self.assertEqual(command[:3], ["/bin/mpirun", "-np", "4"])
+            self.assertEqual(
+                command[:4], ["/bin/mpirun", "--allow-run-as-root", "-np", "4"]
+            )
             for variable, value in (
                 ("model", "model.pt2"),
                 ("data", "system.data"),
@@ -2077,7 +2082,7 @@ class DPA4ProfilerCLITests(unittest.TestCase):
                 index = command.index(variable)
                 self.assertEqual(command[index + 1], value)
             self.assertEqual(command[-2:], ["-in", "profile.in"])
-            wrapper = Path(command[4])
+            wrapper = Path(command[5])
             self.assertTrue(wrapper.is_file())
             wrapper_source = wrapper.read_text()
             self.assertIn('os.environ["LOCAL_RANK"]', wrapper_source)
