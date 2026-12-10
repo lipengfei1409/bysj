@@ -1,8 +1,8 @@
 # DPA4 热点分析：三种场景 + 体系轴 + 经典势参照
 
-> 注：入口是 [run_profile.py](run_profile.py)，一个脚本四种模式：`direct`（单卡 DeepMD 直推）、`single`（单卡 LAMMPS）、`multi-rank`（多卡 LAMMPS）、`baseline`（经典势物理参照），每模式最多四个 case（`fe-plus`、`w-plus`、`ni-plus`、`water-air`），`--systems fe,w,ni,water` 选择子集。[run_profile.sh](run_profile.sh) 一键启动并配好环境：`bash tools/profile/run_profile.sh {direct|single|multi-rank|baseline}`。
+> 注：入口是 [run_profile.py](run_profile.py)，一个脚本四种模式：`direct`（单卡 DeepMD 直推）、`single`（单卡 LAMMPS）、`multi-rank`（多卡 LAMMPS）、`baseline`（经典势物理参照），每模式最多四个 case（`fe-plus`、`w-plus`、`ni-plus`、`water-plus`），`--systems fe,w,ni,water` 选择子集。[run_profile.sh](run_profile.sh) 一键启动并配好环境：`bash tools/profile/run_profile.sh {direct|single|multi-rank|baseline}`。
 
-金属体系固定走 Plus（融合最不利变体：CF=64/lmax=4/rank-2 径向），水走 Air；三金属同是 3000 原子但邻居密度拉开体系轴：Fe BCC 64 条定向边/原子、W BCC 58、Ni FCC 78、水 60.6——覆盖 58–78 的边密度带宽，供 megakernel 判断的 F 轴（体系可迁移性）使用。Fe 用 `10×10×15` 个 BCC 晶胞（2.8665 Å），W 用 `10×10×15` 个 BCC 晶胞（3.165 Å），Ni 用 `5×10×15` 个 FCC 晶胞（3.52 Å，每胞 4 原子）；三者各 3000 原子。water 使用 1000 个完整水分子。单 rank 默认 `--replicate 1,1,1`。多 rank 采用弱扩展，自动扩胞使全局原子数为 `3000 × rank 数`，即每 rank 平均拥有 3000 原子，不含额外的 ghost 原子；LAMMPS 域分解后的实际 owned 数量可能有差异。
+所有体系走同一个模型，默认 Plus（融合最不利变体：CF=64/lmax=4/rank-2 径向），换模型用 `--model-file`/`--pt2`；三金属同是 3000 原子但邻居密度拉开体系轴：Fe BCC 64 条定向边/原子、W BCC 58、Ni FCC 78、水 60.6——覆盖 58–78 的边密度带宽，供 megakernel 判断的 F 轴（体系可迁移性）使用。Fe 用 `10×10×15` 个 BCC 晶胞（2.8665 Å），W 用 `10×10×15` 个 BCC 晶胞（3.165 Å），Ni 用 `5×10×15` 个 FCC 晶胞（3.52 Å，每胞 4 原子）；三者各 3000 原子。water 使用 1000 个完整水分子。单 rank 默认 `--replicate 1,1,1`。多 rank 采用弱扩展，自动扩胞使全局原子数为 `3000 × rank 数`，即每 rank 平均拥有 3000 原子，不含额外的 ghost 原子；LAMMPS 域分解后的实际 owned 数量可能有差异。
 
 默认 2/4/8 rank 分别使用 `--replicate 1,1,2`、`1,2,2`、`2,2,2`，全局各为 6000/12000/24000 原子。多 rank 手动指定 `--replicate` 时，其乘积必须等于 rank 数；可见 GPU 不足时直接报错，不再自动降低 rank 数。
 
@@ -107,7 +107,7 @@ python3 tools/profile/test_dpa4_inference_profile.py dpa4 \
 
 ```bash
 python3 tools/profile/test_dpa4_inference_profile.py dpa4 \
-  --model-file /models/air.pt --input-npz tools/profile/water_spce_4500.npz \
+  --model-file /root/private_data/lipengfei/model/DPA4-OMol/DPA4-Plus-OMol25-100M-v20260820.pt --input-npz tools/profile/water_spce_4500.npz \
   --fixed-input --triton-infer 2 --triton-parity \
   --device cuda:0 --output-dir /root/private_data/lipengfei/test_result/triton2-parity
 ```
@@ -172,7 +172,7 @@ DEVICE=cuda LOCAL_RANK=0 PYTHONPATH=python python3 - <<'PY'
 import deepmd
 from deepmd.infer import DeepPot
 
-model_file = "/root/private_data/lipengfei/model/DPA4-OMol/DPA4-Air-OMol25-100M-v20260820.pt"
+model_file = "/root/private_data/lipengfei/model/DPA4-OMol/DPA4-Plus-OMol25-100M-v20260820.pt"
 model = DeepPot(model_file, auto_batch_size=False)
 backend = model.deep_eval
 print("deepmd package:", deepmd.__file__, flush=True)

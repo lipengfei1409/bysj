@@ -11,7 +11,8 @@ count goes into the case name. baseline runs the classical potentials
 compares forces, per-atom energy and pressure (informational reference).
 
 The system axis is bcc Fe (64 directed edges/atom at 6 A), bcc W (58) and fcc
-Ni (78) on the Plus model, plus SPC/E water (60.6) on Air; select it with
+Ni (78), plus SPC/E water (60.6); all systems run on one model -- the Plus
+checkpoint by default, swappable via --model-file/--pt2. Select systems with
 --systems fe,w,ni,water. Metals default to 3000 atoms per rank. Multi-rank
 replicates the system to 3000*N global atoms for N ranks (nominal owned atoms
 per rank; ghost atoms are additional).
@@ -46,9 +47,7 @@ WATER_TEMPLATE = PROFILE_DIR / "dpa4_water_profile.template"
 
 DEFAULT_MODEL_DIR = "/root/private_data/lipengfei/model/DPA4-OMol"
 PLUS_PT_NAME = "DPA4-Plus-OMol25-100M-v20260820.pt"
-AIR_PT_NAME = "DPA4-Air-OMol25-100M-v20260820.pt"
 DEFAULT_PT2 = "DPA4-Plus.pt2"
-DEFAULT_AIR_PT2 = "DPA4-Air.pt2"
 DEFAULT_LMP_EXE = "/root/private_data/lipengfei/lammps-install/bin/lmp"
 DEFAULT_MPI_EXE = "/opt/mpi/bin/mpirun"
 
@@ -454,9 +453,7 @@ def generate_water(cfg) -> None:
 
 
 def freeze_targets(cfg) -> list[tuple[Path, Path]]:
-    targets = [(Path(cfg.model_file), Path(cfg.pt2))]
-    targets.append((cfg.air_pt, cfg.air_pt2))
-    return targets
+    return [(Path(cfg.model_file), Path(cfg.pt2))]
 
 
 # --------------------------------------------------------------------------- #
@@ -535,7 +532,7 @@ def build_baseline_cases(cfg) -> list[Case]:
                           potfile=find_potfile(cfg, potname), potname=potname,
                           template_text=METAL_BASELINE_TEXT, atom_count=crystal.atoms))
     if "water" in cfg.systems:
-        cases.append(Case("water-baseline", "baseline", model=cfg.air_pt,
+        cases.append(Case("water-baseline", "baseline", model=Path(cfg.model_file),
                           npz=WATER3000_NPZ, data=WATER3000_DATA, units="real",
                           element="SPC/E", pair_style=None, potfile=None,
                           potname=None, template_text=WATER_BASELINE_TEXT,
@@ -702,14 +699,17 @@ def _baseline_inputs(cases: list[Case], cfg) -> list[Path]:
 
 def add_common_args(p: argparse.ArgumentParser, *, multi: bool) -> None:
     p.add_argument("--model-file", default=None,
-                   help=f"Plus .pt checkpoint (default {DEFAULT_MODEL_DIR}/{PLUS_PT_NAME})")
+                   help=f".pt checkpoint, default Plus ({DEFAULT_MODEL_DIR}/{PLUS_PT_NAME}); "
+                        "swap to profile another DPA4 model")
     p.add_argument("--pt2", default=None,
-                   help=f"Plus .pt2 target (default {DEFAULT_MODEL_DIR}/{DEFAULT_PT2})")
+                   help=f".pt2 target, default {DEFAULT_MODEL_DIR}/{DEFAULT_PT2}; "
+                        "must match --model-file when swapped")
     p.add_argument("--model-dir", default=DEFAULT_MODEL_DIR)
     p.add_argument("--lammps-exe", default=DEFAULT_LMP_EXE)
     p.add_argument("--systems", default="fe,w,ni,water",
-                   help="comma list among fe,w,ni,water; the metal systems run on "
-                        "Plus, water on Air (default all four)")
+                   help="comma list among fe,w,ni,water; every system runs on "
+                        "the one model selected by --model-file/--pt2 "
+                        "(default all four)")
     p.add_argument("--potentials-dir", default=None,
                    help="extra directory for EAM potential files (baseline mode; "
                         "searched first, then the built-in candidates)")
@@ -749,8 +749,6 @@ def finalize_cfg(args):
         args.model_file = str(model_dir / PLUS_PT_NAME)
     if args.pt2 is None:
         args.pt2 = str(model_dir / DEFAULT_PT2)
-    args.air_pt = model_dir / AIR_PT_NAME
-    args.air_pt2 = model_dir / DEFAULT_AIR_PT2
     multi = getattr(args, "mode", None) == "multi-rank" or hasattr(args, "mpi_exe")
     args.gpu_ids = [int(x) for x in getattr(args, "gpu_ids", "0").split(",") if x.strip()]
     if not args.gpu_ids or min(args.gpu_ids) < 0 or len(set(args.gpu_ids)) != len(args.gpu_ids):
@@ -814,7 +812,7 @@ def build_cases(cfg, mode: str) -> list[Case]:
                               npz=crystal.npz, device=0, atom_count=crystal.atoms,
                               triton_infer=cfg.triton_level))
         if "water" in cfg.systems:
-            cases.append(Case("water-air", "dpa4", model=cfg.air_pt,
+            cases.append(Case("water-plus", "dpa4", model=Path(cfg.model_file),
                               npz=WATER3000_NPZ, device=0, atom_count=3000,
                               triton_infer=cfg.triton_level, triton_parity=True))
         return cases
@@ -831,9 +829,9 @@ def build_cases(cfg, mode: str) -> list[Case]:
                           data=crystal.data, template=crystal.template, gpus=gpus,
                           atom_count=crystal.lammps_atoms))
     if "water" in cfg.systems:
-        water_name = ("water-air" if cfg.water_lammps_atoms == default_total
-                      else f"water-air-{cfg.water_lammps_atoms}")
-        cases.append(Case(water_name + rank_suffix, lammps_mode, model=cfg.air_pt2,
+        water_name = ("water-plus" if cfg.water_lammps_atoms == default_total
+                      else f"water-plus-{cfg.water_lammps_atoms}")
+        cases.append(Case(water_name + rank_suffix, lammps_mode, model=Path(cfg.pt2),
                           data=WATER3000_DATA, template=WATER_TEMPLATE, gpus=gpus,
                           atom_count=cfg.water_lammps_atoms))
     return cases
