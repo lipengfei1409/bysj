@@ -19,13 +19,15 @@ w/ni 的 `.data`/`.npz`/模板由 `run_profile.py` 首次运行时生成（`w_bc
 在已加载 DTK、激活原 DCU PyTorch 环境的服务器项目根目录执行：
 
 ```bash
-MPI_PREFIX=/opt/mpi bash tools/build-dcu.sh lammps python cxx plugin env
+MPI_PREFIX=/opt/mpi bash tools/build-dcu.sh clean lammps python cxx plugin env
 source /root/private_data/lipengfei/deepmd-rocm-env.sh
 ```
 
-[构建脚本](../build-dcu.sh) 默认启用 MPI，所有组件明确指定同一前缀的 `mpicc`、`mpicxx` 和 `mpirun`，缺少 MPI 时直接失败，不退回 STUBS。新构建目录分别带 `build-deepmd-mpi`、`build-python-rocm-mpi`、`build-cxx-rocm-mpi`，避免串行缓存混用。LAMMPS 安装后会执行真正的双 rank `processors 2 1 1` 检查；这一步不加载模型，也不使用 GPU。安装路径保持不变，同一套 MPI 版安装支持 `single` 与 `multi-rank`。如曾设置 `LMP_BUILD`、`PY_BUILD`、`DP_BUILD`，迁移时先取消这些旧串行目录覆盖。PyTorch 和目标 GPU 未变时，本次 MPI 重建本身不要求重新 freeze 模型。
+[构建脚本](../build-dcu.sh) 默认启用 MPI，所有组件明确指定同一前缀的 `mpicc`、`mpicxx` 和 `mpirun`，缺少 MPI 时直接失败，不退回 STUBS。构建目录分别带 `build-deepmd-mpi`、`build-python-rocm-mpi`、`build-cxx-rocm-mpi`。每次 `lammps`、`python`、`cxx` 构建前自动清理对应类型的旧 build；`clean` 阶段额外清理源码根目录通用 `build` 和 DeePMD 的 `source/build`。清理先校验整组绝对路径，只允许源码根目录或 DeePMD `source` 下的 `build/build-*`，拒绝符号链接、安装目录、源码和模型目录。不要并发运行 clean/build。单独执行 `clean` 后，editable Python 包需要重新执行 `python` 阶段才能恢复构建产物。
 
-构建阶段不再设置 `HIP_VISIBLE_DEVICES=0`；运行环境默认显示八张卡，并保留用户显式设置的可见性掩码。八卡 profile 前确认现有 shell 没有遗留单卡掩码：
+默认 `MPI_CHECK_RANKS=1`，直接启动 LAMMPS 做 `processors 1 1 1` 检查，不要求双 rank slots，适合单卡容器。单 rank 检查不证明多 rank 通信；需要时显式运行 `MPI_CHECK_RANKS=2 bash tools/build-dcu.sh plugin`，它会用同一套 MPI 启动双 rank 并要求 `processors 2 1 1`。这两种启动检查都不加载模型、不使用 GPU，失败即停止，不自动降级。安装路径保持不变，同一套 MPI 版安装支持 `single` 与 `multi-rank`。PyTorch 和目标 GPU 未变时，本次 MPI 重建本身不要求重新 freeze 模型。
+
+构建和运行环境均不再强行设置 GPU 可见性；未指定掩码时使用系统默认设备，已指定时保留原值，兼容单卡容器。八卡 profile 前确认现有 shell 没有遗留单卡掩码：
 
 ```bash
 export HIP_VISIBLE_DEVICES=0,1,2,3,4,5,6,7

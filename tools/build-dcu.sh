@@ -12,6 +12,7 @@ DP_PREFIX="${DP_PREFIX:-$BASE/deepmd-rocm}"
 LMP_PREFIX="${LMP_PREFIX:-$BASE/lammps-install}"
 LMP_BUILD="${LMP_BUILD:-$LMP_SRC/build-deepmd-mpi}"
 MPI_PREFIX="${MPI_PREFIX:-/opt/mpi}"
+MPI_CHECK_RANKS="${MPI_CHECK_RANKS:-1}"
 JOBS="${JOBS:-8}"
 PYTHON="${PYTHON:-python}"
 TEST_DIR="${TEST_DIR:-}"
@@ -35,8 +36,9 @@ usage() {
     '  clone    下载源码，已有目录不更新' \
     '  deps     安装构建依赖和 e3nn，保留当前 Torch，固定 NumPy 1.x' \
     '  check    检查 DCU、NumPy、AOTInductor 和源码的 Torch 版本要求' \
-    '  python   重建并安装 DeePMD Python 包，不改依赖' \
-    '  lammps   编译并安装 MPI LAMMPS，并验证双 rank 启动（也支持单卡）' \
+    '  clean    删除源码树内旧 LAMMPS/DeePMD build，不删安装和模型' \
+    '  python   清理 Python build，重建并安装 DeePMD Python 包' \
+    '  lammps   清理 LAMMPS build，编译 MPI 版；默认验证单 rank' \
     '  cxx      编译并安装 DeePMD C++ 后端和插件' \
     '  plugin   单独检查插件注册' \
     '  freeze   冻结自带水模型，记住测试目录' \
@@ -46,14 +48,16 @@ usage() {
     '  env      保存后续运行所需的环境设置' \
     '  all      按顺序执行以上阶段（DOWNLOAD_OMOL=0 可跳过模型下载）' \
     '' \
-    '示例：bash tools/build-dcu.sh lammps python cxx plugin env' \
+    '示例：bash tools/build-dcu.sh clean lammps python cxx plugin env' \
     '      bash tools/build-dcu.sh freeze' \
     '      bash tools/build-dcu.sh run' \
     '      TEST_DIR=/已有测试目录 bash tools/build-dcu.sh run' \
     '' \
     'BASE、DP_SRC、LMP_SRC、DP_PREFIX、LMP_PREFIX、JOBS、PYTHON 可覆盖默认值。' \
     'MPI_PREFIX 默认 /opt/mpi，所有组件统一使用其中的 mpicc/mpicxx/mpirun。' \
-    'LMP_BUILD、PY_BUILD、DP_BUILD 可指定构建目录；默认使用独立的 MPI 构建目录。' \
+    'MPI_CHECK_RANKS 默认 1；显式设为 2 可验证双 rank，失败直接停止，不降级。' \
+    'LMP_BUILD、PY_BUILD、DP_BUILD 仅允许源码根目录或 DeePMD source 下的 build/build-*。' \
+    '每次构建先清理对应 build；clean 还会清理通用 build 和 source/build。' \
     '旧安装缺少版本记录时，先运行 cxx；旧模型目录先运行 freeze。' \
     'TRACE=1 显示命令和行号。不带参数只显示帮助。'
 }
@@ -79,6 +83,64 @@ init_mpi() {
     *":$MPI_PREFIX/lib:$MPI_PREFIX/lib64:"*) ;;
     *) export LD_LIBRARY_PATH="$MPI_PREFIX/lib:$MPI_PREFIX/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" ;;
   esac
+}
+
+# 先解析、校验整组绝对路径，再执行删除。拒绝源码、安装、模型和符号链接。
+clean_build_dirs() {
+  need "$PYTHON"
+  local clean_python
+  clean_python="$(command -v "$PYTHON")"
+  "$clean_python" - "$LMP_SRC" "$DP_SRC" "$LMP_PREFIX" "$DP_PREFIX" "$MODEL_DIR" "$@" <<'PY'
+import shutil
+import sys
+from pathlib import Path
+
+lmp, dp, lmp_install, dp_install, models = [Path(p).resolve() for p in sys.argv[1:6]]
+parents = {lmp, dp, dp / "source"}
+protected = parents | {lmp_install, dp_install, models}
+plan = []
+for raw in sys.argv[6:]:
+    if not raw:
+        continue
+    original = Path(raw)
+    if not original.is_absolute() or original.is_symlink():
+        raise SystemExit(f"拒绝清理非绝对路径或符号链接：{raw}")
+    target = original.resolve()
+    if target.parent not in parents or not (
+        target.name == "build" or target.name.startswith("build-")
+    ):
+        raise SystemExit(f"拒绝清理源码树 build/build-* 之外的路径：{target}")
+    if any(target == p or target in p.parents for p in protected):
+        raise SystemExit(f"拒绝清理受保护目录：{target}")
+    if target.exists():
+        if not target.is_dir() or (target / ".git").exists():
+            raise SystemExit(f"拒绝清理非构建目录：{target}")
+        if target not in plan:
+            plan.append(target)
+for target in plan:
+    print(f"清理 build：{target}", flush=True)
+    shutil.rmtree(target)
+PY
+}
+
+clean_lammps_build() {
+  clean_build_dirs "$LMP_SRC/build-deepmd-single" "$LMP_BUILD"
+}
+
+clean_python_build() {
+  clean_build_dirs "$DP_SRC"/build-python-rocm-* "${PY_BUILD:-}"
+}
+
+clean_cxx_build() {
+  clean_build_dirs "$DP_SRC"/build-cxx-rocm-* "${DP_BUILD:-}"
+}
+
+step_clean() {
+  clean_build_dirs \
+    "$LMP_SRC/build" "$LMP_SRC"/build-deepmd-* "$LMP_BUILD" \
+    "$DP_SRC/build" "$DP_SRC/source/build" \
+    "$DP_SRC"/build-python-rocm-* "$DP_SRC"/build-cxx-rocm-* \
+    "${PY_BUILD:-}" "${DP_BUILD:-}"
 }
 
 init_python() {
@@ -152,7 +214,7 @@ init_runtime() {
   init_torch
   init_rocm
   export LD_LIBRARY_PATH="$DP_PREFIX/lib:$LMP_PREFIX/lib:$PYTORCH_ROOT/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-  export HIP_VISIBLE_DEVICES="${HIP_VISIBLE_DEVICES:-0,1,2,3,4,5,6,7}"
+  # 不假定机器有八张卡；未显式指定掩码时沿用 ROCm 的设备可见性。
   export DP_TRITON_INFER="${DP_TRITON_INFER:-2}"
   export DP_CUDA_INFER="${DP_CUDA_INFER:-1}"
   export DP_TF32_INFER="${DP_TF32_INFER:-0}"
@@ -249,6 +311,7 @@ PY
 
 step_python() {
   init_build
+  clean_python_build
   # editable 安装：deepmd 本体指向源码，依赖由 pip 解析安装；
   # 约束文件钉住 torch==当前版本 和 numpy<2，防止依赖解析动掉厂商 torch。
   write_constraints
@@ -269,6 +332,7 @@ step_lammps() {
   need cmake
   init_mpi
   test -f "$LMP_SRC/cmake/CMakeLists.txt"
+  clean_lammps_build
   cmake -S "$LMP_SRC/cmake" -B "$LMP_BUILD" \
     -DCMAKE_BUILD_TYPE=Release -DBUILD_MPI=ON -DBUILD_SHARED_LIBS=ON \
     -DCMAKE_DISABLE_FIND_PACKAGE_MPI=OFF -DCMAKE_REQUIRE_FIND_PACKAGE_MPI=ON \
@@ -285,22 +349,28 @@ step_lammps() {
 check_lammps_mpi() {
   init_mpi
   [[ -x "$LMP" ]] || fail "找不到 LAMMPS：$LMP"
-  # 每个进程若仍使用串行 MPI STUBS，processors 2 1 1 必然报错。
-  # 用共享输入文件而非 stdin，保证所有 rank 都读到同一份输入。
+  [[ "$MPI_CHECK_RANKS" == 1 || "$MPI_CHECK_RANKS" == 2 ]] || fail 'MPI_CHECK_RANKS 只能为 1 或 2'
+  # 默认直接验证单进程，不要求额外 MPI slots。双 rank 检查显式开启，
+  # processors 2 1 1 可识别被 mpirun 启动的串行 STUBS；两种检查均不加载 GPU 模型。
   local probe
   probe="$(mktemp -d "$BASE/.lammps-mpi-check.XXXXXX")"
   printf '%s\n' \
-    'clear' 'units metal' 'atom_style atomic' 'processors 2 1 1' \
+    'clear' 'units metal' 'atom_style atomic' "processors $MPI_CHECK_RANKS 1 1" \
     'region mpi_check block 0 10 0 10 0 10' 'create_box 1 mpi_check' \
-    'print "LAMMPS 双 rank 检查通过"' > "$probe/check.in"
-  env LAMMPS_PLUGIN_PATH= "$MPI_RUN" --allow-run-as-root -np 2 \
-    "$LMP" -in "$probe/check.in" -log none
+    "print \"LAMMPS $MPI_CHECK_RANKS rank 检查通过\"" > "$probe/check.in"
+  if [[ "$MPI_CHECK_RANKS" == 1 ]]; then
+    env LAMMPS_PLUGIN_PATH= "$LMP" -in "$probe/check.in" -log none
+  else
+    env LAMMPS_PLUGIN_PATH= "$MPI_RUN" --allow-run-as-root -np 2 \
+      "$LMP" -in "$probe/check.in" -log none
+  fi
 }
 
 step_cxx() {
   need cmake
   init_build
   test -f "$LMP_SRC/cmake/CMakeLists.txt"
+  clean_cxx_build
   cmake -S "$DP_SRC/source" -B "$DP_BUILD" \
     -DCMAKE_BUILD_TYPE=Release -DBUILD_CPP_IF=ON -DBUILD_PY_IF=OFF \
     -DENABLE_TENSORFLOW=OFF -DUSE_TF_PYTHON_LIBS=OFF \
@@ -430,8 +500,9 @@ step_env() {
     printf 'export LD_LIBRARY_PATH=%q"${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"\n' \
       "$DP_PREFIX/lib:$LMP_PREFIX/lib:$PYTORCH_ROOT/lib:$MPI_PREFIX/lib:$MPI_PREFIX/lib64"
     printf 'export LAMMPS_PLUGIN_PATH=%q\n' "$DP_PREFIX/lib/deepmd_lmp"
-    for name in HIP_VISIBLE_DEVICES DP_TRITON_INFER DP_CUDA_INFER DP_TF32_INFER \
+    for name in HIP_VISIBLE_DEVICES CUDA_VISIBLE_DEVICES DP_TRITON_INFER DP_CUDA_INFER DP_TF32_INFER \
       OMP_NUM_THREADS DP_INTRA_OP_PARALLELISM_THREADS DP_INTER_OP_PARALLELISM_THREADS; do
+      [[ -n "${!name+x}" ]] || continue
       printf 'export %s=%q\n' "$name" "${!name}"
     done
   } > "$file"
@@ -441,6 +512,7 @@ step_env() {
 step_all() {
   step_mirrors
   step_clone
+  step_clean
   step_deps
   step_check
   step_python
@@ -461,13 +533,14 @@ main() {
   # 先检查所有参数，避免输错后已经执行了前几个阶段。
   for stage in "$@"; do
     case "$stage" in
-      mirrors|clone|deps|check|python|lammps|cxx|plugin|freeze|run|smoke|model|env|all) ;;
+      mirrors|clone|deps|check|clean|python|lammps|cxx|plugin|freeze|run|smoke|model|env|all) ;;
       *) fail "未知阶段：${stage}；运行 --help 查看用法" ;;
     esac
     [[ "$stage" != all || $# == 1 ]] || fail 'all 请单独运行'
   done
   [[ "$(uname -s)" == Linux ]] || fail '构建和测试需要 Linux DCU/ROCm 服务器'
   [[ "$BASE" == /* ]] || fail 'BASE 请使用绝对路径'
+  [[ "$MPI_CHECK_RANKS" == 1 || "$MPI_CHECK_RANKS" == 2 ]] || fail 'MPI_CHECK_RANKS 只能为 1 或 2'
   mkdir -p "$BASE"
   if [[ "${TRACE:-0}" == 1 ]]; then
     PS4='+ 第${LINENO}行: '
