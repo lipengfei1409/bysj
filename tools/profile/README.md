@@ -12,6 +12,27 @@ w/ni 的 `.data`/`.npz`/模板由 `run_profile.py` 首次运行时生成（`w_bc
 
 从项目根目录执行下面命令。三种场景均测试原始 DeepMD：直接模式调用 `deepmd.infer.DeepPot`，由 DeepMD 自动选择 `pt` 或 `pt_expt` 等后端；LAMMPS 使用 DeepMD 导出模型及 C++ 后端。测试入口不导入本仓库模型适配器，也不加载本仓库 HIP 算子扩展。这里分析热点，不计算加速比；采集墙钟耗时包含 profiler 开销。
 
+## MPI 构建：单卡与多 rank 共用
+
+多 rank 必须使用 MPI 版 LAMMPS，并让 DeePMD 的 Python 算子库、C++ 后端和插件使用同一套 MPI。串行 LAMMPS 被 `mpirun -np 8` 启动时，会变成八个独立的 rank 0，可能全部挤到 GPU 0；设置 `LOCAL_RANK` 不能修复串行构建。
+
+在已加载 DTK、激活原 DCU PyTorch 环境的服务器项目根目录执行：
+
+```bash
+MPI_PREFIX=/opt/mpi bash tools/build-dcu.sh lammps python cxx plugin env
+source /root/private_data/lipengfei/deepmd-rocm-env.sh
+```
+
+[构建脚本](../build-dcu.sh) 默认启用 MPI，所有组件明确指定同一前缀的 `mpicc`、`mpicxx` 和 `mpirun`，缺少 MPI 时直接失败，不退回 STUBS。新构建目录分别带 `build-deepmd-mpi`、`build-python-rocm-mpi`、`build-cxx-rocm-mpi`，避免串行缓存混用。LAMMPS 安装后会执行真正的双 rank `processors 2 1 1` 检查；这一步不加载模型，也不使用 GPU。安装路径保持不变，同一套 MPI 版安装支持 `single` 与 `multi-rank`。如曾设置 `LMP_BUILD`、`PY_BUILD`、`DP_BUILD`，迁移时先取消这些旧串行目录覆盖。PyTorch 和目标 GPU 未变时，本次 MPI 重建本身不要求重新 freeze 模型。
+
+构建阶段不再设置 `HIP_VISIBLE_DEVICES=0`；运行环境默认显示八张卡，并保留用户显式设置的可见性掩码。八卡 profile 前确认现有 shell 没有遗留单卡掩码：
+
+```bash
+export HIP_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+export CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+bash tools/profile/run_profile.sh multi-rank --gpu-ids 0,1,2,3,4,5,6,7 --systems fe,w,ni
+```
+
 ## 附带的水体系输入
 
 已提供 [water_spce_4500.npz](water_spce_4500.npz)，由相邻 LAMMPS 仓库的 `examples/rdf-adf/data.spce` 转换而来。包含 **4,500 个原子／1,500 个水分子**，输入文件的类型顺序为 `O,H`（O=0，H=1）；直接推理可用 `--input-type-map O,H` 显式声明（或使用 generate-data 产物内嵌的 `type_map`），按实际模型类型顺序重映射，因此也可用于包含 O/H 的多元素 OMol 模型。它是自动扩胞的基础输入，不限制最终 profiling 原子数。
